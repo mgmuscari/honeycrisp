@@ -712,3 +712,30 @@ fn deck_u7_the_demo_runs_on_the_machine() {
     assert!(out.contains("deck demo: 2 sent, 6 lines,"), "{out}");
     assert!(!out.contains("Error"), "{out}");
 }
+
+/// docs/deck.md's first window (the "Getting started" block) runs as
+/// written (13 lines at most: ten past the imports and start), on CPython and
+/// on the machine, screens equal, with a click on its button through
+/// the calls the loop makes and a quit after two frames.
+#[test]
+fn deck_the_getting_started_example_runs() {
+    let doc = std::fs::read_to_string(repo().join("docs/deck.md")).unwrap();
+    let start = doc.find("## Getting started").expect("a Getting started section");
+    let a = doc[start..].find("```python\n").unwrap() + start + 10;
+    let b = doc[a..].find("```").unwrap() + a;
+    let code = &doc[a..b];
+    assert!(code.lines().count() <= 13, "the first window is short: {} lines", code.lines().count());
+    let run = code.find("deck.run()").expect("it ends in deck.run()");
+    let src = format!("{}b = w.children[-1]\nb.on_down(1, 1)\nb.on_up(1, 1, True)\ndeck.after(2, deck.quit)\ndeck.run(text=False)\nprint(shown.text)\n", &code[..run]);
+    let Some(py) = python() else {
+        honeycrisp::machine::gate_missing("python3 on PATH");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("deck-start-{}.py", std::process::id()));
+    std::fs::write(&path, &src).unwrap();
+    let (want, wscreen, ok) = cpython(&py, &path);
+    assert!(ok && want == "pressed 1 times\n", "CPython: {want}\n{src}");
+    let (got, gscreen) = machine(&src, &deck_disk(), DEFAULT_FRAMES).unwrap();
+    assert_eq!(got, want, "the machine");
+    assert_eq!(screen_difference(&wscreen, &gscreen), None);
+}

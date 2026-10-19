@@ -15,6 +15,30 @@ w.add(Button('PING', 4, 40, on_click=lambda: log.set('pong')))
 deck.run()
 ```
 
+## Getting started: your first window
+
+With the deck library in a drive (below), save this as `hello.py` on
+your disk (at Threadsnake's `>>>`: `save('hello', src)` with src the
+text, or build the disk on your computer), then type `import hello`:
+
+```python
+import deck
+from deck.widgets import Label, Button
+deck.start(320, 'neon')
+w = deck.Window('HELLO', 40, 40, 160, 70)
+count = [0]
+shown = w.add(Label('pressed 0 times', 4, 4))
+def press():
+    count[0] += 1
+    shown.set('pressed %d times' % count[0])
+w.add(Button('PRESS ME', 4, 20, on_click=press))
+deck.run()
+```
+
+Click the button; drag the window by its title; Esc ends it and the
+text screen comes back. Next: `help(deck.widgets)` and the card
+(`print(open('/DECK/deck/CARD.txt').read())`) list every brick.
+
 **Running it.** In the launcher, tick "Deck library in drive 2": the app
 writes its own deck disk (800K, volume DECK, built from libs/deck by
 src/deck.rs) and puts it in the 3.5" drive 2, which joins `sys.path` as
