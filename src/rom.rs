@@ -4141,6 +4141,25 @@ pea0:   php
         assert!(o.contains("KeyboardInterrupt"), "{o}");
     }
 
+    /// iigs.wait also ends on a pointer move while capturing (deck: after
+    /// a quiet spell the cursor's first move lagged up to 4 frames): a
+    /// move with no button change queues no event, so it returns False,
+    /// within a frame; mouse() has the move. Capture off, a move doesn't.
+    #[test]
+    fn iigs_wait_wakes_on_a_pointer_move_while_capturing() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = "import iigs\niigs.shr()\niigs.events(True)\nm0 = iigs.mouse()\nprint('go')\nt = iigs.ticks()\n\
+            w = iigs.wait(600)\nprint(w, iigs.ticks() - t, iigs.mouse()[0] - m0[0], iigs.events())\n";
+        let o = ev_run(&mut r, prog, 700, &mut |r, k| if k == 60 { r.m.sys.adb.mouse_move(5, 0, false); });
+        let f: Vec<&str> = o.split_whitespace().collect();
+        let d: i64 = f[1].parse().unwrap();
+        assert_eq!((f[0], f[2], f[3]), ("False", "5", "[]"), "{o}");
+        assert!((60..=62).contains(&d), "woke {d} frames in, the move at ~60: {o}");
+        // capture off: a move doesn't end it
+        let o = r.exec("iigs.events(False); t = iigs.ticks(); print(iigs.wait(20), iigs.ticks() - t)", 600).unwrap().text;
+        assert!(o == "False 20\n" || o == "False 21\n", "{o}");
+    }
+
     /// iigs.wait(frames) sleeps until an event is queued or the frames
     /// pass: True if events wait. An event wakes it within a frame;
     /// capture off, it waits the frames; its argument is checked.
