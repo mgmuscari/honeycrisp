@@ -373,7 +373,7 @@ ig_names:
         .byte 10,"<show3200>"           ; (graphics U9)
         .byte 9,"<listdir>"             ; (the os module: modules.s bi_listdir)
         .byte 9,"<text_at>", 6,"<font>", 6,"<grab>" ; (text.s)
-        .byte 8,"<events>"              ; (events.s)
+        .byte 8,"<events>", 6,"<wait>"  ; (events.s)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

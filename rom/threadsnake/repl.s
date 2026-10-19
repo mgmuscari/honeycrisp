@@ -137,6 +137,8 @@ ts_repl:
         plb
         jsl ig_untrack_l        ; (>>> ends play()'s tracks; notes play on
                                 ; to their deadlines: #40)
+        jsl ev_off_l            ; (and iigs.events' capture: before KEYIN
+                                ; reads the line; after ts_init, a reset's)
         jsr ts_vmreset
         lda f:pw_hst            ; (a writer open: a collection, so one
         beq @nw                 ; whose object the line dropped is

@@ -101,6 +101,7 @@ bm_iigs:
         .byte "font = <font>",10
         .byte "grab = <grab>",10
         .byte "events = <events>",10
+        .byte "wait = <wait>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -1231,8 +1232,7 @@ ig_vend:
 ; deadlines; the tracks' voices silent).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 ig_untrack:
-        jsl ev_off_l            ; (>>> ends iigs.events' capture too)
-        lda f:ig_wload         ; (a track loaded the waves; none yet:
+        lda f:ig_wload        ; (a track loaded the waves; none yet:
         beq @x                  ; the GLU is left alone, #96)
         jsr ig_glureg
         ldx #(IG_VOICES-1)*2
@@ -1371,7 +1371,6 @@ ig_vreset:
         lda #$0000
         sta f:ig_wload
         sta f:ig_mon
-        sta f:ev_on             ; (no capture: iigs.events)
         sta f:ig_mx             ; (and the pointer: a reset forgets it, #45)
         sta f:ig_my
         sta f:ig_mb
@@ -1443,8 +1442,7 @@ ig_drain:
         jsr ig_holes
 @next:  lda #$0000
         sta f:ig_mdx
-        jsl ev_btn_l            ; (iigs.events: the button's edge, while capturing)
-        brl ig_drain
+        jml ev_btn_j            ; (iigs.events: the button's edge; back to ig_drain)
 @sx:    and #$007F              ; a 7-bit delta, signed
         bit #$0040
         beq @sp
