@@ -402,6 +402,112 @@ def wait(n):
     return False
 
 
+# ---- the clip (main 89317cf: iigs.clip; src/rom.rs clip_merge) ---------
+
+FULL = (0, 0, 639, 199)
+_clip = [FULL]
+
+
+def clip(*a):
+    """clip(x0, y0, x1, y1): drawing from now on changes only pixels in
+    that box (inclusive, intersected with the screen); clip() or
+    clip(None): the whole screen. Returns the clip before, a tuple; an
+    empty one is (0, 0, -1, -1)."""
+    old = _clip[0]
+    if len(a) == 0 or len(a) == 1 and a[0] is None:
+        _clip[0] = FULL
+        return old
+    if len(a) != 4:
+        raise TypeError('clip expected 4 arguments, got %d' % len(a))
+    x0, y0, x1, y1 = [_int(v) for v in a]
+    x0, x1 = min(x0, x1), max(x0, x1)
+    y0, y1 = min(y0, y1), max(y0, y1)
+    x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, 639), min(y1, 199)
+    _clip[0] = (x0, y0, x1, y1) if x0 <= x1 and y0 <= y1 else (0, 0, -1, -1)
+    return old
+
+
+def _clipped(draw):
+    """Run draw() (an unclipped native); keep its pixels inside the clip
+    only, each line in its own mode (clip_merge)."""
+    c = _clip[0]
+    if c == FULL:
+        return draw()
+    before = bytes(MEM[PIX:PIX + 32000])
+    out = draw()
+    after = bytes(MEM[PIX:PIX + 32000])
+    MEM[PIX:PIX + 32000] = before
+    x0, y0, x1, y1 = c
+    for y in range(max(y0, 0), min(y1, 199) + 1):
+        m640 = MEM[SCB + y] & 0x80
+        ppb = 4 if m640 else 2
+        hi = min(x1, 639 if m640 else 319)
+        for x in range(max(x0, 0), hi + 1):
+            b = y * 160 + x // ppb
+            if m640:
+                mask = 0xC0 >> (2 * (x & 3))
+            else:
+                mask = 0xF0 if x & 1 == 0 else 0x0F
+            MEM[PIX + b] = MEM[PIX + b] & ~mask & 0xFF | after[b] & mask
+    return out
+
+
+def _with_clip(f):
+    def g(*a, **k):
+        return _clipped(lambda: f(*a, **k))
+    g.__name__ = f.__name__
+    g.__doc__ = f.__doc__
+    return g
+
+
+def _xor_rect(x0, y0, x1, y1, c):
+    xa, xb, ya, yb = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+    pts = []
+    for x in range(xa, xb + 1):
+        pts.append((x, ya))
+        if yb != ya:
+            pts.append((x, yb))
+    for y in range(ya + 1, yb):
+        pts.append((xa, y))
+        if xb != xa:
+            pts.append((xb, y))
+    for x, y in pts:
+        if not 0 <= y < 200:
+            continue
+        row = PIX + y * 160
+        if MEM[SCB + y] & 0x80:
+            if 0 <= x < 640:
+                MEM[row + x // 4] ^= (c & 3) << (6 - 2 * (x & 3))
+        elif 0 <= x < 320:
+            MEM[row + x // 2] ^= c << 4 if x & 1 == 0 else c
+
+
+_plain_rect = rect
+
+
+def rect(x0, y0, x1, y1, c, xor=False):
+    c = _color(c, y0, y1)
+    if xor:
+        _xor_rect(x0, y0, x1, y1, c)
+    else:
+        _plain_rect(x0, y0, x1, y1, c)
+
+
+_plain_clear = clear
+
+
+def clear(c=0):
+    """Fills the clip (the whole screen without one)."""
+    c = _color(c, 0, 199)
+    for y in range(200):
+        v = c * 0x55 if MEM[SCB + y] & 0x80 else c * 0x11
+        MEM[PIX + y * 160:PIX + y * 160 + 160] = bytes([v]) * 160
+
+
+for _n in ('plot', 'line', 'fill', 'rect', 'clear', 'blit', 'copy', 'text_at', 'draw'):
+    globals()[_n] = _with_clip(globals()[_n])
+
+
 # ---- test hooks (CPython only) ------------------------------------------
 
 def inject(e):

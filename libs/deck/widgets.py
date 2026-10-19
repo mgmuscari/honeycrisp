@@ -73,14 +73,35 @@ class Label(Widget):
 
     def set(self, text):
         """Show text instead (redrawn at once)."""
-        if text != self.text:
-            self.text = text
-            n = 8 * len(text)
-            if self.grows and n > self.w:
-                win = self.win
-                most = n if win is None else win.rect[2] - IX - 2 - self.x
-                self.w = n if n < most else most
-            self.redraw()
+        if text == self.text:
+            return
+        self.text = text
+        win = self.win
+        w = self.w
+        n = len(text) << 3
+        if n > w and self.grows:
+            most = n if win is None else win.rect[2] - IX - 2 - self.x
+            w = n if n < most else most
+            self.w = w
+        if win is None or not win.shown:
+            return
+        # (straight to the screen when nothing covers it: a clock's label
+        # once a second, measured; else the drawing rule's redraw)
+        r = win.rect
+        x = r[0] + IX + self.x
+        y = r[1] + IY + self.y
+        if screen.begin(win, (x, y, w, self.h)):
+            k = w >> 3
+            s = text[:k]
+            if len(s) < k:
+                s = s + ' ' * (k - len(s))
+            fg = self.fg
+            bg = self.bg
+            screen.text(x, y, s, screen.FG if fg is None else fg, screen.BG if bg is None else bg, self.font, win)
+            screen.end()
+        else:
+            screen.end()
+            win.redraw(self)
 
     def paint(self):
         win = self.win
@@ -151,8 +172,15 @@ class Button(Widget):
         return False
 
     def on_focus(self, on):
+        # the edge alone shows the focus (not the face and label)
         self.focused = on
-        self.redraw()
+        win = self.win
+        if win is None or not win.shown or self.pressed:
+            return
+        x, y = self.at()
+        screen.begin(win, (x, y, self.w, 12))
+        screen.frame(x, y, self.w, 12, screen.ACCENT if on else screen.DIM, win)
+        screen.end()
 
 
 def _face(b, face, ink):
@@ -298,8 +326,32 @@ class TextInput(Widget):
         return True
 
     def on_focus(self, on):
+        # the border and the caret's cell alone show the focus
         self.focused = on
-        self.redraw()
+        win = self.win
+        if win is None or not win.shown:
+            return
+        x, y = self.at()
+        w = self.w
+        c = screen.ACCENT if on else screen.DIM
+        e = x + 2 + (self.cells << 3)
+        screen.begin(win, (x, y, w, 10))
+        # what paint() shows of the box around the cells: its outline,
+        # the column inside its left edge, and what's right of the cells
+        screen.frame(x, y, w, 10, c, win)
+        screen.fill(x + 1, y + 1, 1, 8, c, win)
+        screen.fill(e, y + 1, x + w - 1 - e, 8, c, win)
+        k = self.caret
+        v = self.view
+        if v <= k < v + self.cells:
+            t = self.text
+            ch = t[k] if k < len(t) else ' '
+            fg = screen.FG
+            bg = screen.BG
+            if on:
+                fg, bg = bg, fg
+            screen.text(x + 2 + ((k - v) << 3), y + 1, ch, fg, bg, None, win)
+        screen.end()
 
 
 class Checkbox(Widget):

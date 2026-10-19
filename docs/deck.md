@@ -71,11 +71,11 @@ the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
 
 | Target (design) | Measured | Met? | Pinned at |
 |---|---|---|---|
-| A button press redraws only the button, inside one frame | 2.15 frames (the natives alone: 0.3) | no | ≤ 2.5 |
+| A button press redraws only the button, inside one frame | the redraw 2.25 frames (the natives alone: 0.3); through the ADB, the press's first pixels 6 frames after the button goes down (lead: ≤ 4) | no | ≤ 2.5; ≤ 7 |
 | Text input echoes a key inside one frame | 2.80 frames (natives: 0.2) | no | ≤ 3.0 |
-| Dragging holds ≥ 20 updates a second (now: the outline follows, any size; lead #L10) | outline 9.5/s at 120x64 (10.4 at 80x48, 7.9 at 200x100) | no | ≥ 8.5 |
-| The release moves the window within ~3 frames, 120x64 (#L10) | drag_end alone 5 frames (bare desk), 24 across a lower window; from the button's release to a settled screen (the verifier's meter, #13) 8 and 37 | no | ≤ 6 (drag_end) |
-| An idle loop costs ≤ 10% of a frame | 9.3% settled (iigs.wait: 4 frames at a time after 30 quiet ones; was 29.7%) | yes | ≤ 10% |
+| Dragging holds ≥ 20 updates a second (now: the outline follows, any size; lead #L10) | outline 14.9/s at every size with the pointer shown (iigs xor rect; 19.8/s with the pointer hidden during a drag) | no | ≥ 14.5 |
+| A release within ~3 frames (120x64); ≤ 12 across a lower window, end to end (#L10, lead) | button up to the last screen change: 11 frames on the bare desk, 15 across a lower window (iigs.clip; was 37) | no | ≤ 12, ≤ 16 |
+| An idle loop costs ≤ 10% of a frame | 1.3% (iigs.wait, woken by input or a pointer move, sleeping to the next timer; was 29.7%); 7.4% with a 1 Hz clock; the pointer's first move after quiet shows in 2 frames | yes | ≤ 10%; ≤ 10%; ≤ 2 |
 | A menu opens and closes with save-under, no full redraw | yes: restored byte for byte; open+close 12.8 frames, a highlight's move 4.25 | yes (as stated) | ≤ 14, ≤ 5 |
 | (not a design target) `import deck` | 2,797 frames (47 s) from 800K; with widgets 3,751 (62 s); from 140K 3,806 / 5,119 | — | — |
 
@@ -90,8 +90,9 @@ one cover check per redraw), and what remains is the VM's.
 **What closes them** (findings, each with the lead's ruling):
 - attribute access: a cached hash per interned name (inputq, after
   iigs.wait; #17, approved);
-- the drag's outline: `iigs.rect(..., xor=True)` (clipnative; #L11) and
-  exposure: `iigs.clip` (#L9); deck's draw/erase and drawing-rule seams
-  are ready for both;
+- the drag (xor outline and clipped exposure in use since main
+  89317cf): what remains is the pointer's hide and show each step (a
+  product call: hide it during a drag for 19.8/s) and the release's
+  natives at the lower window's full size;
 - import time: the disk reader (~1.2 KB a second; ~0.4 s a 512-byte
   block) or the bytecode cache (lead's call; mailbox #12 (deck-impl)).

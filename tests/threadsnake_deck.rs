@@ -345,10 +345,15 @@ fn deck_u4_input_on_the_machine() {
 /// its return is sleeping, the rest the loop's. 200 steps; the first 60
 /// (deck's lately-busy frames, IDLE_AFTER, and the start) aren't counted.
 fn idle_share() -> f64 {
-    let src = "import deck\nfrom deck import events\ndeck.start(320)\nw = deck.Window('IDLE', 20, 20, 160, 80)\nevents.capture(True)\nfor i in range(200):\n    events.step()\n";
+    idle_share_with("")
+}
+
+/// idle_share, with `extra` (lines of Python) after the window is made.
+fn idle_share_with(extra: &str) -> f64 {
+    let src = format!("import deck\nfrom deck import events\ndeck.start(320)\nw = deck.Window('IDLE', 20, 20, 160, 80)\n{extra}events.capture(True)\nfor i in range(200):\n    events.step()\n");
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&deck_disk()).unwrap();
-    r.load_program(src).unwrap();
+    r.load_program(&src).unwrap();
     let sleeps = [(rom_sym("igb_vbl"), rom_sym("ig_vblx")), (rom_sym("ev_wait"), rom_sym("ev_waitx"))];
     let (mut waiting, mut since, mut n, mut first, mut last) = (0u64, None, 0, None, 0u64);
     let o = r.exec_hook("run()", 12_000, honeycrisp::threadsnake::EVERY, &mut |m| {
@@ -374,22 +379,44 @@ fn idle_share() -> f64 {
 }
 
 /// U4's target (the design's): a settled idle deck loop costs at most 10%
-/// of a frame. Met with iigs.wait (main 2bb0847): after IDLE_AFTER quiet
-/// frames deck sleeps IDLE_WAIT frames at a time, an event waking it at
-/// once (stepping every frame it was 29.7%).
+/// of a frame. Met with iigs.wait: deck sleeps up to IDLE_WAIT frames or
+/// to the next timer, an event or a pointer move waking it at once
+/// (measured 1.3%; stepping every frame it was 29.7%).
 #[test]
 fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
     let share = idle_share();
     assert!(share <= 0.10, "idle loop {:.1}% of a frame", 100.0 * share);
 }
 
+/// idle_share with a clock, as the demo's: a label set once a second.
+fn idle_with_a_clock() -> f64 {
+    idle_share_with("from deck.widgets import Label\nl = w.add(Label('0', 4, 4))\nn = [0]\ndef tick():\n    n[0] += 1\n    l.set(str(n[0]))\ndeck.every(60, tick)\n")
+}
+
+/// The lead's target for it: at most 10% with the demo's clock (the
+/// verifier's probe found 50.6%: a timer restarted the busy spell).
+/// Met once wait woke on pointer moves (main 6feb552) and deck could
+/// sleep to the next timer: measured 7.4% (1.3% with no clock).
+#[test]
+fn deck_u4_idle_with_a_clock_costs_at_most_a_tenth_of_a_frame() {
+    let share = idle_with_a_clock();
+    assert!(share <= 0.10, "idle loop with a clock {:.1}% of a frame", 100.0 * share);
+}
+
+thread_local! {
+    /// drag_rate's last release, end to end, in frames.
+    static END_TO_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A deck app whose window `w` (W x H) is dragged by its title through
 /// the ADB for 120 frames, the pointer moving (dx, dy) a frame: the
-/// outline's moves a second, counted by the app in ticks, and the frames
-/// the release took (the window's one move).
+/// outline's moves a second, counted by the app in ticks, and the
+/// release end to end: from the button's up to the screen's last change.
 fn drag_rate(w: i32, h: i32, dx: i32, dy: i32, lower: bool) -> (f64, u64) {
+    let tweak = std::env::var("DECK_DRAG_TWEAK").unwrap_or_default().replace(';', "\n");
     let src = format!("import deck, iigs
-from deck import wm
+from deck import wm, events
+{tweak}
 deck.start(320)
 {}w = deck.Window('DRAG', 20, 20, {w}, {h})
 n = [0, 0, 0]
@@ -414,7 +441,7 @@ def timed():
 wm.drag_end = timed
 deck.after(1, lambda: print('ready'))
 deck.run()
-print(n[0], n[2] - n[1], rel[0])
+print(n[0], n[2] - n[1], rel[0], w.rect)
 ", if lower { "low = deck.Window('LOW', 100, 60, 180, 120)\n" } else { "" });
     let mut r = running(&src);
     let tx0 = r.m.sys.scc.b.tx.len();
@@ -431,41 +458,67 @@ print(n[0], n[2] - n[1], rel[0])
         y += dy;
         point(&mut r, x, y, true, 1);
     }
-    point(&mut r, x, y, false, 10);
+    // the release, end to end (the verifier's meter, #13): from the
+    // button's up to the screen's last change (SHR bytes hashed a frame)
+    // (mouse_to sends nothing while a report is pending: wait for the
+    // ADB to be idle, then the up, and check it was sent)
+    while !r.m.sys.adb.mouse_idle() { r.frames(1); }
+    r.m.mouse_to(honeycrisp::video::BORDER_X as i32 + 2 * x, honeycrisp::video::BORDER_Y as i32 + y, false);
+    assert!(!r.m.sys.adb.mouse_button(), "the button's up was sent");
+    let shr = |r: &Repl| r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+    let mut prev = shr(&r);
+    let mut last_change = 0;
+    for f in 1..=60 {
+        r.frames(1);
+        let now = shr(&r);
+        if now != prev { last_change = f; }
+        prev = now;
+    }
+    eprintln!("the release, button up to the last change: {last_change} frames");
+    END_TO_END.with(|e| e.set(last_change));
     key(&mut r, 27, 30);
     let out = until_prompt(&mut r, tx0, 600).replace('\r', "");
     let last = out.lines().filter(|l| !l.is_empty() && *l != "ready" && !l.starts_with(">>>")).last().unwrap_or("").to_string();
-    let v: Vec<u64> = last.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    assert!(!last.contains("(20, 20,"), "the release moved the window: {last}");
+    let v: Vec<u64> = last.split_whitespace().take(3).filter_map(|t| t.parse().ok()).collect();
     assert_eq!(v.len(), 3, "{out}");
     assert!(v[0] >= 10, "the outline hardly moved: {out}");
     let rate = (v[0] - 1) as f64 * 60.0 / v[1] as f64;
-    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: the outline {} moves in {} frames: {rate:.1} a second; the release {} frames", if lower { " across a lower window" } else { "" }, v[0], v[1], v[2]);
-    (rate, v[2])
+    let e2e = END_TO_END.with(|e| e.get());
+    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: the outline {} moves in {} frames: {rate:.1} a second; the release {} frames in the app, {e2e} end to end", if lower { " across a lower window" } else { "" }, v[0], v[1], v[2]);
+    (rate, e2e)
 }
 
-/// The outline drag as it stands (lead #L10), pinned against creeping
-/// back: a 120 x 64 window over the bare desk, dragged through the ADB.
-/// Measured 2026-10-18 with save-under edges: the outline 9.1 a second,
-/// the release 5 frames (mailbox #14 (deck-impl)).
+/// The outline drag as it stands (lead #L10), with iigs.clip and the xor
+/// rect (main 89317cf), pinned against creeping back. Measured
+/// 2026-10-19 through the ADB, 320: the outline 14.9 a second at any
+/// size (the pointer shown: its hide and show are ~0.9 frames a step;
+/// hidden, 19.8); the release, button up to the screen's last change,
+/// 11 frames at 120 x 64 on the bare desk, 15 across a lower window
+/// (was 37 before the native clip).
 #[test]
 fn deck_drag_rate_is_pinned() {
     let (rate, release) = drag_rate(120, 64, 2, 1, false);
-    assert!(rate >= 8.5, "{rate:.1} a second");
-    assert!(release <= 6, "the release took {release} frames");
+    assert!(rate >= 14.5, "{rate:.1} a second");
+    assert!(release <= 12, "the release: {release} frames");
+    let (rate, release) = drag_rate(120, 64, 2, 1, true);
+    assert!(rate >= 14.5, "across a window: {rate:.1} a second");
+    assert!(release <= 16, "the release across a window: {release} frames");
 }
 
-/// #L10's targets: the outline follows at 20 a second or more, any size;
-/// a 120 x 64 release within 3 frames. Not met with save-under edges (a
-/// 1-byte column costs a grab row and a blit row per pixel row, and the
-/// pointer's hide and show ~0.9 frames a step); needs a native XOR
-/// outline (mailbox #13, #14 (deck-impl)).
+/// #L10's targets: the outline follows at 20 a second or more; a release
+/// across a lower window within 12 frames, end to end. Not met (14.9 and
+/// 15): the pointer's hide and show each step (19.8 a second with it
+/// hidden during a drag: a product call, asked), and the release's copy,
+/// desk fill and the lower window's chrome natives at its full size
+/// (mailbox #21 (deck-impl)).
 #[test]
-#[ignore = "needs a native XOR outline (mailbox #13, #14 (deck-impl))"]
+#[ignore = "the pointer's cost during a drag; the release's natives (mailbox #21 (deck-impl))"]
 fn deck_drag_holds_20_updates_a_second() {
-    let (rate, release) = drag_rate(120, 64, 2, 1, false);
-    assert!(rate >= 20.0 && release <= 3, "120x64: {rate:.1} a second, release {release} frames");
-    let (rate, _) = drag_rate(300, 180, 2, 1, false);
-    assert!(rate >= 20.0, "300x180: {rate:.1} a second");
+    let (rate, _) = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 20.0, "120x64: {rate:.1} a second");
+    let (rate, release) = drag_rate(120, 64, 2, 1, true);
+    assert!(rate >= 20.0 && release <= 12, "across a window: {rate:.1} a second, release {release} frames");
 }
 
 /// A probe (not a pin): the drag rate at several window sizes.
@@ -568,6 +621,59 @@ fn deck_u5_press_and_echo_are_pinned() {
     let (press, _, echo) = press_click_echo();
     assert!(press <= 2.5, "a press: {press:.2} frames");
     assert!(echo <= 3.0, "an echo: {echo:.2} frames");
+}
+
+/// A press through the ADB as a user makes it (the verifier's meter):
+/// frames from the button's going down to the first changed byte in the
+/// widget's box, the focus coming from a TextInput (WIDGET_APP), for
+/// each of three presses.
+fn press_to_pixels() -> Vec<u64> {
+    let src = format!("{WIDGET_APP}deck.after(1, lambda: print('ready'))\ndeck.run()\n");
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains("ready") { break; }
+        r.frames(1);
+    }
+    // the button: content (4, 40) of a window at (20, 20): screen (28, 72), 40 x 12
+    point(&mut r, 40, 78, false, 60);
+    let bytes = |r: &Repl| (72..84).flat_map(|y| { let a = 0x1_2000 + y * 160 + 14; r.m.sys.mem.slow[a..a + 20].to_vec() }).collect::<Vec<u8>>();
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let before = bytes(&r);
+        r.m.mouse_to(honeycrisp::video::BORDER_X as i32 + 80, honeycrisp::video::BORDER_Y as i32 + 78, true);
+        let mut n = 0;
+        for f in 1..=60 {
+            r.frames(1);
+            if bytes(&r) != before { n = f; break; }
+        }
+        times.push(n);
+        point(&mut r, 40, 78, false, 30);
+        // the focus back to the text input, as the next press finds it
+        point(&mut r, 40, 45, true, 4);
+        point(&mut r, 40, 45, false, 30);
+        point(&mut r, 40, 78, false, 30);
+    }
+    eprintln!("a press's pixels: {times:?} frames");
+    times
+}
+
+/// A press's pixels as they stand, pinned (the verifier found 10, 17
+/// the first time: the focus's full repaint came first). Measured 6:
+/// ~2 of event latency, the press found by inline tests, the face drawn,
+/// then the focus moved (its own repaint the indicator alone).
+#[test]
+fn deck_u5_a_press_shows_within_7_frames() {
+    let t = press_to_pixels();
+    assert!(t.iter().all(|&n| (1..=7).contains(&n)), "{t:?}");
+}
+
+/// The lead's target: within 4 frames.
+#[test]
+#[ignore = "~2 frames of event latency and ~4 of Python to the face (mailbox #22 (deck-impl))"]
+fn deck_u5_a_press_shows_within_4_frames() {
+    let t = press_to_pixels();
+    assert!(t.iter().all(|&n| (1..=4).contains(&n)), "{t:?}");
 }
 
 /// The design's targets: a button press redraws only the button inside
@@ -753,4 +859,45 @@ fn deck_a_second_import_is_instant_at_the_prompt() {
     let n = m;
     eprintln!("a second import under run(): {n} frames");
     assert!(n <= 240, "under run(): {n} frames");
+}
+
+/// A probe for development (not a pin): DECK_RUN=FILE runs FILE on the
+/// machine with deck's disk and prints what it printed.
+#[test]
+#[ignore]
+fn deck_run() {
+    let Ok(f) = std::env::var("DECK_RUN") else { return };
+    let (out, _) = machine(&std::fs::read_to_string(f).unwrap(), &deck_disk(), 20_000).unwrap();
+    eprintln!("{out}");
+}
+
+/// The pointer's first move after a quiet spell shows at once: iigs.wait
+/// wakes on a move (main 6feb552), so deck sleeps long and still follows.
+/// Frames from the ADB move to the screen's first change, after 200
+/// quiet frames, three times.
+#[test]
+fn deck_the_pointers_first_move_after_quiet_shows_at_once() {
+    let src = format!("{WIDGET_APP}deck.after(1, lambda: print('ready'))\ndeck.run()\n");
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains("ready") { break; }
+        r.frames(1);
+    }
+    let shr = |r: &Repl| r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+    let mut times = Vec::new();
+    for k in 0..3 {
+        r.frames(200);
+        while !r.m.sys.adb.mouse_idle() { r.frames(1); }
+        let before = shr(&r);
+        r.m.sys.adb.mouse_move(if k % 2 == 0 { 6 } else { -6 }, 3, false);
+        let mut n = 0;
+        for f in 1..=30 {
+            r.frames(1);
+            if shr(&r) != before { n = f; break; }
+        }
+        times.push(n);
+    }
+    eprintln!("the pointer's first move after quiet: {times:?} frames");
+    assert!(times.iter().all(|&n| (1..=2).contains(&n)), "{times:?}");
 }
