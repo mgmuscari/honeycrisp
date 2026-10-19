@@ -27,6 +27,16 @@ between. Design: `docs/design/pythia-web.md`.
    browser's reload, which asks first if runs are unsaved) stops it at
    once. After a KILL, the next Run resets the machine
    to revive the card, as F12 does on the desktop.
+
+   A session is a conversation. When the agent is done it hands the
+   machine back, its message on the screen, and the status line says
+   *Your turn*: try what it made, then type a reply in the Say field
+   (Return resumes it, with your words and its whole history) or press
+   **Resume** to let it go on. **End** (or Pythia → End Session, or F3 on
+   the screen) ends the session; its answer is the last hand-back's. One
+   session is one run in the log, its turns marked by `handback` and
+   `resume` records. The step limit counts per turn, with a cap of ten
+   turns' worth for the session.
 4. **Save Run Logs** downloads every run this tab has made, as one JSONL
    file in the training-log format (`docs/pythia/training-log.md`), frames
    included. The runs stay in the tab until you close it, even through

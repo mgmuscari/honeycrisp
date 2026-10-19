@@ -28,6 +28,8 @@ object per line:
 | `call` | each model call | `step`, `call`, `messages`, `observation`, `reasoning`, `schema` |
 | `result` | the step's action has run | `step`, `outcome` |
 | `summary` | the history is compacted | `history` (what aged out), `summary` |
+| `handback` | a conversation's turn ends: the agent hands the machine to the user | `step`, `message` |
+| `resume` | the user hands it back | `step`, `said` (their words; empty: go on) |
 | `end` | the run ends | `state` (`Done`, `Failed` or `Interrupted`), `why`, `steps`, `calls` |
 
 A `call`'s `messages` is exactly what the model was sent and gave back,
