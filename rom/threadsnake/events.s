@@ -288,7 +288,8 @@ ev_events:
         rts
 
 ; wait(frames): sleep until an event is queued (capturing) or frames
-; frames pass, frames 0-32767; True if events wait, else False. A long
+; frames pass, frames 0-32767; True if events wait, else False. While
+; capturing a pointer move ends it too (False: a move is no event). A long
 ; native: vm_poll at every turn (Ctrl-C, KILL, an exec's time, and the
 ; frame clock's sample, so the voices and the capture go on), a few
 ; hundred cycles apart. The frames are ig_fc's, from the entry.
@@ -319,18 +320,28 @@ ev_wait:
         bne @rng
         lda m0
         bmi @rng
-        pha                     ; 3,s: the frames
+        pha                     ; 7,s: the frames
         lda f:ig_fc
-        pha                     ; 1,s: the count at the entry
+        pha                     ; 5,s: the count at the entry
+        lda f:ig_my
+        pha                     ; 3,s, 1,s: the pointer at the entry
+        lda f:ig_mx
+        pha
 @w:     lda f:ev_on
         beq @t
         lda f:ev_n
         ora f:ev_drop
         bne @yes
+        lda f:ig_mx             ; capturing, a move ends it too (deck: the
+        cmp 1,s                 ; cursor's first move after a quiet spell
+        bne @no                 ; lagged up to 4 frames); not an event:
+        lda f:ig_my             ; False
+        cmp 3,s
+        bne @no
 @t:     lda f:ig_fc
         sec
-        sbc 1,s
-        cmp 3,s
+        sbc 5,s
+        cmp 7,s
         bcs @no
         jsl vm_poll_l
         bra @w
@@ -340,6 +351,8 @@ ev_wait:
         bra @r
 @no:    ldx #C_FALSE
 @r:     pla
+        pla
+        pla
         pla
         stx r0
         stz r0+2
