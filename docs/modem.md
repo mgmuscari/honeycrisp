@@ -14,7 +14,10 @@ turn it on** (design: `docs/design/honeycrisp-modem.md`).
   address it reached), how it went, and the bytes each way.
 - **Web:** **Machine › Modem…**. The switch is for this visit only and is
   never saved. TCP goes through your own relay (below). The same window
-  lists this visit's calls.
+  lists this visit's calls, takes an "Also allow" list (as the desktop's),
+  and pins a certificate for a host. The page checks the destination
+  before it opens anything (audit F3); a `ws(s)://` name the browser
+  resolves is noted in the log, since where it points can't be checked.
 
 What an enabled modem means: programs on the machine, an agent's included,
 can reach the network. On the desktop today, private destinations

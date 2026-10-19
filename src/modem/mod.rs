@@ -334,6 +334,11 @@ pub struct Modem {
     /// bytes on the wire per byte typed, and showed the typing's timing).
     tx_wait: Vec<u8>,
     tx_at: u64,
+    /// The destination policy, checked here before the transport is asked
+    /// to dial (audit F3: on the web a ws:// dial goes from the browser,
+    /// past the relay's check). Where an address is known without a lookup
+    /// (an IP, localhost); a name the browser resolves is logged.
+    policy: Option<policy::Policy>,
     /// Plaintext dropped at an AT+TLS (held, or arriving while securing):
     /// it must never pass for data from the verified server (mailbox #9 R2).
     discarded: usize,
@@ -373,6 +378,7 @@ impl Modem {
             discarded: 0,
             tx_wait: Vec::new(),
             tx_at: 0,
+            policy: None,
         }
     }
 
@@ -408,6 +414,31 @@ impl Modem {
         self.held.clear();
         self.line.clear();
         self.esc = 0;
+    }
+
+    /// Check every dial against `p` before the transport sees it.
+    pub fn set_policy(&mut self, p: policy::Policy) {
+        self.policy = Some(p);
+    }
+
+    /// Why `target` may not be dialled, if the policy says so for an
+    /// address known here; a name the browser will resolve is noted.
+    fn refused_by_policy(&mut self, target: &Target) -> Option<String> {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let p = self.policy.as_ref()?;
+        let host = target.host.to_ascii_lowercase();
+        let addrs: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![ip]
+        } else if host == "localhost" || host.ends_with(".localhost") {
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)]
+        } else {
+            if target.scheme == Scheme::Ws {
+                let note = format!("modem: {}: {} is resolved by the browser (where it points isn't checked here)", target.describe(), target.host);
+                self.notes.push(note);
+            }
+            return None;
+        };
+        addrs.into_iter().find_map(|ip| p.check(SocketAddr::new(ip, target.port)).err())
     }
 
     /// A line of the host's own for the log (a pin set, say).
@@ -690,6 +721,12 @@ impl Modem {
         let Some(target) = Target::parse(number) else { return Err(()) };
         self.log.push(Call { at: self.now, target: target.describe(), addr: None, trust: None, result: String::new(), sent: 0, received: 0, ended: None });
         if target.scheme == Scheme::Tls && !target.verify { self.mark_cert_none(); }
+        if let Some(why) = self.refused_by_policy(&target) {
+            self.finish_dial(&format!("NO CARRIER: {why}"));
+            self.reason = Some(why);
+            self.result(Code::NoCarrier);
+            return Ok(());
+        }
         self.reason = None;
         self.telnet = Telnet::Data;
         let wait = self.cfg.s[7].max(1) as u64 * TICKS_PER_SECOND;

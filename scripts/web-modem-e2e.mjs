@@ -213,6 +213,9 @@ try {
     const c = [...d.querySelectorAll("label.check")].find((l) => l.querySelector(".t")?.dataset.text.startsWith("Modem on"));
     if (!c.querySelector("input").checked) c.querySelector("input").click();
     set("Relay", url); set("Token", token);
+    // The local servers are on this computer: allowed for this visit, as
+    // the desktop's --modem-allow (the core checks it before the page dials).
+    set("Also allow", "127.0.0.1");
   }`, relayUrl, token);
   };
   await setup();

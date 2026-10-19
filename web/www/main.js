@@ -310,7 +310,7 @@ async function powerOn() {
     // Pythia's card goes in at power on, so the guest sees it at boot.
     card = pythiaSetUp();
     if (card) emu.insert_pythia();
-    if (MODEM.on) emu.set_modem(true);
+    if (MODEM.on) { emu.set_modem(true); try { emu.modem_allow(MODEM.allow); } catch { /* checked when saved */ } }
   } catch (e) {
     ac?.close();
     await ui.alertBox("The machine won't start", String(e));
@@ -831,7 +831,7 @@ function faultEditor(f, where, change) {
 // that), this tab's runs, and the model calls in flight.
 // ---- The modem (modem.js): off at every visit; the relay URL is saved,
 // the token only if the visitor asks.
-const MODEM = { on: false, relay: modem.loadRelay() };
+const MODEM = { on: false, relay: modem.loadRelay(), allow: "" };
 const relayToken = new modem.Token();
 const link = new modem.ModemLink(() => MODEM.relay, () => relayToken.value);
 
@@ -869,9 +869,10 @@ function pinForm() {
 
 /** Modem on or off, the relay and its token, and a test of both. */
 async function modemSettings() {
-  const d = { on: MODEM.on, relay: MODEM.relay };
+  const d = { on: MODEM.on, relay: MODEM.relay, allow: MODEM.allow };
   await ui.dialog((inner, done) => {
     const url = textField("Relay", d.relay, { placeholder: modem.DEFAULT_RELAY });
+    const allow = textField("Also allow", d.allow, { placeholder: "e.g. 192.168.1.20:6400" });
     const tok = textField("Token", "", { type: "password", autocomplete: "new-password", placeholder: relayToken.value ? "(kept)" : "from the launcher's Web relay" });
     const status = ui.el("p", { class: "note" });
     const problem = ui.el("p", { class: "note problem" });
@@ -886,6 +887,8 @@ async function modemSettings() {
       const p = modem.relayProblem(url.input.value);
       if (p) { ui.setText(problem, p); return; }
       d.relay = url.input.value.trim();
+      d.allow = allow.input.value.trim();
+      if (emu) { try { emu.modem_allow(d.allow); } catch (e) { ui.setText(problem, String(e)); return; } }
       if (tok.input.value.trim()) relayToken.set(tok.input.value);
       done(d);
     };
@@ -893,7 +896,8 @@ async function modemSettings() {
       ui.el("h2", {}, ui.t("Modem", "b")),
       ui.check("Modem on the modem port (this visit only)", d.on, (on) => { d.on = on; }),
       ui.el("p", { class: "note" }, ui.t("Programs on this machine, an agent's included, can then reach the internet. TCP goes through your relay; wss:// services directly.")),
-      url.row, tok.row,
+      url.row, tok.row, allow.row,
+      ui.el("p", { class: "note" }, ui.t("Also allow: private addresses (this computer, the LAN) the modem may dial, ip[/prefix][:port], comma-separated; this visit only.")),
       ui.el("p", { class: "note" }, ui.t("The token is kept for this visit only, never stored.")),
       ui.el("div", { class: "row" }, ui.button("Test Relay", test)),
       status, problem,
@@ -906,6 +910,7 @@ async function modemSettings() {
     if (!saved) return;
     MODEM.relay = saved.relay;
     modem.saveRelay(saved.relay);
+    MODEM.allow = saved.allow;
     if (saved.on !== MODEM.on) {
       MODEM.on = saved.on;
       if (!MODEM.on) link.closeAll();

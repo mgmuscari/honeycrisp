@@ -134,6 +134,9 @@ pub struct Emulator {
     /// Certificates pinned this visit (`modem_pin`), kept across the
     /// modem's switching; never saved.
     pins: honeycrisp::modem::tls::Pins,
+    /// The destination policy's list for this visit (`modem_allow`), as
+    /// the desktop's --modem-allow; never saved.
+    policy: honeycrisp::modem::policy::Policy,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -171,7 +174,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(),
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), policy: Default::default(),
         })
     }
 
@@ -221,7 +224,10 @@ impl Emulator {
             // ever carry ciphertext for a tls:// call.
             let (pipe, host) = honeycrisp::modem::pipe::pipe();
             let tls = honeycrisp::modem::tls::Tls::new(pipe, honeycrisp::modem::tls::Trust::new(self.pins.clone()));
-            self.m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tls)));
+            let mut modem = honeycrisp::modem::Modem::new(Box::new(tls));
+            // The policy before anything reaches the page (audit F3).
+            modem.set_policy(self.policy.clone());
+            self.m.sys.modem = Some(modem);
             self.modem = Some(host);
         } else {
             if let Some(m) = self.m.sys.modem.as_mut() { m.power_cycle("modem off"); }
@@ -239,6 +245,19 @@ impl Emulator {
         if host.is_empty() || host.contains(['/', ' ', ':']) { return Err(format!("{host:?}: a host name, no port or scheme")); }
         self.pins.add_pem(host, pem.as_bytes())?;
         if let Some(m) = self.m.sys.modem.as_mut() { m.note(&format!("pinned a certificate for {host}")); }
+        Ok(())
+    }
+
+    /// The private destinations the modem may also dial, as the desktop's
+    /// --modem-allow (`ip[/prefix][:port]`, comma-separated; "" for none):
+    /// the page's, host only, this visit only. Logged.
+    pub fn modem_allow(&mut self, list: &str) -> Result<(), String> {
+        let p = honeycrisp::modem::policy::Policy::parse(list)?;
+        self.policy = p.clone();
+        if let Some(m) = self.m.sys.modem.as_mut() {
+            m.set_policy(p);
+            m.note(&format!("also allowed: {}", if list.trim().is_empty() { "nothing" } else { list.trim() }));
+        }
         Ok(())
     }
 
@@ -767,6 +786,42 @@ mod tests {
         let out = e.modem_out(id);
         assert!(out.len() > 100 && out[0] == 0x16, "a ClientHello: {:02X?}", &out[..out.len().min(8)]);
         assert!(!String::from_utf8_lossy(&out).contains("GET "), "never plaintext");
+    }
+
+    /// Audit F3: the policy is checked in the core before the page is
+    /// asked to open anything: a ws:// dial to this computer went straight
+    /// from the browser, past the relay's check. Where the browser resolves
+    /// a name (ws:// and wss://), the log says so.
+    #[test]
+    fn the_policy_is_checked_before_the_page_dials() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        for number in ["ws://127.0.0.1:6502/", "ws://localhost:6502/x", "ws://[::1]:80/", "127.0.0.1:7", "tls://10.0.0.1:443"] {
+            guest_types(&mut e, &format!("ATDT{number}\r"));
+            assert_eq!(e.modem_dial(), "", "{number}: the page isn't asked to open it");
+            assert!(guest_reads(&mut e).contains("NO CARRIER"), "{number}");
+            let call = JSON_last(&e.modem_log());
+            assert!(call["result"].as_str().unwrap().contains("not allowed"), "{number}: {call}");
+        }
+        // The page's "Also allow" (as --modem-allow) lets a listed one through.
+        assert!(e.modem_allow("not an address").is_err());
+        e.modem_allow("127.0.0.1:7").unwrap();
+        guest_types(&mut e, "ATDT127.0.0.1:7\r");
+        assert!(e.modem_dial().contains("127.0.0.1"), "allowed: the page is asked to dial");
+        e.modem_notes();
+        e.reset();
+        guest_types(&mut e, "ATDTwss://echo.example/ws\r");
+        let d = e.modem_dial();
+        assert!(d.contains("wss://echo.example/ws"), "a public name goes ahead: {d}");
+        assert!(e.modem_notes().contains("modem: wss://echo.example/ws: echo.example is resolved by the browser"));
+    }
+
+    #[allow(non_snake_case)]
+    fn JSON_last(log: &str) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(log).unwrap().as_array().unwrap().last().unwrap().clone()
     }
 
     #[test]

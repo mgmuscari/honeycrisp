@@ -61,6 +61,7 @@ test("a pinned tls:// call from the built wasm, through the relay", { skip: miss
     const until = async (what, f, ms = 20_000) => { const t = Date.now(); while (!f()) { assert.ok(Date.now() - t < ms, `never ${what}`); await frame(); } };
     for (let i = 0; i < 240; i++) await frame(); // boot to >>>
     emu.set_modem(true);
+    emu.modem_allow("127.0.0.1,::1"); // the local server, as --modem-allow (audit F3: the core checks first)
     await type("import iigs\n");
 
     // Not pinned: the certificate isn't trusted; nothing in the clear.
