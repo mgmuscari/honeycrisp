@@ -25,14 +25,29 @@ pub const FILES: &[(&str, &str)] = &[
     ("wm.py", include_str!("../libs/deck/wm.py")),
 ];
 
+/// The network packages beside it (design honeycrisp-modem U7; mailbox
+/// #3, modem-reviewer: Threadsnake reads 3.5" drive 2 only, so one disk):
+/// socket (with the card for both) and ssl.
+pub const NET_FILES: &[(&str, &[(&str, &str)])] = &[
+    ("socket", &[
+        ("CARD.txt", include_str!("../libs/socket/CARD.txt")),
+        ("__init__.py", include_str!("../libs/socket/__init__.py")),
+    ]),
+    ("ssl", &[
+        ("__init__.py", include_str!("../libs/ssl/__init__.py")),
+    ]),
+];
+
 /// The package folder as the disk carries it: each .py stripped
 /// (`strip`), CARD.txt as it is.
 pub fn nodes() -> Vec<Node> {
-    let files = FILES.iter().map(|(n, s)| {
+    let folder = |files: &[(&str, &str)]| files.iter().map(|(n, s)| {
         let text = if n.ends_with(".py") { strip(s) } else { s.to_string() };
         Node::File(n.to_string(), text.into_bytes())
     }).collect();
-    vec![Node::Dir("deck".into(), files)]
+    let mut out = vec![Node::Dir("deck".into(), folder(FILES))];
+    out.extend(NET_FILES.iter().map(|(dir, files)| Node::Dir(dir.to_string(), folder(files))));
+    out
 }
 
 /// deck's disk: an 800K ProDOS image, volume DECK, folder deck, the
@@ -185,6 +200,27 @@ mod tests {
         let mut embedded: Vec<String> = super::FILES.iter().map(|(n, _)| n.to_string()).collect();
         embedded.sort();
         assert_eq!(embedded, on_disk);
+    }
+
+    /// The same for the network packages: libs/socket and libs/ssl, all
+    /// of each, and no other package beside them.
+    #[test]
+    fn net_files_are_libs_socket_and_ssls() {
+        for (dir, files) in super::NET_FILES {
+            let path = format!("{}/libs/{dir}", env!("CARGO_MANIFEST_DIR"));
+            let mut on_disk: Vec<String> = std::fs::read_dir(&path).unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.') && n != "__pycache__")
+                .collect();
+            on_disk.sort();
+            let mut embedded: Vec<String> = files.iter().map(|(n, _)| n.to_string()).collect();
+            embedded.sort();
+            assert_eq!(embedded, on_disk, "{dir}");
+        }
+        let mut libs: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/libs")).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect();
+        libs.sort();
+        assert_eq!(libs, ["deck", "socket", "ssl"], "a package in libs/ that the disk doesn't carry");
     }
 
     /// strip: comments, blank lines and all but a docstring's first line

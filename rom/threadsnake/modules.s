@@ -3267,6 +3267,7 @@ ig_textmode:
         THUNK bi_events, ev_events_l    ; (events.s)
         THUNK bi_wait, ev_wait_l
         THUNK bi_clip, cl_clip_l        ; (iigs.clip: text.s)
+        THUNK bi_serial, sr_serial_l    ; (iigs.serial: serial.s)
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l

@@ -1023,8 +1023,8 @@ impl App {
             ui.end_row();
 
             ui.label("Libraries");
-            if ui.checkbox(&mut cfg.deck, "Deck library in drive 2 (import deck: windows, buttons, menus)")
-                .on_hover_text("Puts the deck UI library's disk (3.5\", volume DECK) in drive 2 for Threadsnake programs. Its API card: /DECK/deck/CARD.txt")
+            if ui.checkbox(&mut cfg.deck, "Library disk in drive 2 (import deck; import socket, ssl)")
+                .on_hover_text("Puts the library disk (3.5\", volume DECK) in drive 2 for Threadsnake programs: deck, the UI library (windows, buttons, menus), and socket and ssl, for the modem. Their cards: /DECK/deck/CARD.txt, /DECK/socket/CARD.txt")
                 .changed() {
                 changed = true;
             }

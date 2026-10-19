@@ -375,6 +375,7 @@ ig_names:
         .byte 9,"<text_at>", 6,"<font>", 6,"<grab>" ; (text.s)
         .byte 8,"<events>", 6,"<wait>"  ; (events.s)
         .byte 6,"<clip>"                ; (iigs.clip: text.s)
+        .byte 8,"<serial>"              ; (iigs.serial: serial.s)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

@@ -931,7 +931,9 @@ mod tests {
     fn cards_finds_a_packages_card() {
         let img = crate::deck::image().unwrap();
         let want = crate::deck::FILES.iter().find(|f| f.0 == "CARD.txt").unwrap().1;
-        assert_eq!(super::cards(&img), vec![("/DECK/deck/CARD.txt".to_string(), want.to_string())]);
+        let net = crate::deck::NET_FILES[0].1.iter().find(|f| f.0 == "CARD.txt").unwrap().1;
+        // deck's, and the network packages' (one card, socket's, for socket and ssl)
+        assert_eq!(super::cards(&img), vec![("/DECK/deck/CARD.txt".to_string(), want.to_string()), ("/DECK/socket/CARD.txt".to_string(), net.to_string())]);
         let f = |n: &str, s: &str| Node::File(n.into(), s.as_bytes().to_vec());
         // a folder that isn't a package, and a package with no card: none
         let plain = build(&[Node::Dir("notes".into(), vec![f("CARD.txt", "x\n")]), Node::Dir("pkg".into(), vec![f("__init__.py", "")])], "W", BLOCKS_140K).unwrap();

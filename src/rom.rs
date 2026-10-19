@@ -73,6 +73,8 @@ rom_files!(
     // bank $FF from $E000, below the bridge, seen from bank 0 too
     "threadsnake/track.s",
     "threadsnake/track_emu.s",
+    // the modem port's natives, below the bridge too
+    "threadsnake/serial.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".

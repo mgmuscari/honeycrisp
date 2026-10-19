@@ -946,6 +946,38 @@ running machine) and listed in Pythia's reference.
   colours are right only for lines 184-199. A key ends it and is
   taken; Ctrl-C raises KeyboardInterrupt.
 
+## socket and ssl (the modem)
+
+`socket` and `ssl` are pure-Python packages on the library disk (beside
+`deck`, volume DECK in 3.5" drive 2), not ROM. They drive the machine's
+modem (Honeycrisp's, on the SCC's channel A) with Hayes AT commands
+through one native, `iigs.serial(data, n, ticks)`; the modem dials, and
+for `ssl` does the TLS handshake itself (Threadsnake can't in useful
+time). Off unless the machine's modem is on: then `OSError [Errno 19]`.
+
+- `recv` returns a `str` (strs are bytes here; there is no `bytes`), at
+  most 256 bytes a call; `sendall` and `send` take a str or a bytearray.
+  Code meant for both writes `bytearray('...', 'ascii')` and compares
+  bytearrays.
+- Timeouts are whole seconds (there are no floats).
+- One connection at a time (one modem). A second open socket's
+  `connect` is `OSError [Errno 16]`; a call no live socket owns (a
+  program ended holding it) is hung up by the next `connect`, and
+  `socket.hangup()` frees the line by hand.
+- `ConnectionRefusedError` is `socket.ConnectionRefusedError` (an
+  `OSError`); it isn't a builtin here. `socket.timeout` is
+  `TimeoutError`. An error's text carries `[Errno N]`, but it has no
+  `errno` attribute.
+- `ssl.wrap_socket` returns the same socket, upgraded in place (no
+  `SSLSocket` type); `ssl.SSLCertVerificationError` is an `SSLError`
+  only (CPython's is also a `ValueError`). `CERT_NONE` is per
+  connection and the machine logs it.
+- Only `AF_INET`, `SOCK_STREAM`, dialling out: no `bind`, `listen`,
+  `accept`, UDP, `makefile`, or name lookups (`connect` takes a name).
+
+Pinned by `tests/threadsnake_socket.rs`, which also runs one program on
+CPython (real sockets) and on the machine against the same echo server.
+
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an
