@@ -4,8 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { parseManifest, sha256Hex, memoryCache, idbCache, openLibrary, sizeLabel, needsProblem, DEFAULT_URL } from "../www/library.js";
-import { upgrade, DB_VERSION } from "../www/store.js";
+import { parseManifest, sha256Hex, memoryCache, idbCache, openLibrary, sizeLabel, needsProblem, offlineNote, DEFAULT_URL } from "../www/library.js";
 
 const BASE = "https://disks.example.test/lib/library.json";
 const bytes = (n, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
@@ -75,6 +74,17 @@ test("an unknown kind or an unmet need still lists the disk, disabled with the r
   assert.equal(m.disks[2].problem, "");
   assert.equal(parseManifest(manifest(), BASE, "0.2.6").disks[0].problem, "Needs Honeycrisp 0.2.7 or later; this is 0.2.6.");
   assert.equal(parseManifest(manifest(), BASE, "0.2.7").disks[0].problem, "");
+});
+
+test("get() refuses a disk the list marks disabled, whoever asks, and fetches nothing", async () => {
+  const net = fakeFetch({ [BASE]: manifest([entry({ needs: "honeycrisp >= 9.0" }), entry({ id: "odd", kind: "game" })]), "https://disks.example.test/lib/deck-0.1.0.po": DECK });
+  const cache = memoryCache();
+  await cache.put(hex(DECK), DECK);
+  const lib = openLibrary({ url: BASE, have: "0.2.6", fetch: net, cache });
+  const { disks } = await lib.list();
+  await assert.rejects(lib.get(disks[0]), /deck UI library: Needs Honeycrisp 9\.0 or later; this is 0\.2\.6\./);
+  await assert.rejects(lib.get(disks[1]), /kind "game"/);
+  assert.deepEqual(net.seen, [BASE], "neither the network nor the cache served it");
 });
 
 test("two disks with one id are refused (the manifest points at one version)", () => {
@@ -185,12 +195,57 @@ test("the network failing with nothing cached says so; an HTTP error names its s
   await assert.rejects(lib.get((await lib.list()).disks[0]), /deck UI library.*404/);
 });
 
-test("a bad manifest from the network is refused, not cached over a good one", async () => {
+// Any failure to get a GOOD list falls back to the last good one (lead #L5),
+// with when it was seen and why; each failure, once with a good list kept.
+const SEEN = new Date("2026-10-19T08:30:00Z");
+async function keptThen(answer) {
   const cache = memoryCache();
-  await openLibrary({ url: BASE, fetch: fakeFetch({ [BASE]: manifest() }), cache }).list();
-  await assert.rejects(openLibrary({ url: BASE, fetch: fakeFetch({ [BASE]: "{ broken" }), cache }).list(), /JSON/);
-  const off = await openLibrary({ url: BASE, fetch: offline, cache }).list();
-  assert.equal(off.disks[0].id, "deck");
+  await openLibrary({ url: BASE, fetch: fakeFetch({ [BASE]: manifest() }), cache, now: () => SEEN }).list();
+  return { cache, got: await openLibrary({ url: BASE, fetch: answer, cache }).list() };
+}
+const fallsBack = (got, why) => {
+  assert.equal(got.offline, true);
+  assert.equal(got.seen, SEEN.toISOString());
+  assert.match(got.why, why);
+  assert.equal(got.disks[0].id, "deck");
+};
+
+test("offline fallback: the network unreachable", async () => {
+  fallsBack((await keptThen(offline)).got, /can't reach/i);
+});
+
+test("offline fallback: a non-2xx status", async () => {
+  fallsBack((await keptThen(fakeFetch({}))).got, /answered 404/);
+});
+
+test("offline fallback: a body that isn't JSON (a captive portal's page)", async () => {
+  fallsBack((await keptThen(fakeFetch({ [BASE]: "<!doctype html><title>Sign in to Wi-Fi</title>" }))).got, /isn't JSON/);
+});
+
+test("offline fallback: an unknown format", async () => {
+  fallsBack((await keptThen(fakeFetch({ [BASE]: manifest(undefined, { format: 2 }) }))).got, /format 2/);
+});
+
+test("offline fallback: a list with a bad entry", async () => {
+  fallsBack((await keptThen(fakeFetch({ [BASE]: manifest([entry({ sha256: "nope" })]) }))).got, /sha256/);
+});
+
+test("a bad list never replaces the good one kept", async () => {
+  const { cache } = await keptThen(fakeFetch({ [BASE]: "{ broken" }));
+  fallsBack(await openLibrary({ url: BASE, fetch: offline, cache }).list(), /can't reach/i);
+});
+
+test("a good list is not offline, and nothing kept means the failure is the answer", async () => {
+  const got = await openLibrary({ url: BASE, fetch: fakeFetch({ [BASE]: manifest() }), cache: memoryCache() }).list();
+  assert.equal(got.offline, false);
+  assert.equal(got.why, "");
+  await assert.rejects(openLibrary({ url: BASE, fetch: fakeFetch({ [BASE]: "<html>" }), cache: memoryCache() }).list(), /isn't JSON/);
+  await assert.rejects(openLibrary({ url: BASE, fetch: fakeFetch({ [BASE]: manifest(undefined, { format: 2 }) }), cache: memoryCache() }).list(), /format 2/);
+});
+
+test("offlineNote says when the list was last seen", () => {
+  assert.equal(offlineNote("2026-10-19T08:30:00.000Z"), "Offline: showing the library as last seen (2026-10-19).");
+  assert.equal(offlineNote(""), "Offline: showing the library as last seen.");
 });
 
 test("with no storage at all (IndexedDB missing, refused or failing), it still works, uncached", async () => {
@@ -205,22 +260,5 @@ test("with no storage at all (IndexedDB missing, refused or failing), it still w
     const got = await lib.get((await lib.list()).disks[0]);
     assert.equal(got.from, "network");
     assert.deepEqual(got.bytes, DECK);
-  }
-});
-
-// ---- The page's database: v2 adds the library store beside the files ------
-
-/** A database as onupgradeneeded sees it. */
-function fakeDb(stores) {
-  const names = new Set(stores);
-  return { names, objectStoreNames: { contains: (n) => names.has(n) }, createObjectStore(n) { if (names.has(n)) throw new Error(`${n} exists`); names.add(n); } };
-}
-
-test("the database is version 2: the files store kept, the library store added, from any older version", () => {
-  assert.equal(DB_VERSION, 2);
-  for (const [old, had] of [[0, []], [1, ["files"]], [2, ["files", "library"]]]) {
-    const db = fakeDb(had);
-    upgrade(db, old);
-    assert.deepEqual([...db.names].sort(), ["files", "library"], `from v${old}`);
   }
 });

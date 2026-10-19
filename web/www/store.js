@@ -17,29 +17,17 @@ export function saveSettings(s) { localStorage.setItem(SETTINGS, JSON.stringify(
 export function loadSetups() { return read(SETUPS, []); }
 export function saveSetups(list) { localStorage.setItem(SETUPS, JSON.stringify(list)); }
 
-// The database: v1 had "files" (by slot); v2 adds "library" (the disk
-// library's downloads by sha256, and its last good lists).
-export const DB_VERSION = 2;
-
-/** onupgradeneeded, from any older version: the stores it lacks. */
-export function upgrade(d, _oldVersion) {
-  for (const name of ["files", "library"]) if (!d.objectStoreNames.contains(name)) d.createObjectStore(name);
-}
-
 let db = null;
-/** The page's database, opened once (a rejected promise without storage). */
-export function openDb() {
+function open() {
   if (db) return db;
   db = new Promise((resolve, reject) => {
-    const r = indexedDB.open("honeycrisp", DB_VERSION);
-    r.onupgradeneeded = (e) => upgrade(r.result, e.oldVersion);
-    // A newer page in another tab is upgrading: let it.
-    r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); resolve(r.result); };
+    const r = indexedDB.open("honeycrisp", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("files");
+    r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });
   return db;
 }
-const open = openDb;
 
 async function tx(mode, fn) {
   const d = await open();

@@ -36,7 +36,8 @@ pub fn parity_report() -> Result<String, String> {
 
 /// What the page offers, by the core's own names (as the CLI takes them)
 /// and labels, as JSON: monitors, ages, crt_faults, audio_faults (each a
-/// list of [name, label]), and the audio rate and prefill in samples.
+/// list of [name, label]), the audio rate and prefill in samples, and this version (the disk
+/// library checks a disk's `needs` against it).
 #[wasm_bindgen]
 pub fn catalog() -> String {
     let list = |items: Vec<(&str, &str)>| {
@@ -44,13 +45,14 @@ pub fn catalog() -> String {
         format!("[{}]", v.join(","))
     };
     format!(
-        "{{\"monitors\":{},\"ages\":{},\"crt_faults\":{},\"audio_faults\":{},\"rate\":{},\"prefill\":{}}}",
+        "{{\"monitors\":{},\"ages\":{},\"crt_faults\":{},\"audio_faults\":{},\"rate\":{},\"prefill\":{},\"version\":\"{}\"}}",
         list(Monitor::ALL.iter().map(|m| (m.name(), m.label())).collect()),
         list(Age::ALL.iter().map(|a| (a.name(), a.label())).collect()),
         list(honeycrisp::crt::Fault::ALL.iter().map(|f| (f.name(), f.label())).collect()),
         list(honeycrisp::amp::AudioFault::ALL.iter().map(|f| (f.name(), f.label())).collect()),
         honeycrisp::sound::OUT_RATE,
         honeycrisp::frontend::PREFILL,
+        env!("CARGO_PKG_VERSION"),
     )
 }
 
@@ -622,6 +624,13 @@ mod tests {
             if until(e) { return; }
         }
         panic!("never: {}", e.agent_status());
+    }
+
+    #[test]
+    fn the_catalog_names_this_version_for_the_disk_librarys_needs() {
+        let c: serde_json::Value = serde_json::from_str(&catalog()).unwrap();
+        assert_eq!(c["version"], env!("CARGO_PKG_VERSION"));
+        assert!(c["monitors"].is_array(), "the rest is as it was");
     }
 
     #[test]

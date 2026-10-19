@@ -340,3 +340,13 @@ body:not(.mobile) .phone-only { display: none !important; }
 .wform > .titlebar { flex: none; }
 .wform > .wbody { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .wform .inner { padding: calc(6 * var(--u)) calc(10 * var(--u)); }
+
+/* The Disk Library: the URL, a status line, then a shelf of disks. */
+#win-library { width: calc(240 * var(--u)); height: calc(250 * var(--u)); }
+#library-status { margin: calc(3 * var(--u)) 0; }
+#win-library .row .field { flex: 1 1 auto; margin: 0; }
+#win-library .shelf { margin: calc(4 * var(--u)) 0; }
+#win-library .disk { border-top: var(--u) dotted #000; padding: calc(4 * var(--u)) 0; }
+#win-library .disk p { margin: 0 0 calc(2 * var(--u)); }
+#win-library .disk .row { flex-wrap: wrap; }
+body.mobile #win-library { width: auto; height: auto; }

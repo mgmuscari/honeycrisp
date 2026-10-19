@@ -29,14 +29,32 @@ retrocomputer. Her calls:
   - `file` is relative to the manifest.
   - Versions are immutable: a new version is a new file, and the manifest
     points at the latest.
-- **The page:** a Disk Library window (Special ▸ Disk Library…):
+  - **Evolution:** fields the format doesn't name are ignored; the format
+    goes up only for a breaking change; an unknown format refuses the
+    whole list, naming it. An unknown `kind`, or a `needs` not met or not
+    understood, still lists the disk, disabled, with the reason, and the
+    client refuses to fetch it whoever asks.
+- **The page:** a Disk Library window (File ▸ Disk Library…; the page has
+  no Special menu, lead #L1.2):
   - lists the disks (name, kind, version, description, size); Insert puts
     one in drive 1 or 2;
-  - a download is verified against `sha256` before use (a mismatch is
-    refused and shown), then cached in IndexedDB by `sha256`, so it works
-    offline;
+  - a download (or a cached copy, re-hashed on every read) is verified
+    against `bytes` and `sha256` before use (a mismatch is refused and
+    shown), then cached by `sha256` in IndexedDB, so it works offline;
+  - the cache is the library's own database, `honeycrisp-library`, not a
+    store in the page's `honeycrisp` one: upgrading that would make an
+    older page's v1 open fail and silently stop remembering ROMs and
+    disks (lead #L5). It is used only when files are remembered
+    (Preferences); otherwise nothing is kept;
+  - the last good list is kept too. Any failure to get a good list (no
+    network, a non-2xx status, a body that isn't JSON such as a captive
+    portal's page, an unknown format, a bad entry) shows the list as last
+    seen, with its date and the reason; with none kept, the failure is
+    the answer;
   - the library URL is a setting with Maddy's library as the default (no
-    secrets in it);
+    secrets in it). Until the website session supplies it, the default
+    is `https://library.honeycrisp.invalid/library.json`, which reaches
+    nobody;
   - nothing is fetched until the window is opened (privacy: no beacon
     on page load).
 - **The publish script,** `scripts/publish-disk.sh <folder|.po> <id> <version>`:
@@ -51,7 +69,9 @@ retrocomputer. Her calls:
 - **Integrity and safety:**
   - a disk is data: the emulator mounts it, and nothing on it runs
     outside the guest;
-  - the SHA-256 check guards against a tampered or truncated file;
+  - the SHA-256 check guards against a truncated or corrupted file and a
+    stale edge cache. It is not a signature: the manifest is unsigned and
+    lives in the same bucket, which is enough for guest data;
   - CORS on the bucket allows GET from the site's origin, plus localhost
     for testing.
 

@@ -98,6 +98,9 @@ export function needsProblem(needs, have) {
   return `Needs Honeycrisp ${m[1]} or later; this is ${have}.`;
 }
 
+/** What the window says over a list served as last seen (`seen`: ISO time). */
+export const offlineNote = (seen) => `Offline: showing the library as last seen${seen ? ` (${seen.slice(0, 10)})` : ""}.`;
+
 /** WebCrypto's SHA-256 of `bytes`, in lower-case hex. */
 export async function sha256Hex(bytes) {
   const d = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
@@ -112,10 +115,24 @@ export function memoryCache() {
   return { get: async (k) => m.get(k) ?? null, put: async (k, v) => { m.set(k, v); }, drop: async (k) => { m.delete(k); } };
 }
 
-/** The cache in the page's IndexedDB, store "library" (store.js's openDb,
- * the "honeycrisp" database v2): a disk's bytes under its sha256, the
- * last good list under "list:URL". `open` resolves the database; missing,
- * refused or failing, every read is a miss and every write is dropped. */
+let libraryDb = null;
+/** The library's own database, "honeycrisp-library" v1, store "library".
+ * Its own, not a store in the page's "honeycrisp" database: upgrading
+ * that one would make an older page (store.js opens it at v1) fail its
+ * open, and silently stop remembering ROMs and disks (lead #L5). */
+export function openLibraryDb(idb = globalThis.indexedDB) {
+  return libraryDb ??= new Promise((resolve, reject) => {
+    const r = idb.open("honeycrisp-library", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("library");
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+/** The cache in IndexedDB (openLibraryDb): a disk's bytes under its
+ * sha256, the last good list under "list:URL". `open` resolves the
+ * database; missing, refused or failing, every read is a miss and every
+ * write is dropped. */
 export function idbCache(open) {
   const tx = async (mode, fn) => {
     const d = await open();
@@ -139,24 +156,36 @@ export function idbCache(open) {
 /** The library at `url`. list(): the disks (from the network, or as last
  * seen when it can't be reached: `offline` true). get(disk): its bytes,
  * from the cache or the network, checked against its sha256 either way. */
-export function openLibrary({ url, have = "", fetch = globalThis.fetch.bind(globalThis), cache = memoryCache() }) {
+export function openLibrary({ url, have = "", fetch = globalThis.fetch.bind(globalThis), cache = memoryCache(), now = () => new Date() }) {
   const listKey = `list:${url}`;
-  async function list() {
+  /** The list from the network, parsed, or why not. */
+  async function fresh() {
     let res;
+    try { res = await fetch(url, { cache: "no-cache" }); } catch { return { why: `Can't reach the library at ${url}.` }; }
+    if (!res.ok) return { why: `The library answered ${res.status} for ${url}.` };
     try {
-      res = await fetch(url, { cache: "no-cache" });
-    } catch {
-      const last = await cache.get(listKey);
-      if (last) return { ...parseManifest(last, url, have), offline: true };
-      fail(`Can't reach the library at ${url}.`);
+      const text = await res.text();
+      return { text, parsed: parseManifest(text, url, have) };
+    } catch (e) {
+      return { why: e.message };
     }
-    if (!res.ok) fail(`The library answered ${res.status} for ${url}.`);
-    const text = await res.text();
-    const parsed = parseManifest(text, url, have);
-    await cache.put(listKey, text);
-    return { ...parsed, offline: false };
+  }
+  async function list() {
+    const got = await fresh();
+    if (got.parsed) {
+      await cache.put(listKey, { text: got.text, seen: now().toISOString() });
+      return { ...got.parsed, offline: false, why: "", seen: "" };
+    }
+    // Any failure to get a good list: the last good one, if there is one.
+    const last = await cache.get(listKey);
+    if (typeof last?.text === "string") {
+      try { return { ...parseManifest(last.text, url, have), offline: true, why: got.why, seen: last.seen ?? "" }; } catch { /* kept by an older format */ }
+    }
+    fail(got.why);
   }
   async function get(disk) {
+    // A disk the list marks disabled is refused here, not only by the window.
+    if (disk.problem) fail(`${disk.name}: ${disk.problem}`);
     const held = await cache.get(disk.sha256);
     if (held) {
       const b = new Uint8Array(held);
