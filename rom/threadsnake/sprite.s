@@ -2,7 +2,8 @@
 ; Compiled sprites (graphics U8; docs/design/threadsnake-graphics.md
 ; Part 5): iigs.sprite(w, h, data, key=None) turns a bitmap, packed as
 ; blit's, into 65816 code that stores its bytes, and iigs.draw(s, x, y)
-; runs that code where the sprite is wholly on the screen, at whole bytes,
+; runs that code where the sprite is wholly in the clip (iigs.clip: the
+; screen unless one is set), at whole bytes,
 ; on a line of the mode it was compiled for; anywhere else it is blit's
 ; draw of the same bytes. The code is only these templates, at 16-bit M
 ; and X throughout (reviewer #18.1; rom.rs decodes it as it runs):
@@ -642,7 +643,13 @@ sp_draw:
         sta err_a+2
         ldx #ef_spobj & $FFFF
         jml ts_raise_ff_l
-@isit:  lda f:ig_v              ; wholly on the screen, whole bytes, on a
+@isit:  lda f:cl_on             ; a clip set: wholly in it, whole bytes, on
+        beq @scr                ; a line of its mode: its code (bx), else
+        jsl cl_spfit_l          ; blit's (modules.s cl_spfit)
+        bcs @blit
+        pha
+        brl @run
+@scr:   lda f:ig_v              ; wholly on the screen, whole bytes, on a
         ora f:ig_v+2            ; line of its mode: its code; else blit's
         bmi @blit
         ldy #SP_H               ; y + h <= 200
@@ -759,14 +766,12 @@ sp_dspec: .word 3, 3, 0
         .word 0, 0, 0, IGK_ANY, 0
         .word 0, 0, 0, IGK_ANY, 0
 
-; blit's rows (bl_dp, bl_nx: clipped by bl_clip, in line y's mode) for a
+; blit's rows (bl_dp, bl_nx: clipped by modules.s cl_blit, in line y's mode) for a
 ; sprite with a mask sp_mk bytes after its data: the screen's bits kept
-; where the mask's pixel is 0 (bl_keep for key 0), the data's elsewhere.
+; where the mask's pixel is 0 (bl_keep for key 0: bl_core makes them), the
+; data's elsewhere.
 ; Entry A16 I16; exit A16 I16. A, X, Y, p0, mp clobbered.
 sp_mloop:
-        lda #$0000              ; key 0's tables, in this line's mode
-        sta f:bl_key
-        jsr bl_tables
         jsr bl_dp
         jsr bl_rowtick          ; (blit's clock for byte-at-a-time rows)
 @row:   lda p1                  ; p0: the mask's row

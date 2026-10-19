@@ -173,7 +173,7 @@ hl_text:
         .byte 87,"plot(x, y, c) -- set the pixel at (x, y) to colour c (0-15; 0-3 on a 640 line), clipped"
         .byte 35,"pixel(x, y) -- the colour at (x, y)"
         .byte 80,"line(x0, y0, x1, y1, c) -- a line from (x0, y0) to (x1, y1) in colour c, clipped"
-        .byte 90,"rect(x0, y0, x1, y1, c) -- the outline of the box with those corners, in colour c, clipped"
+        .byte 137,"rect(x0, y0, x1, y1, c, xor=False) -- the outline of the box with those corners, in colour c, clipped; xor: c xored in, so twice restores"
         .byte 83,"fill(x0, y0, x1, y1, c) -- the box with those corners filled with colour c, clipped"
         .byte 34,"hgr() -- hi-res page 1 on, cleared"
         .byte 70,"hplot(x, y, c) -- a hi-res dot at (x, y) in Applesoft's HCOLOR c (0-7)"
@@ -199,4 +199,5 @@ hl_text:
         .byte 121,"grab(x, y, w, h) -- the box's screen bytes, a new bytearray packed as blit takes them (0 off screen): blit puts them back"
         .byte 160,"events(on=None) -- True: queue input each frame (>>> stops it); False: stop; none: the queue, a list of ('down'|'up', x, y), ('key', code, mods), ('dropped', n)"
         .byte 107,"wait(frames) -- sleep until an event is queued (events(True)) or frames pass (0-32767): True if events wait"
+        .byte 180,"clip(x0, y0, x1, y1) -- drawing from now on changes only pixels in that box (corners inclusive); clip() or clip(None): the whole screen; returns the clip before as (x0, y0, x1, y1)"
 hl_end:
