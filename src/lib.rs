@@ -31,6 +31,7 @@ pub mod tsverify;
 pub mod tscache;
 pub mod asm;
 pub mod deck;
+mod ram_map;
 
 /// T7a U4g (mailbox #30, #32, #34): scripts/gate.sh's choice of suites,
 /// on fixed path lists, so the table can't drift from what the plan says.

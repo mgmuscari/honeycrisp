@@ -81,7 +81,9 @@ compiler for libraries comes in Tier 1, not here.
 | `$6000-$6FFF` | the REPL's line history (`rh_*`), the disk reader's state and its block buffer `PD_BUF` (`bridge.s`) |
 | `$7000-$90FF` | the disk reader's track buffer (`track.s`, trackread): one track of one drive, valid only inside a disk session |
 | `$9100-$910A` | its state (`tc_*`, `tf_*`); nothing else writes `$7000-$910A` (pinned: `bank_00_7000_to_910a_is_written_by_nothing_but_the_disk_reader`) |
-| `$910B-$BFFF` | free |
+| `$910B-$91FF` | free |
+| `$9200-$9403` | blit's key tables (`bl_keep`, `bl_vk`) and their tag: they last from call to call, so not in bank `$03`'s graphics region, which the 3.5" driver's sector buffers share (`src/ram_map.rs` lints the whole map) |
+| `$9404-$BFFF` | free |
 | bank `$02` | the program buffer `run()` compiles (zero-terminated source) |
 | bank `$03` | names, globals, compiler tables, the REPL's source, GC worklist |
 | bank `$04` | bytecode and constants being compiled |

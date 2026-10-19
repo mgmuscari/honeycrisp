@@ -13,12 +13,20 @@
         LONG bl_blit_l, bl_blit
         LONG sc_copy_l, sc_copy         ; (U6; vbl and ticks are iigs.s's)
 
-; ---- state ($03:2100-$23FF, graphics' region after bytearray's) -----
-bl_keep    = $032100        ; per byte: 1 bits where its pixel is the key's
-bl_vk      = $032200        ; per byte: it, the key's pixels 0
-bl_kt      = $032300        ; the tables' key and mode: key | shift << 8 | $A500
+; ---- state ---------------------------------------------------------------
+; The key tables last from call to call (made once per key and mode), so
+; they are in bank $00's free run past the track buffer, not in graphics'
+; region ($03:2000-$29FF), whose bytes the 3.5" driver's sector buffers
+; share (sony.s sn_raw ..): a read there could leave the tag matching
+; tables it overwrote (src/ram_map.rs lints the map). One bank: bl_masked
+; and sprite.s read them with DBR = their bank.
+bl_keep    = $009200        ; per byte: 1 bits where its pixel is the key's
+bl_vk      = $009300        ; per byte: it, the key's pixels 0
+bl_kt      = $009400        ; the tables' key and mode: key | shift << 8 | $A500
 bl_km      = bl_kt + 2      ; and that, ^ $5AA5 (both: the tables are made)
-bl_key     = bl_km + 2      ; this call's key ($FFFF: none)
+        .assert TC_END <= bl_keep && bl_km + 2 <= $C000 && ^bl_keep = ^bl_vk, "blit's key tables in bank $00's free run, after the track buffer"
+; per call ($03:2300-$23FF, graphics' region after bytearray's)
+bl_key     = $032300        ; this call's key ($FFFF: none)
 bl_sh      = bl_key + 2     ; 1: 2 pixels a byte, 2: 4
 bl_bw      = bl_sh + 2      ; the bitmap's bytes a row
 bl_cols    = bl_bw + 2      ; bytes drawn a row
@@ -28,7 +36,7 @@ bl_dst     = bl_src + 4     ; and where it goes (4)
 bl_tk      = bl_dst + 4     ; bytes drawn since the last tick
 bl_tlim    = bl_tk + 2      ; bl_nx ticks at this many (BL_TICK, or bl_rowtick's)
 BL_END     = bl_tlim + 2
-        .assert BA_END <= bl_keep && BL_END <= fe_tab && fe_tab + 2 * FE_640 <= $032A00, "blit's state, after bytearray's, and fill's ends after it, in graphics' region"
+        .assert BA_END <= bl_key && BL_END <= fe_tab && fe_tab + 2 * FE_640 <= $032A00, "blit's state, after bytearray's, and fill's ends after it, in graphics' region"
 BL_TICK    = 640            ; bytes moved by MVN between the frame clock's
                             ; ticks (~9 cycles a byte to the slow side: with
                             ; a row's 160 more, under a blank, ~9,900);
