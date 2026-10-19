@@ -37,10 +37,14 @@ const origin = `http://127.0.0.1:${page.address().port}`;
 
 const reply = (d, input) => JSON.stringify({ thought: "t", do: d, input });
 const mock = await mockOpenAI({ origin, script: [
-  // Run 1: look, print 42, done.
+  // Run 1, a conversation: look, print 42, hand back; the user says
+  // "double it": print 84, hand back; Resume alone: hand back; End.
   { content: reply("look", []), reasoning: "first, the screen" },
   reply("exec", ["print(6*7)"]),
   reply("done", ["It printed 42."]),
+  reply("exec", ["print(6*7*2)"]),
+  reply("done", ["It printed 84."]),
+  reply("done", ["Still 84."]),
   // Run 2: held until KILLed.
   { hold: true },
 ] });
@@ -172,6 +176,20 @@ async function settings({ url, key, remember = false, params = {} }) {
   await until("the dialog to close", `() => !e2e.dialogOpen()`);
 }
 
+/** The status line on a conversation's user turn (main.js YOUR_TURN). */
+const YOUR_TURN = "Your turn: try it, then reply below (or Resume)";
+/** In the page: the agent has stopped working (status `s`). */
+const STOPPED = `(s) => s && s !== "The agent is running" && !s.startsWith("You have") && !s.startsWith("Taking")`;
+
+/** Wait for the agent to stop working; on a hand-back, End the session.
+ *  The session's last status ("done: ...", "KILLED...") back. */
+async function finish(what, ms = 60_000) {
+  const s = await until(what, `() => (${STOPPED})(e2e.status()) && e2e.status()`, ms);
+  if (s !== YOUR_TURN) return s;
+  await page$(`async () => e2e.button("End")`);
+  return await until(`${what}: End`, `() => (${STOPPED})(e2e.status()) && e2e.status() !== ${JSON.stringify(YOUR_TURN)} && e2e.status()`, 10_000);
+}
+
 async function run(goal, target = null) {
   await page$(`async () => e2e.act("pythia-run")`);
   await until("the run dialog", `() => e2e.title() === "Run Agent"`);
@@ -188,8 +206,29 @@ try {
   await settings({ url: mock.url, key: KEY, params: { "Temperature (0-2)": "0.3", "Seed": "7", "Top P (0-1)": null } });
   check("no key in localStorage unless remembered", await page$(`async (k) => !Object.values(localStorage).some((v) => v.includes(k))`, KEY));
   await run("print 6 times 7");
-  const s1 = await until("run 1 to end", `() => e2e.status() !== "The agent is running" && e2e.status()`);
-  check("run 1 is done", s1 === "done: It printed 42.", s1);
+  // A conversation (Maddy, 2026-10-18): done hands the machine back.
+  const t1 = await until("run 1's hand-back", `() => e2e.status() !== "The agent is running" && e2e.status()`);
+  check("done hands back: the status says it's the user's turn", t1 === YOUR_TURN, t1);
+  check("the session is still running, with End offered", await page$(`async () => !document.getElementById("btn-end").disabled && !document.getElementById("pythia-say").disabled`));
+  const calls1 = mock.requests.length;
+  await sleep(1500);
+  check("no model call on the user's turn", mock.requests.length === calls1, `${mock.requests.length} vs ${calls1}`);
+  // Say resumes, with the reply as the user's words and the whole history.
+  await page$(`async () => { const i = document.getElementById("pythia-say"); i.value = "double it"; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); }`);
+  const t2 = await until("the second hand-back", `() => e2e.status() === ${JSON.stringify(YOUR_TURN)} && document.getElementById("pythia-say").value === "" && e2e.status()`);
+  await waitFor("the reply's calls", () => mock.requests.length >= calls1 + 2, 30_000);
+  const p2 = JSON.stringify(mock.requests[calls1].body.messages[1].content);
+  check("Say resumes: the agent hears the reply, with the first turn's history", t2 === YOUR_TURN && p2.includes("User says: double it") && p2.includes("print(6*7)"), p2.slice(0, 400));
+  // Resume alone goes on.
+  await until("Resume offered", `() => document.querySelector("#btn-take .t").dataset.text === "Resume"`);
+  await page$(`async () => e2e.button("Resume")`);
+  await waitFor("the go-on call", () => mock.requests.length >= calls1 + 3, 30_000);
+  check("Resume without a word: go on", JSON.stringify(mock.requests[calls1 + 2].body.messages[1].content).includes("resumed without a word: go on"));
+  await until("the third hand-back", `() => e2e.status() === ${JSON.stringify(YOUR_TURN)}`);
+  // End, from the Pythia menu: the last hand-back's message is the answer.
+  await page$(`async () => e2e.act("pythia-end")`);
+  const s1 = await until("run 1 to end", `() => e2e.status() !== "The agent is running" && e2e.status() !== ${JSON.stringify(YOUR_TURN)} && e2e.status()`);
+  check("End ends the session with the last hand-back's message", s1 === "done: Still 84.", s1);
   const log = await page$(`async () => [...document.querySelectorAll("#pythia-log .line")].map((l) => l.textContent || [...l.querySelectorAll(".t")].map((t) => t.dataset.text).join(" "))`);
   check("the log shows the agent acting", log.some((l) => l.includes("exec")), JSON.stringify(log.slice(-8)));
 
@@ -242,6 +281,9 @@ try {
   check("the JSONL holds both runs", starts.length === 2 && ends.length === 2, `${starts.length} starts, ${ends.length} ends`);
   check("every run is dated now, not 1970 (a run that powers the machine on)", starts.every((l) => !l.run.startsWith("1970") && !l.time.startsWith("1970")), JSON.stringify(starts.map((l) => [l.run, l.time])));
   check("run 1 ended Done, run 2 Interrupted", ends[0]?.state === "Done" && ends[1]?.state === "Interrupted", JSON.stringify(ends.map((e) => e.state)));
+  const turns = lines.filter((l) => l.type === "handback" || l.type === "resume").map((l) => l.type);
+  check("run 1's turns are in its log: handback, resume, handback, resume, handback", JSON.stringify(turns) === '["handback","resume","handback","resume","handback"]', JSON.stringify(turns));
+  check("the resume after Say carries the words", lines.find((l) => l.type === "resume")?.said?.[0] === "double it");
   check("a call record carries the frame it was shown", lines.some((l) => l.type === "call" && l.messages[1].content[1]?.type === "image_url"));
   check("no key in the JSONL", !text.includes(KEY));
   check("the file is named for its time", /^honeycrisp-runs-\d{8}-\d{6}\.jsonl$/.test(file), file);
@@ -254,7 +296,7 @@ try {
   // 7. Another origin: no key goes there.
   await settings({ url: other.url, key: null });
   await run("ask the other server");
-  await until("run 3 to end", `() => e2e.status() !== "The agent is running" && e2e.status()`);
+  await finish("run 3 to end");
   check("the other origin got no key", other.requests.length === 1 && !other.requests[0].headers.authorization, `${other.requests.length} requests; ${JSON.stringify(other.requests[0]?.headers.authorization)}; status ${await page$(`async () => e2e.status()`)}`);
   check("and the stored key was forgotten with the origin change", await page$(`async (k) => !Object.values(localStorage).some((v) => v.includes(k))`, KEY));
 
@@ -279,7 +321,7 @@ try {
   const t0 = other.requests.length;
   await run("count");
   await page$(`async () => { const i = document.getElementById("pythia-say"); i.value = "use hex please"; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); }`);
-  const said = await until("the talk run to end", `() => e2e.status() !== "The agent is running" && e2e.status()`, 60_000);
+  const said = await finish("the talk run to end");
   const heard = other.requests.slice(t0).map((r) => JSON.stringify(r.body.messages[1].content));
   check("what the user types reaches the agent as their words", said === "done: Heard you." && heard.some((t) => t.includes("User says: use hex please")), `${said}; ${heard.at(-1)?.slice(0, 300)}`);
   // Taken over while the model thinks: that reply is dropped, and after
@@ -292,7 +334,7 @@ try {
   await sleep(1500);
   check("taken over: no model call while the user has the machine", other.requests.length === frozen, `${other.requests.length} vs ${frozen}`);
   await page$(`async () => e2e.button("Resume")`);
-  const resumed = await until("the resumed run to end", `() => e2e.status() !== "The agent is running" && !e2e.status().startsWith("You have") && !e2e.status().startsWith("Taking") && e2e.status()`, 60_000);
+  const resumed = await finish("the resumed run to end");
   check("Resume hands it back and the run finishes", resumed === "done: It resumed and printed 1.", `${resumed}; calls ${JSON.stringify(other.requests.slice(t0).map((r) => [r.aborted, JSON.stringify(r.body.messages[1].content).slice(-260)]))}`);
 
   await page$(`async () => document.querySelector('#win-machine .strip [data-act="power"]').click()`);
@@ -312,7 +354,7 @@ try {
     other.push(reply("type", ["PRINT 6*7"]), reply("done", ["It printed 42."]));
     const k = other.requests.length;
     await run("print 6 times 7", "Applesoft BASIC (your ROM)");
-    const s4 = await until("the Applesoft run to end", `() => e2e.status() !== "The agent is running" && e2e.status()`, 120_000);
+    const s4 = await finish("the Applesoft run to end", 120_000);
     check("Applesoft: the run is done", s4 === "done: It printed 42.", s4);
     const seen = other.requests.slice(k).map((r) => JSON.stringify(r.body.messages[1].content));
     check("Applesoft: the model saw 42 on the text page", seen.some((t) => /\|42/.test(t)), seen.at(-1)?.slice(0, 300));
