@@ -488,8 +488,8 @@ fn system_prompt(job: &Job) -> String {
 
 /// Fold aged-out history into the running summary: a plain call to the
 /// same model, no image, no schema.
-fn summarize(url: &str, job: &Job, goal: &str, old: &str) -> Result<String, String> {
-    let body = summary_body(&job.model, &job.params, goal, old);
+fn summarize(url: &str, job: &Job, goal: &str, old: &str, chars: usize) -> Result<String, String> {
+    let body = summary_body(&job.model, &job.params, goal, old, chars);
     let (mut content, mut reasoning) = (String::new(), String::new());
     stream(url, &job.api_key, &body, &job.cancel, &mut |c, r| { content.push_str(c); reasoning.push_str(r); })?;
     summary_of(&content)
@@ -532,7 +532,7 @@ impl Env for HttpEnv<'_> {
         Ok((content, reasoning))
     }
 
-    async fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String> { summarize(self.url, self.job, goal, old) }
+    async fn summarize(&mut self, goal: &str, old: &str, chars: usize) -> Result<String, String> { summarize(self.url, self.job, goal, old, chars) }
 
     async fn look(&mut self) -> (Option<Frame>, u8) {
         want_fresh(self.sh, &self.job.cancel);
@@ -609,7 +609,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     let cfg = Config {
         goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.params.max_tokens,
         line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
-        conversation: job.conversation,
+        conversation: job.conversation, context_tokens: super::budget::DEFAULT_TOKENS,
     };
     let target = if job.palimpsest { Target::Palimpsest } else if job.listing { Target::Applesoft } else { Target::Keyboard };
     let log = job.log_dir.as_deref().and_then(|dir| match super::trajectory::Recorder::create(dir, &job.model, target_name(target)) {

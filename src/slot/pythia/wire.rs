@@ -740,20 +740,32 @@ pub(super) fn sse_line(line: &str) -> Result<SseLine, String> {
 }
 
 /// History compaction's request: a plain call to the same model, no image,
-/// no schema.
-pub(super) fn summary_body(model: &str, params: &Params, goal: &str, old: &str) -> String {
-    const SYSTEM: &str = "You keep the notes of an agent operating an Apple IIgs. \
-Rewrite the earlier summary plus the new steps into one concise summary (at most 200 words) \
-of what matters for the goal: what has been learned (places, items, facts, errors), what worked \
-and what did not, and the current situation. Plain text, no preamble.";
+/// no schema. The summary is the agent's only memory of the steps it
+/// replaces, so it keeps evidence, not conclusions: in Maddy's
+/// window-manager run the agent "learned" false rules from its own cut
+/// lines ("exec accepts definitions only", "escaped literals truncate"),
+/// and the summary froze them. Its length follows its budget (`chars`,
+/// about 6 a word).
+pub(super) fn summary_body(model: &str, params: &Params, goal: &str, old: &str, chars: usize) -> String {
+    let system = format!("You keep the notes of an agent operating an Apple IIgs. \
+Rewrite the earlier summary plus the new steps into one summary (at most {} words) that the agent will \
+read instead of those steps. Keep evidence, not conclusions:\n\
+- Observed facts, each with the exact error text or output it came from, quoted.\n\
+- Every file written (its name) and what each holds; definitions made and what they do.\n\
+- What worked and what did not, as what was tried and what came of it.\n\
+- The current plan and the next step.\n\
+Never turn an error into a rule about the language or the machine (\"X is not allowed\", \"Y always \
+truncates\") unless a step shows it directly; an error says what happened to that code, once. Where \
+you infer something no step shows, mark it as a guess. A result marked as not shown here was cut for \
+the prompt, not on the machine. Plain text, no preamble.", chars / 6);
     let user = format!("Goal: {goal}\n\nEarlier summary and new steps:\n{old}");
-    request_body(model, params, Some(SYSTEM), &user, None, None)
+    request_body(model, params, Some(&system), &user, None, None)
 }
 
-/// The summary from compaction's reply.
+/// The summary from compaction's reply (the history cuts it to its budget).
 pub(super) fn summary_of(content: &str) -> Result<String, String> {
     if content.trim().is_empty() { return Err("empty summary".into()); }
-    Ok(content.trim().chars().take(2000).collect())
+    Ok(content.trim().to_string())
 }
 
 #[cfg(test)]
@@ -762,6 +774,30 @@ mod tests {
 
     fn body(p: &Params) -> serde_json::Value {
         serde_json::from_str(&request_body("m", p, None, "hi", None, None)).unwrap()
+    }
+
+    #[test]
+    fn the_summary_keeps_evidence_and_grows_with_its_budget() {
+        // Maddy's window-manager run: the agent "learned" false rules from
+        // its own cut lines ("exec accepts definitions only", "escaped
+        // literals truncate"), and the summary froze them.
+        let system = |chars| {
+            let b: serde_json::Value = serde_json::from_str(&summary_body("m", &Params::default(), "a window manager", "old", chars)).unwrap();
+            b["messages"][0]["content"].as_str().unwrap().to_string()
+        };
+        let s = system(8_640);
+        for rule in ["exact error text", "file written (its name) and what each holds", "current plan and the next step",
+            "Never turn an error into a rule about the language or the machine", "mark it as a guess"] {
+            assert!(s.contains(rule), "{rule:?} not in: {s}");
+        }
+        assert!(s.contains("at most 1440 words") && system(960).contains("at most 160 words"), "proportional: {s}");
+        assert!(!s.contains("200 words"));
+    }
+
+    #[test]
+    fn a_summary_is_not_cut_here_its_history_bounds_it() {
+        let long = "w ".repeat(10_000);
+        assert_eq!(summary_of(&long).unwrap(), long.trim());
     }
 
     #[test]

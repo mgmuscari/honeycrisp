@@ -1140,7 +1140,7 @@ mod tests {
             self.framed.push(f.is_some());
             Ok((r, String::new()))
         }
-        async fn summarize(&mut self, _g: &str, _o: &str) -> Result<String, String> { Ok(String::new()) }
+        async fn summarize(&mut self, _g: &str, _o: &str, _n: usize) -> Result<String, String> { Ok(String::new()) }
         async fn settle(&mut self) { self.settles += 1; }
         async fn look(&mut self) -> (Option<Frame>, u8) { self.looks += 1; (Some((vec![0; 4], 2, 2)), 0) }
         async fn sleep(&mut self, _d: Duration) {}

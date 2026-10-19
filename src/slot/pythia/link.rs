@@ -492,8 +492,8 @@ impl Env for WebEnv {
         self.call(body, |_, _| {}).await
     }
 
-    async fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String> {
-        let body = summary_body(&self.settings.model, &self.settings.params, goal, old);
+    async fn summarize(&mut self, goal: &str, old: &str, chars: usize) -> Result<String, String> {
+        let body = summary_body(&self.settings.model, &self.settings.params, goal, old, chars);
         let (content, _) = self.call(body, |_, _| {}).await?;
         summary_of(&content)
     }
