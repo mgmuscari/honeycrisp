@@ -8,6 +8,7 @@
 //! it arrives: no screen-stillness settle (mailbox #29). The screenshot is
 //! an action (`look`), for graphics.
 
+use super::budget::Budget;
 use super::machine::{Config, Env, Observation, Outcome, Profile, Step};
 use super::{Action, ExecResult, FramesResult, StateResult, SteerAct, GLOBALS, MAX_PAYLOAD, NOT_APPLIED, PAUSED, STEER_CANCELLED, frame_flag, pause_refusal, trigger};
 
@@ -61,11 +62,19 @@ pub struct Palimpsest {
     /// What `source` pinned, oldest first: shown with every look until
     /// redefined or unsourced, so a working set stays in view (U0).
     pinned: Vec<String>,
+    /// How much of its definitions, sources and results the prompt shows.
+    budget: Budget,
 }
 
 impl Palimpsest {
     pub fn new(vision: bool) -> Self {
-        Palimpsest { vision, look: false, pinned: vec![] }
+        Palimpsest { vision, look: false, pinned: vec![], budget: Budget::default() }
+    }
+
+    /// The context size's budgets (`Config::budget`).
+    pub fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
     }
 }
 
@@ -184,12 +193,8 @@ fn is_constant(src: &str) -> bool {
     !(src.starts_with("def ") || src.starts_with("class ") || src.starts_with('@') || is_import(src))
 }
 
-/// YOUR DEFINITIONS for the prompt, the latest last, at most this long.
-const DEFS_MAX: usize = 1500;
-/// What one `source` shows, at most.
-const SOURCE_MAX: usize = 3000;
-
-fn render_definitions(defs: &[(String, String)]) -> String {
+/// YOUR DEFINITIONS for the prompt, the latest last, at most `max` long.
+fn render_definitions(defs: &[(String, String)], max: usize) -> String {
     let consts: Vec<&str> = defs.iter().filter(|(_, s)| is_constant(s)).map(|(n, _)| n.as_str()).collect();
     let defs: Vec<&(String, String)> = defs.iter().filter(|(_, s)| !is_constant(s) && !is_import(s)).collect();
     let mut lines: Vec<String> = defs.iter().rev().map(|(name, src)| {
@@ -198,7 +203,7 @@ fn render_definitions(defs: &[(String, String)]) -> String {
         format!("  {head}: {n} line{}", if n == 1 { "" } else { "s" })
     }).collect();
     let mut total = 0;
-    let keep = lines.iter().take_while(|l| { total += l.len() + 1; total <= DEFS_MAX }).count();
+    let keep = lines.iter().take_while(|l| { total += l.len() + 1; total <= max }).count();
     let more = lines.len() - keep;
     lines.truncate(keep);
     lines.reverse();
@@ -207,7 +212,8 @@ fn render_definitions(defs: &[(String, String)]) -> String {
     for l in lines { out.push_str(&l); out.push('\n'); }
     if !consts.is_empty() {
         let mut c = consts.join(", ");
-        if c.len() > 300 { c = format!("{}... ({} in all)", cut(&c, 300), consts.len()); }
+        let room = (max / 4).max(300);
+        if c.len() > room { c = format!("{}... ({} in all)", cut(&c, room), consts.len()); }
         out.push_str(&format!("  constants: {c}\n"));
     }
     out
@@ -215,8 +221,8 @@ fn render_definitions(defs: &[(String, String)]) -> String {
 
 const PINNED: &str = "SOURCE (pinned until you redefine them or do \"unsource\"):\n";
 
-/// The pinned sources, the oldest dropped (and said) until they fit.
-fn render_pinned(defs: &[(String, String)], pinned: &mut Vec<String>) -> Option<String> {
+/// The pinned sources, the oldest dropped (and said) until they fit `max`.
+fn render_pinned(defs: &[(String, String)], pinned: &mut Vec<String>, max: usize) -> Option<String> {
     pinned.retain(|n| defs.iter().any(|(d, _)| d == n));
     if pinned.is_empty() { return None; }
     let body = |p: &[String]| p.iter().map(|n| {
@@ -224,12 +230,12 @@ fn render_pinned(defs: &[(String, String)], pinned: &mut Vec<String>) -> Option<
         format!("# {n}\n{src}\n")
     }).collect::<String>();
     let mut dropped = vec![];
-    while pinned.len() > 1 && PINNED.len() + body(pinned).len() > SOURCE_MAX { dropped.push(pinned.remove(0)); }
+    while pinned.len() > 1 && PINNED.len() + body(pinned).len() > max { dropped.push(pinned.remove(0)); }
     let mut out = String::from(PINNED);
     if !dropped.is_empty() { out.push_str(&format!("(unpinned to fit: {})\n", dropped.join(", "))); }
     out.push_str(&body(pinned));
-    if out.len() > SOURCE_MAX {
-        let cut = (0..=SOURCE_MAX).rev().find(|&i| out.is_char_boundary(i)).unwrap_or(0);
+    if out.len() > max {
+        let cut = (0..=max).rev().find(|&i| out.is_char_boundary(i)).unwrap_or(0);
         out.truncate(cut);
         out.push_str("\n... (cut: it is longer than SOURCE shows)\n");
     }
@@ -324,7 +330,10 @@ impl Profile for Palimpsest {
             "properties": {
                 "thought": { "type": "string", "maxLength": 400 },
                 "do": { "type": "string", "enum": kinds },
-                "input": { "type": "array", "items": { "type": "string", "maxLength": 240 }, "maxItems": 60 },
+                // A line of code may be long (a literal, a table); the exec's
+                // 2,034 bytes bound the whole. Providers that enforce the
+                // schema cut a longer line, as 240 once cut the agent's literals.
+                "input": { "type": "array", "items": { "type": "string", "maxLength": 2000 }, "maxItems": 60 },
             },
             "required": ["thought", "do", "input"],
             "additionalProperties": false,
@@ -354,8 +363,8 @@ impl Profile for Palimpsest {
             text.push('\n');
         }
         let defs = env.definitions();
-        if !defs.is_empty() { text.push_str(&format!("{}\n", render_definitions(&defs))); }
-        if let Some(s) = render_pinned(&defs, &mut self.pinned) { text.push_str(&format!("{s}\n")); }
+        if !defs.is_empty() { text.push_str(&format!("{}\n", render_definitions(&defs, self.budget.definitions))); }
+        if let Some(s) = render_pinned(&defs, &mut self.pinned, self.budget.source) { text.push_str(&format!("{s}\n")); }
         Ok(Observation { frame, text, blocking: None })
     }
 
@@ -467,6 +476,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
     }
 
     async fn execute<E: Env>(&mut self, env: &mut E, act: CodeAct) -> Result<Outcome, String> {
+        let b = self.budget;
         let refused = |v: u8, why: u8| format!("refused by the driver (verdict {v}, reason {why})");
         // One frame carries one proposal: longer code isn't sent cut.
         let long = match &act {
@@ -488,7 +498,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 let head = first_line(&source);
                 match env.propose(Action::Exec { frame: GLOBALS, source: source.clone().into_bytes() }).await? {
                     (0, value, data) => {
-                        let r = ran(env, value, data, false).await?;
+                        let r = ran(env, value, data, false, &b).await?;
                         // Source memory: the defs and classes that ran (all,
                         // or those before the line an error left the code at).
                         let upto = if !r.raised { Some(usize::MAX) } else { r.base_line.map(usize::from) };
@@ -539,14 +549,14 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 for (i, code) in execs.into_iter().enumerate() {
                     match env.propose(Action::Exec { frame: GLOBALS, source: code.into_bytes() }).await? {
                         (0, value, data) if i == last => {
-                            let r = ran(env, value, data, false).await?;
+                            let r = ran(env, value, data, false, &b).await?;
                             out = if r.raised { format!("save {name}: {}", r.text) } else {
                                 format!("save {name}: wrote {n_defs} definition{} and {n_consts} constant{} ({} bytes) to {name}.py: {}",
                                     if n_defs == 1 { "" } else { "s" }, if n_consts == 1 { "" } else { "s" }, text.len(), r.text)
                             };
                         }
                         (0, value, data) => {
-                            let r = ran(env, value, data, false).await?;
+                            let r = ran(env, value, data, false, &b).await?;
                             if r.raised { out = format!("save {name}: not saved: building it raised: {}", r.text); break; }
                         }
                         (v, why, _) => { out = format!("save {name}: not saved: {}", refused(v, why)); break; }
@@ -555,18 +565,18 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 out
             }
             CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() }).await? {
-                (0, value, data) => format!("eval {e}: {}", ran(env, value, data, true).await?.text),
+                (0, value, data) => format!("eval {e}: {}", ran(env, value, data, true, &b).await?.text),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
             },
             CodeAct::ExecIn(n, source) => {
                 let head = format!("exec in frame {n} {}", first_line(&source));
                 match env.propose(Action::Exec { frame: n, source: source.into_bytes() }).await? {
-                    (0, value, data) => format!("{head}: {}", resumed(value, &data, false)),
+                    (0, value, data) => format!("{head}: {}", resumed_in(value, &data, false, b.printed)),
                     (v, why, _) => format!("{head}: {}", in_frame_refused(n, v, why)),
                 }
             }
             CodeAct::EvalIn(n, e) => match env.propose(Action::Eval { frame: n, source: e.clone().into_bytes() }).await? {
-                (0, value, data) => format!("eval in frame {n} {e}: {}", resumed(value, &data, true)),
+                (0, value, data) => format!("eval in frame {n} {e}: {}", resumed_in(value, &data, true, b.printed)),
                 (v, why, _) => format!("eval in frame {n} {e}: {}", in_frame_refused(n, v, why)),
             },
             CodeAct::State => match env.propose(Action::State).await? {
@@ -582,11 +592,11 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 (_, pause_refusal::NO_PAUSE, _) => "frames: no pause is open".into(),
                 (v, why, _) => format!("frames: {}", refused(v, why)),
             },
-            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, String::new()).await,
-            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, String::new()).await,
-            CodeAct::Return(n, e) => return steer(env, SteerAct::Return, n, e).await,
-            CodeAct::Raise(n, e) => return steer(env, SteerAct::Raise, n, e).await,
-            CodeAct::Retry(n) => return steer(env, SteerAct::Retry, n, String::new()).await,
+            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, String::new(), b.printed).await,
+            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, String::new(), b.printed).await,
+            CodeAct::Return(n, e) => return steer(env, SteerAct::Return, n, e, b.printed).await,
+            CodeAct::Raise(n, e) => return steer(env, SteerAct::Raise, n, e, b.printed).await,
+            CodeAct::Retry(n) => return steer(env, SteerAct::Retry, n, String::new(), b.printed).await,
             CodeAct::Catch(classes) => {
                 let names = classes.join(" ");
                 match env.propose(Action::Catch { names: names.clone().into_bytes() }).await? {
@@ -606,7 +616,7 @@ even one a handler would catch, until this session ends"),
 /// it is unwound at once, so the result is the error with its traceback
 /// and the session is as after an unwind. A pause the agent asked for (a
 /// breakpoint(), a catch filter's) stays open for it.
-async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool) -> Result<Ran, String> {
+async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, b: &Budget) -> Result<Ran, String> {
     let mut frames = None;
     // (An unwind's run may raise afresh, in a finally: a few rounds.)
     for _ in 0..3 {
@@ -627,12 +637,12 @@ async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool) 
             _ => break,
         }
     }
-    let mut text = resumed(value, &data, eval);
+    let mut text = resumed_in(value, &data, eval, b.printed);
     let raised = ExecResult::decode(&data).is_none_or(|r| !r.error.is_empty());
     // Where the error left the exec's own code: its base frame's line.
     let base_line = frames.as_ref()
         .and_then(|f| f.frames.iter().find(|fr| fr.flags & frame_flag::BASE != 0)).map(|fr| fr.line);
-    if let Some(f) = frames { text.push_str(&traceback(&f)); }
+    if let Some(f) = frames { text.push_str(&traceback(&f, b)); }
     Ok(Ran { text, raised, base_line })
 }
 
@@ -644,26 +654,24 @@ struct Ran {
     base_line: Option<u16>,
 }
 
-/// The frames an uncaught error left, innermost first: at most
-/// `TRACE_FRAMES`, each with at most `TRACE_LOCALS` locals, reprs quoted
-/// (cut as STATE's). Each on a line of its own.
-fn traceback(f: &FramesResult) -> String {
+/// The frames an uncaught error left, innermost first: at most the
+/// budget's `trace_frames`, each with at most `trace_locals` locals, reprs
+/// quoted (cut as STATE's). Each on a line of its own.
+fn traceback(f: &FramesResult, b: &Budget) -> String {
     let t = super::guest_text;
     let mut out = "\ntraceback, innermost first:".to_string();
-    for fr in f.frames.iter().take(TRACE_FRAMES) {
+    for fr in f.frames.iter().take(b.trace_frames) {
         out.push_str(&format!("\nin {}, line {}", t(&fr.function), fr.line));
-        let shown: Vec<String> = fr.locals.iter().take(TRACE_LOCALS)
+        let shown: Vec<String> = fr.locals.iter().take(b.trace_locals)
             .map(|(n, ty, r)| format!("{}: {} = {}", t(n), t(ty), quoted(r))).collect();
         if !shown.is_empty() { out.push_str(&format!(": {}", shown.join(", "))); }
         let more = (fr.total as usize).saturating_sub(shown.len());
         if more > 0 { out.push_str(&format!(" ({more} more locals)")); }
     }
-    let more = (f.total as usize).saturating_sub(f.frames.len().min(TRACE_FRAMES));
+    let more = (f.total as usize).saturating_sub(f.frames.len().min(b.trace_frames));
     if more > 0 { out.push_str(&format!("\n({more} more frames)")); }
     out
 }
-const TRACE_FRAMES: usize = 4;
-const TRACE_LOCALS: usize = 8;
 
 /// Why the driver refused code in frame `n`.
 fn in_frame_refused(n: u16, v: u8, why: u8) -> String {
@@ -681,7 +689,7 @@ const WENT_ON: &str = "the program went on";
 /// action: a steer of a pause inside an EXEC answers with that EXEC's
 /// result (which may pause again); one outside an EXEC (types b and c)
 /// answers with no data, and the driver has ended the session (#7, #15).
-async fn steer<E: Env>(env: &mut E, act: SteerAct, frame: u16, source: String) -> Result<Outcome, String> {
+async fn steer<E: Env>(env: &mut E, act: SteerAct, frame: u16, source: String, printed: usize) -> Result<Outcome, String> {
     let verb = match act {
         SteerAct::Unwind => "unwind".to_string(),
         SteerAct::Continue => "continue".to_string(),
@@ -695,14 +703,14 @@ async fn steer<E: Env>(env: &mut E, act: SteerAct, frame: u16, source: String) -
         (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
         // The value is a bitset (#62); each bit set is said.
         (0, value, data) if value & NOT_APPLIED != 0 => {
-            format!("{verb}: not done: the expression {}; the pause is still open", result_line(&data, false))
+            format!("{verb}: not done: the expression {}; the pause is still open", result_line(&data, false, printed))
         }
         (0, value, data) => {
             let cancelled = if value & STEER_CANCELLED != 0 {
                 "cancelled: a finally in a frame it discarded returned or broke out, so the steer didn't happen and the \
 code went on; "
             } else { "" };
-            format!("{verb}: {cancelled}{}", resumed(value, &data, has_repr(&data)))
+            format!("{verb}: {cancelled}{}", resumed_in(value, &data, has_repr(&data), printed))
         }
         (_, pause_refusal::NO_PAUSE, _) => format!("{verb}: no pause is open"),
         (_, pause_refusal::NO_SUCH_FRAME, _) => format!("{verb}: no frame {frame}: frames lists them"),
@@ -725,7 +733,15 @@ pub(super) fn has_repr(data: &[u8]) -> bool {
 /// The result of code that ran, or ran on after a pause: it may have
 /// paused (again).
 pub(super) fn resumed(value: u8, data: &[u8], eval: bool) -> String {
-    let line = result_line(data, eval);
+    resumed_in(value, data, eval, CARD_PRINTED)
+}
+
+/// What the card's own history keeps of a result (its records are small).
+const CARD_PRINTED: usize = 600;
+
+/// `resumed`, showing at most `printed` characters of the program's text.
+fn resumed_in(value: u8, data: &[u8], eval: bool, printed: usize) -> String {
+    let line = result_line(data, eval, printed);
     if value & PAUSED != 0 { format!("{line}, and paused there: its frames are kept until you unwind") } else { line }
 }
 
@@ -788,19 +804,25 @@ fn render_state(data: &[u8]) -> String {
 /// raised, else the repr (EVAL) and what it printed. All of it is the
 /// program's: kept to one line, so none of it can start a line of the
 /// prompt that passes for the user's words (mailbox #31).
-fn result_line(data: &[u8], eval: bool) -> String {
+/// Each of its parts shows at most `n` characters, a cut said to be the
+/// prompt's, not the machine's.
+fn result_line(data: &[u8], eval: bool, n: usize) -> String {
     let Some(r) = ExecResult::decode(data) else {
         if data.is_empty() { return "(no result from the driver)".into() }
         return format!("(the driver's result couldn't be read: {} bytes)", data.len());
     };
-    let text = |b: &[u8], n| cut(&super::guest_text(b), n);
+    let text = |b: &[u8]| cut(&super::guest_text(b), n);
     let mut parts = vec![];
-    // (What it printed is quoted whole.)
-    if !r.output.is_empty() { parts.push(format!("printed {}", quoted(&r.output[..r.output.len().min(600)]))); }
+    if !r.output.is_empty() {
+        let shown = &r.output[..r.output.len().min(n)];
+        let more = r.output.len() - shown.len();
+        parts.push(format!("printed {}", quoted(shown)));
+        if more > 0 { parts.push(format!("({more} more characters printed, not shown here)")); }
+    }
     if !r.error.is_empty() {
-        parts.push(format!("raised {}", text(&r.error, 300)));
+        parts.push(format!("raised {}", text(&r.error)));
     } else if eval {
-        parts.push(format!("= {}", text(&r.repr, 600)));
+        parts.push(format!("= {}", text(&r.repr)));
     }
     if parts.is_empty() { "done, nothing printed".into() } else { parts.join("; ") }
 }
@@ -811,17 +833,25 @@ fn quoted(b: &[u8]) -> String {
     format!("\"{}\"", super::guest_text(b).replace('"', "\\\""))
 }
 
+/// An exec's first line, to name it in the history (its first 120
+/// characters: a line may now be 2,000; the code itself ran whole).
 fn first_line(source: &str) -> String {
     let mut l = source.lines();
-    let first = l.next().unwrap_or("").to_string();
+    let first = l.next().unwrap_or("");
     let more = l.count();
-    if more > 0 { format!("{first:?} (+{more} lines)") } else { format!("{first:?}") }
+    let head = match first.char_indices().nth(120) {
+        Some((i, _)) => format!("{:?}...", &first[..i]),
+        None => format!("{first:?}"),
+    };
+    if more > 0 { format!("{head} (+{more} lines)") } else { head }
 }
 
-/// At most `n` characters, marked when cut.
+/// At most `n` characters, marked when cut (for the prompt: not a cut on
+/// the machine).
 fn cut(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { return s.to_string(); }
-    format!("{}... (cut)", s.chars().take(n).collect::<String>())
+    let all = s.chars().count();
+    if all <= n { return s.to_string(); }
+    format!("{}... ({} more characters, not shown here)", s.chars().take(n).collect::<String>(), all - n)
 }
 
 const SYSTEM: &str = "You operate Palimpsest, a ROM for the Apple IIgs (a 65816 computer from 1987), through \
@@ -914,6 +944,7 @@ mod tests {
     use crate::slot::pythia::machine::{Machine, State, Verdict};
     use std::collections::VecDeque;
     use std::time::Duration;
+    use crate::slot::pythia::budget::Budget;
 
     /// A scripted model and a stand-in for the guest's `serve()`: globals
     /// as text, set by `name = value` execs and read back by evals.
@@ -941,6 +972,10 @@ mod tests {
         hang_state: bool,
         /// The host's source memory.
         defs: Vec<(String, String)>,
+        /// Each call's system prompt.
+        systems: Vec<String>,
+        /// What compaction's summarize gives (empty: it fails).
+        summary: String,
     }
 
     /// A pause the agent asked for (catch ZeroDivisionError): an uncaught
@@ -1134,13 +1169,14 @@ mod tests {
                 _ => (1, 0, vec![]),
             })
         }
-        async fn complete(&mut self, _s: &str, user: &str, f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
+        async fn complete(&mut self, system: &str, user: &str, f: Option<&Frame>, _sc: &serde_json::Value) -> Result<(String, String), String> {
             let r = self.replies.pop_front().ok_or("the script ran out")?;
+            self.systems.push(system.to_string());
             self.asked.push(user.to_string());
             self.framed.push(f.is_some());
             Ok((r, String::new()))
         }
-        async fn summarize(&mut self, _g: &str, _o: &str, _n: usize) -> Result<String, String> { Ok(String::new()) }
+        async fn summarize(&mut self, _g: &str, _o: &str, _n: usize) -> Result<String, String> { Ok(self.summary.clone()) }
         async fn settle(&mut self) { self.settles += 1; }
         async fn look(&mut self) -> (Option<Frame>, u8) { self.looks += 1; (Some((vec![0; 4], 2, 2)), 0) }
         async fn sleep(&mut self, _d: Duration) {}
@@ -1152,10 +1188,14 @@ mod tests {
         serde_json::json!({"thought": "t", "do": d, "input": input}).to_string()
     }
 
-    fn session(replies: &[String]) -> (Machine, Driver) {
+    fn session(replies: &[String]) -> (Machine, Driver) { session_at(super::super::budget::DEFAULT_TOKENS, replies) }
+
+    /// A session at a context size: 8,000 is the floor, the sizes these
+    /// budgets had before they followed it.
+    fn session_at(tokens: usize, replies: &[String]) -> (Machine, Driver) {
         let mut env = Driver { replies: replies.iter().cloned().collect(), ..Driver::default() };
-        let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: Some(100), ..Config::default() });
-        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true))), Ok(()));
+        let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: Some(100), context_tokens: tokens, ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true).with_budget(m.cfg.budget()))), Ok(()));
         (m, env)
     }
 
@@ -1266,13 +1306,19 @@ nope: no definition of that name from your execs"), "{}", a[2]);
         let big = |n: &str| { let mut v = vec![format!("def {n}():")]; v.extend((0..30).map(|i| format!("    x{i} = {i} * 1000 + 999999 # padding padding"))); v };
         let (a1, b1, c1) = (big("a"), big("b"), big("c"));
         let ex = |d: &[String]| reply("exec", &d.iter().map(String::as_str).collect::<Vec<_>>());
-        let (_, env) = session(&[ex(&a1), ex(&b1), ex(&c1), reply("source", &["a", "b", "c"]), reply("done", &["It was capped."])]);
-        let a = &env.asked[4];
-        let at = a.find("SOURCE (pinned").expect(a);
-        let shown = &a[at..a.find("HISTORY").unwrap_or(a.len())];
-        assert!(shown.len() <= 3200, "{} bytes", shown.len());
-        assert!(!shown.contains("# a\n") && shown.contains("# c\n"), "{shown}");
-        assert!(shown.contains("(unpinned to fit: a)"), "{shown}");
+        let replies = [ex(&a1), ex(&b1), ex(&c1), reply("source", &["a", "b", "c"]), reply("done", &["It was capped."])];
+        let shown = |tokens| {
+            let (_, env) = session_at(tokens, &replies);
+            let a = env.asked[4].clone();
+            let at = a.find("SOURCE (pinned").expect(&a);
+            a[at..a.find("HISTORY").unwrap_or(a.len())].to_string()
+        };
+        let small = shown(8_000);
+        assert!(small.len() <= Budget::for_tokens(8_000).source + 200, "{} bytes", small.len());
+        assert!(!small.contains("# a\n") && !small.contains("# b\n") && small.contains("# c\n"), "{small}");
+        assert!(small.contains("(unpinned to fit: a, b)"), "{small}");
+        let mid = shown(32_000);
+        assert!(mid.contains("# a\n") && mid.contains("# b\n") && mid.contains("# c\n") && !mid.contains("unpinned"), "all three at 32K: {mid}");
     }
 
     /// The text the save execs built, from `_sv = '…'`, `_sv += '…'` and
@@ -1354,15 +1400,16 @@ nope: no definition of that name from your execs"), "{}", a[2]);
 
     #[test]
     fn one_pin_longer_than_the_cap_is_cut_to_it() {
-        // Reviewer #19.2: one pinned def over SOURCE_MAX shows its first
-        // SOURCE_MAX bytes, not all of it. (An exec is at most 2,034
+        // Reviewer #19.2: one pinned def over the source budget shows its
+        // first that many bytes, not all of it. (An exec is at most 2,034
         // bytes, so only a def made otherwise can be this long.)
+        let max = Budget::for_tokens(8_000).source;
         let big = format!("def huge():\n{}", "    x = 1 # padding padding padding padding padding\n".repeat(100));
         let mut defs = vec![];
         crate::slot::pythia::machine::define_in(&mut defs, "huge", &big);
         let mut pinned = vec!["huge".to_string()];
-        let out = render_pinned(&defs, &mut pinned).unwrap();
-        assert!(big.len() > 5000 && out.len() <= SOURCE_MAX + 60, "{} bytes", out.len());
+        let out = render_pinned(&defs, &mut pinned, max).unwrap();
+        assert!(big.len() > 5000 && out.len() <= max + 60, "{} bytes", out.len());
         assert!(out.ends_with("... (cut: it is longer than SOURCE shows)\n"), "{out}");
     }
 
@@ -1439,11 +1486,70 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
     }
 
     #[test]
+    fn an_input_line_may_be_long_and_the_keyboards_stay_at_applesofts_limit() {
+        // Providers that enforce the schema cut a longer line: in the
+        // window-manager run that corrupted the agent's long literals. The
+        // exec's 2,034 bytes still bound the whole.
+        let s = Palimpsest::new(true).schema(&Config::default());
+        assert_eq!(s["properties"]["input"]["items"]["maxLength"], 2000);
+        let k = super::super::wire::action_schema_mouse(false, true, false, false);
+        assert_eq!(k["properties"]["input"]["items"]["maxLength"], 239, "a typed line: Applesoft's input buffer");
+    }
+
+    #[test]
+    fn what_a_program_printed_is_shown_to_its_budget_and_a_cut_is_said() {
+        let out = "y".repeat(1500);
+        let run = |tokens| {
+            let mut env = Driver { replies: [reply("exec", &[&format!("print({out})")]), reply("done", &["It printed."])].into_iter().collect(), ..Driver::default() };
+            let mut m = Machine::new(Config { goal: "print".into(), max_steps: 4, max_tokens: Some(100), context_tokens: tokens, ..Config::default() });
+            assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true).with_budget(m.cfg.budget()))), Ok(()));
+            env.asked[1].split("HISTORY").nth(1).unwrap().to_string()
+        };
+        let small = run(8_000);
+        assert!(!small.contains(&out) && small.contains("more characters printed, not shown here"), "{small}");
+        let mid = run(32_000);
+        assert!(mid.contains(&format!("printed \"{out}\\x0A\"")), "whole at 32K: {mid}");
+    }
+
+    #[test]
+    fn the_prompt_stays_within_the_context_size_under_stress() {
+        // Big steps (each a long print), a notebook past full, every def
+        // pinned, a long summary and earlier sessions past their share.
+        for tokens in [8_000, 32_000, 128_000] {
+            let b = Budget::for_tokens(tokens);
+            let mut replies = vec![];
+            for d in 0..40 {
+                let mut code = vec![format!("def f{d}():")];
+                code.extend((0..28).map(|k| format!("    print('{d} {k:02} {}')", "p".repeat(52))));
+                replies.push(reply("exec", &code.iter().map(String::as_str).collect::<Vec<_>>()));
+            }
+            let names: Vec<String> = (0..40).map(|d| format!("f{d}")).collect();
+            replies.push(reply("source", &names.iter().map(String::as_str).collect::<Vec<_>>()));
+            for i in 0..40 { replies.push(reply("note", &[&format!("note {i} {}", "n".repeat(1900))])); }
+            for i in 0..120 { replies.push(reply("exec", &[&format!("print({i} {})", "y".repeat(1900))])); }
+            replies.push(reply("done", &["The stress is over."]));
+            let mut env = Driver { replies: replies.into_iter().collect(), summary: "s ".repeat(200_000), ..Driver::default() };
+            let mut m = Machine::new(Config { goal: "stress".into(), max_steps: 1000, max_tokens: Some(100),
+                context: "- an earlier session's step\n".repeat(30_000), context_tokens: tokens, ..Config::default() });
+            assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true).with_budget(b))), Ok(()));
+            let sizes: Vec<usize> = env.systems.iter().zip(&env.asked).map(|(s, u)| s.len() + u.len()).collect();
+            let most = *sizes.iter().max().unwrap();
+            assert!(most <= b.chars(), "{tokens} tokens: a prompt of {most} characters, over {}", b.chars());
+            if tokens == 32_000 {
+                // (The old fixed budgets came to under 40,000 in all.)
+                assert!(most > 80_000, "the budgets are used: {most}");
+                let last = env.asked.last().unwrap();
+                assert!(last.contains("Story so far"), "compacted at 32K");
+            }
+        }
+    }
+
+    #[test]
     fn a_result_that_doesnt_decode_says_so_rather_than_that_none_came() {
         // The 2026-10-18 run log: results that came but didn't decode
         // read "(no result from the driver)", though the code had run.
-        assert_eq!(result_line(&[], false), "(no result from the driver)");
-        assert_eq!(result_line(&[3, 0, b'h', b'i', b'\n', 0, 0, 0xAD, 0xDE], false),
+        assert_eq!(result_line(&[], false, 600), "(no result from the driver)");
+        assert_eq!(result_line(&[3, 0, b'h', b'i', b'\n', 0, 0, 0xAD, 0xDE], false, 600),
             "(the driver's result couldn't be read: 9 bytes)");
     }
 
@@ -1537,9 +1643,10 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
     #[test]
     fn an_uncaught_error_comes_back_with_its_frames_and_leaves_no_pause() {
         // Maddy, 2026-10-18: errors don't pause; the result carries the
-        // traceback, each frame's function, line and locals (at most 4
-        // frames, 8 locals each), and the session is clean, as after an unwind.
-        let (m, env) = session(&[reply("exec", &["boom()"]), reply("exec", &["x = 1"]), reply("done", &["It divided by zero."])]);
+        // traceback, each frame's function, line and locals (at the floor's
+        // budget, at most 4 frames, 8 locals each), and the session is
+        // clean, as after an unwind.
+        let (m, env) = session_at(8_000, &[reply("exec", &["boom()"]), reply("exec", &["x = 1"]), reply("done", &["It divided by zero."])]);
         assert_eq!(m.state, State::Done);
         let a = &env.asked[1];
         assert!(a.contains("exec \"boom()\": printed \"so far\\x0Athen\\x0A\"; raised ZeroDivisionError: division by zero\n  \

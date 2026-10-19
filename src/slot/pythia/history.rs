@@ -191,6 +191,11 @@ impl Notebook {
 
     fn bound(&mut self) {
         while self.render().len() > self.max && self.lines.len() > 1 { self.lines.remove(0); }
+        // One line longer than all of it: its start, the cut said.
+        if let Some(l) = self.lines.first_mut().filter(|l| l.len() > self.max) {
+            const MORE: &str = " ... (the rest is over the notebook's size)";
+            *l = format!("{}{MORE}", cut_bytes(l, self.max.saturating_sub(MORE.len())));
+        }
     }
 
     pub fn render(&self) -> String { self.lines.join("\n") }
@@ -338,7 +343,7 @@ mod tests {
     fn the_budgets_follow_the_context_size() {
         // The same 200 big steps: at 8K tokens they are compacted, at 32K
         // they all stay verbatim, and the notebook keeps more.
-        let mut at = |tokens| {
+        let at = |tokens| {
             let mut h = History::new(Budget::for_tokens(tokens));
             for i in 0..100 { h.push("t", format!("exec \"step {i}\": printed \"{}\"", "z".repeat(300))); }
             h.needs_compaction()

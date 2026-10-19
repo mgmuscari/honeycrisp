@@ -454,7 +454,10 @@ fn typed_text(keys: &[u8]) -> String {
 /// Run a session on `target`'s profile, as every backend does.
 pub async fn run_target<E: Env>(m: &mut Machine, env: &mut E, target: Target, vision: bool) -> Result<(), String> {
     match target {
-        Target::Palimpsest => m.run(env, &mut super::palimpsest::Palimpsest::new(vision)).await,
+        Target::Palimpsest => {
+            let mut p = super::palimpsest::Palimpsest::new(vision).with_budget(m.cfg.budget());
+            m.run(env, &mut p).await
+        }
         Target::Applesoft => m.run(env, &mut Applesoft::default()).await,
         Target::Keyboard => m.run(env, &mut Keyboard::default()).await,
     }
