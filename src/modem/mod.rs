@@ -271,6 +271,8 @@ const DONT: u8 = 254;
 
 /// The longest command line; longer is ERROR.
 const MAX_LINE: usize = 255;
+/// The most the guest's bytes wait before going out regardless.
+const TX_BATCH: usize = 1024;
 /// The SCC's receive FIFO: the modem delivers no further ahead than this.
 const RX_FIFO: usize = 3;
 
@@ -298,6 +300,12 @@ pub struct Modem {
     /// The SCC's rate, as CONNECT reports it.
     baud: u32,
     notes: Vec<String>,
+    /// The guest's bytes not yet handed to the transport, and when the last
+    /// came: they go out together once the guest pauses (two character
+    /// times) or TX_BATCH wait, not one a byte (one TLS record each was 23
+    /// bytes on the wire per byte typed, and showed the typing's timing).
+    tx_wait: Vec<u8>,
+    tx_at: u64,
     /// Plaintext dropped at an AT+TLS (held, or arriving while securing):
     /// it must never pass for data from the verified server (mailbox #9 R2).
     discarded: usize,
@@ -335,6 +343,8 @@ impl Modem {
             baud: 0,
             notes: Vec::new(),
             discarded: 0,
+            tx_wait: Vec::new(),
+            tx_at: 0,
         }
     }
 
@@ -384,9 +394,13 @@ impl Modem {
     pub fn step(&mut self, ch: &mut Channel, now: u64) {
         self.now = now;
         self.baud = standard_baud(ch.char_ticks());
+        // What the guest sent came before any DTR change seen now.
+        let sent = std::mem::take(&mut ch.tx);
+        for b in sent { self.from_guest(b); }
         // DTR: the on-to-off edge.
         let dtr = ch.dtr();
         if self.dtr && !dtr && self.connected {
+            self.flush_tx();
             match self.cfg.dtr_mode {
                 1 => if self.state == State::Online { self.state = State::Command; self.result(Code::Ok); },
                 2 => { self.drop_call("DTR"); self.result(Code::NoCarrier); }
@@ -396,8 +410,7 @@ impl Modem {
         }
         self.dtr = dtr;
 
-        let sent = std::mem::take(&mut ch.tx);
-        for b in sent { self.from_guest(b); }
+        if !self.tx_wait.is_empty() && now.saturating_sub(self.tx_at) >= 2 * ch.char_ticks() { self.flush_tx(); }
 
         while let Some(ev) = self.transport.poll() { self.event(ev); }
 
@@ -417,6 +430,7 @@ impl Modem {
             }
         }
         if self.state == State::Online && self.esc == 3 && now.saturating_sub(self.last_tx) >= self.guard() {
+            self.flush_tx();
             self.esc = 0;
             self.state = State::Command;
             self.result(Code::Ok);
@@ -476,7 +490,17 @@ impl Modem {
             if self.cfg.telnet && c == IAC { data.push(IAC); }
         }
         if let Some(call) = self.log.last_mut() { call.sent += b.len() as u64; }
-        self.transport.send(&data);
+        self.tx_wait.extend_from_slice(&data);
+        self.tx_at = self.now;
+        if self.tx_wait.len() >= TX_BATCH { self.flush_tx(); }
+    }
+
+    /// Hand what the guest sent to the transport, in one piece.
+    fn flush_tx(&mut self) {
+        if !self.tx_wait.is_empty() {
+            let data = std::mem::take(&mut self.tx_wait);
+            self.transport.send(&data);
+        }
     }
 
     fn command_byte(&mut self, b: u8) {
@@ -764,6 +788,10 @@ impl Modem {
 
     /// Close the call from this side, recording why.
     fn drop_call(&mut self, why: &str) {
+        // What the guest sent before the hang-up goes first (a close after
+        // sendall sends it all).
+        if self.connected { self.flush_tx(); }
+        self.tx_wait.clear();
         self.transport.close();
         if matches!(self.state, State::Dialing { .. }) {
             self.finish_dial(&format!("NO CARRIER: {why}"));
@@ -773,6 +801,7 @@ impl Modem {
     }
 
     fn end_call(&mut self, why: &str) {
+        self.tx_wait.clear();
         if self.connected {
             if let Some(call) = self.log.last_mut() {
                 if call.ended.is_none() {
@@ -1216,6 +1245,22 @@ mod tests {
         assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
         assert!(!r.m.connected() && !r.dcd());
         assert_eq!(r.m.log()[0].ended.as_deref(), Some("DTR"));
+    }
+
+    /// Batched sends (TX_BATCH) never lose the tail: bytes sent just
+    /// before a hang-up go out before the close.
+    #[test]
+    fn bytes_sent_just_before_a_hang_up_go_out_first() {
+        let t = Script { on_dial: vec![Event::Connected(None)], ..Default::default() };
+        let (sent, closed) = (t.sent.clone(), t.closed.clone());
+        let mut r = Rig::new(Box::new(t));
+        r.set_dtr(true);
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.scc.a.tx.extend_from_slice(b"bye");
+        r.set_dtr(false);
+        r.run(crate::timing::TICKS_LINE);
+        assert_eq!(*sent.lock().unwrap(), b"bye");
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

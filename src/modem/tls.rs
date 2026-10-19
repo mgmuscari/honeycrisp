@@ -711,6 +711,64 @@ mod tests {
         assert!(m.log()[0].addr.as_deref() == Some(&format!("127.0.0.1:{port}")[..]));
     }
 
+    /// A transport that counts what it's asked to send (the carrier).
+    struct Count<T: Transport> { inner: T, sends: Arc<std::sync::Mutex<Vec<usize>>> }
+    impl<T: Transport> Transport for Count<T> {
+        fn dial(&mut self, t: &Target) { self.inner.dial(t) }
+        fn send(&mut self, b: &[u8]) { self.sends.lock().unwrap().push(b.len()); self.inner.send(b) }
+        fn poll(&mut self) -> Option<Event> { self.inner.poll() }
+        fn close(&mut self) { self.inner.close() }
+    }
+
+    /// The guest's bytes go out in a few records, not one a byte (lead:
+    /// bandwidth, and keystroke timing on the wire). The guest writes 400
+    /// bytes through the SCC at 57,600 baud; the carrier sees them in a
+    /// handful of sends, each a record or two.
+    #[test]
+    fn the_guests_bytes_go_out_batched() {
+        use crate::modem::Modem;
+        use crate::scc::Scc;
+        let (cert, key, _) = self_signed(false);
+        let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
+        let sends = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let carrier = Count { inner: Tcp::new(allow(port)), sends: sends.clone() };
+        let mut m = Modem::new(Box::new(Tls::new(carrier, Trust::new(pinned(&cert)))));
+        let mut scc = Scc::new();
+        for (reg, v) in [(4, 0x44), (11, 0x50), (12, 0), (13, 0), (14, 0x01)] { scc.write(1, reg); scc.write(1, v); }
+        let (mut now, mut got) = (0u64, Vec::new());
+        let mut step = |scc: &mut Scc, m: &mut Modem, got: &mut Vec<u8>| {
+            now += crate::timing::TICKS_LINE;
+            scc.advance(crate::timing::TICKS_LINE);
+            m.step(&mut scc.a, now);
+            while let Some(b) = scc.a.rx.pop_front() { got.push(b); }
+        };
+        for b in format!("ATE0\rATDT tls://localhost:{port}\r").bytes() { scc.a.tx.push(b); step(&mut scc, &mut m, &mut got); }
+        let start = Instant::now();
+        while !(String::from_utf8_lossy(&got).contains("CONNECT") && got.ends_with(b"\r\n")) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            step(&mut scc, &mut m, &mut got);
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        let before = sends.lock().unwrap().len();
+        // The guest's 400 bytes, through the SCC's transmitter (paced).
+        let data: Vec<u8> = (0..400u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut i = 0;
+        got.clear();
+        let start = Instant::now();
+        while got.len() < 400 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{} of 400 back", got.len());
+            if i < data.len() && { scc.write(1, 0); scc.read(1) & 0x04 != 0 } { scc.write(3, data[i]); i += 1; }
+            step(&mut scc, &mut m, &mut got);
+            if i == data.len() { std::thread::sleep(Duration::from_micros(50)); }
+        }
+        assert_eq!(got, data, "the echo, whole");
+        let after: Vec<usize> = sends.lock().unwrap()[before..].to_vec();
+        let wire: usize = after.iter().sum();
+        eprintln!("400 bytes went out in {} sends, {wire} bytes on the wire", after.len());
+        assert!(after.len() <= 8, "{} sends: {after:?}", after.len());
+        assert!(wire < 400 + 8 * 40, "{wire} bytes on the wire for 400");
+    }
+
     #[test]
     fn pins_from_arguments() {
         let (cert, _, _) = self_signed(false);
