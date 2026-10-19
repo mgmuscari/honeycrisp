@@ -12,7 +12,7 @@ under deck.screen's drawing rule. A drag moves the window's bytes with
 iigs.copy and repaints only the strips it uncovers.
 """
 import iigs
-from iigs import copy as _copy, fill as _fill
+from iigs import copy as _copy, fill as _fill, grab as _grab, blit as _blit
 
 from deck import screen
 
@@ -303,30 +303,25 @@ def expose(r):
 
 # ---- dragging ------------------------------------------------------------------
 #
-# A drag's every step is drag_to: it is written as one flat function over
-# a list of what the drag holds constant (worked out once by drag_start),
-# because on the machine each Python bytecode costs ~1/120 of a frame and
-# the copy alone is ~1.3 frames of a 120 x 64 window (measured).
+# The outline drag (Maddy, 2026-10-19; as GS/OS does): while dragging, an
+# outline of the window follows the pointer, and the window moves once,
+# on release. The outline is drawn with save-under of its four edges
+# (a native XOR outline would be cheaper: mailbox #13 (deck-impl)).
 
-# _drag[0]: None, or [win, offx, offy, maxx, maxy, xmask, x, y, w, h,
-#                     below (the other layers' rects), desk colour, carry]
-# win.rect is brought up to date before an exposure and at drag_end.
+# _drag[0]: None, or [win, offx, offy, maxx, maxy, xmask, x, y, w, h]
+# (x, y: the outline's place); _ol: the outline's saved edges, or None.
 _drag = [None]
+_ol = [None]
 
 
 def drag_start(win, x, y):
-    """Start dragging win by the point (x, y) (raising it). The pointer,
-    if wholly on the window, rides along with its copy all the drag (its
-    place on the window doesn't change); if not, it is hidden."""
+    """Start dragging win by the point (x, y): raise it and draw its
+    outline."""
     raise_(win)
     wx, wy, w, h = win.rect
-    below = [l.rect for l in screen._layers if l is not win]
-    cu = screen._cur
-    carry = cu[0] and wx <= cu[1] and cu[1] + cu[3] <= wx + w and wy <= cu[2] and cu[2] + cu[4] <= wy + h
-    if cu[0] and not carry:
-        screen._hide[0]()
     _drag[0] = [win, x - wx, y - wy, screen.W - w, screen.H - h,
-                ~(screen.PPB - 1), wx, wy, w, h, below, screen.DESK, carry]
+                ~(screen.PPB - 1), wx, wy, w, h]
+    draw_outline()
 
 
 def dragging():
@@ -335,18 +330,15 @@ def dragging():
     return None if d is None else d[0]
 
 
-def drag_end():
+def outline():
+    """The drag's outline (x, y, w, h), or None."""
     d = _drag[0]
-    if d is not None:
-        d[0].rect = (d[6], d[7], d[8], d[9])
-    _drag[0] = None
+    return None if d is None else (d[6], d[7], d[8], d[9])
 
 
 def drag_to(x, y):
-    """Move the dragged window so the point it was taken by is at (x, y)
-    (x snapped to a byte, the window kept on the screen): its bytes by
-    copy (the pointer, if wholly on it, rides along), then the strips it
-    uncovered repainted: a fill each over the bare desk, else expose."""
+    """Move the outline so the point the window was taken by is at
+    (x, y) (x snapped to a byte, the outline kept on the screen)."""
     d = _drag[0]
     if d is None:
         return
@@ -361,24 +353,73 @@ def drag_to(x, y):
         ny = d[4]
     elif ny < 0:
         ny = 0
-    ox = d[6]
-    oy = d[7]
+    if nx != d[6] or ny != d[7]:
+        erase_outline()
+        d[6] = nx
+        d[7] = ny
+        draw_outline()
+
+
+def drag_end():
+    """End the drag: the outline off, the window moved to it."""
+    d = _drag[0]
+    if d is None:
+        return
+    erase_outline()
+    _drag[0] = None
+    move(d[0], d[6], d[7])
+
+
+def draw_outline():
+    """Draw the drag's outline (its four edges' bytes saved first)."""
+    d = _drag[0]
+    if d is None or _ol[0] is not None:
+        return
+    x = d[6]
+    y = d[7]
+    w = d[8]
+    h = d[9]
+    b = screen.PPB
+    screen._cursor_off((x, y, w, h))
+    _ol[0] = (x, y, w, h, _grab(x, y, w, 1), _grab(x, y + h - 1, w, 1),
+              _grab(x, y + 1, b, h - 2), _grab(x + w - b, y + 1, b, h - 2))
+    c = screen.FG
+    _fill(x, y, x + w - 1, y, c)
+    _fill(x, y + h - 1, x + w - 1, y + h - 1, c)
+    _fill(x, y + 1, x, y + h - 2, c)
+    _fill(x + w - 1, y + 1, x + w - 1, y + h - 2, c)
+
+
+def erase_outline():
+    """Put back what the outline covered."""
+    o = _ol[0]
+    if o is None:
+        return
+    x, y, w, h = o[0], o[1], o[2], o[3]
+    b = screen.PPB
+    screen._cursor_off((x, y, w, h))
+    _blit(x, y, w, 1, o[4])
+    _blit(x, y + h - 1, w, 1, o[5])
+    _blit(x, y + 1, b, h - 2, o[6])
+    _blit(x + w - b, y + 1, b, h - 2, o[7])
+    _ol[0] = None
+
+
+def move(win, nx, ny):
+    """Move the top window win to (nx, ny) (x a whole byte): its bytes by
+    copy, then the strips it uncovered repainted (a fill over the bare
+    desk, else expose)."""
+    ox, oy, w, h = win.rect
     dx = nx - ox
     dy = ny - oy
     if dx == 0 and dy == 0:
         return
-    w = d[8]
-    h = d[9]
-    if d[12]:
-        cu = screen._cur
-        cu[1] += dx
-        cu[2] += dy
+    screen._cursor_off((ox, oy, w, h))
+    screen._cursor_off((nx, ny, w, h))
     _copy(ox, oy, ox + w - 1, oy + h - 1, dx, dy)
-    d[6] = nx
-    d[7] = ny
-    below = d[10]
-    if below:
-        d[0].rect = (nx, ny, w, h)
+    win.rect = (nx, ny, w, h)
+    below = [l.rect for l in screen._layers if l is not win]
+    desk = screen.DESK
     # the rows left (the old width), then the columns left (on the rows
     # the window still spans)
     if dy:
@@ -388,10 +429,7 @@ def drag_to(x, y):
         else:
             sh = -dy if -dy < h else h
             sy = oy + h - sh
-        if below:
-            _strip(below, ox, sy, w, sh, d[11])
-        else:
-            _fill(ox, sy, ox + w - 1, sy + sh - 1, d[11])
+        _strip(below, ox, sy, w, sh, desk)
     if dx:
         if dy > 0:
             sy = ny
@@ -406,10 +444,7 @@ def drag_to(x, y):
             else:
                 sw = -dx if -dx < w else w
                 sx = ox + w - sw
-            if below:
-                _strip(below, sx, sy, sw, sh, d[11])
-            else:
-                _fill(sx, sy, sx + sw - 1, sy + sh - 1, d[11])
+            _strip(below, sx, sy, sw, sh, desk)
 
 
 def _strip(below, rx, ry, rw, rh, desk):
@@ -420,14 +455,3 @@ def _strip(below, rx, ry, rw, rh, desk):
             expose((rx, ry, rw, rh))
             return
     _fill(rx, ry, rx + rw - 1, ry + rh - 1, desk)
-
-
-def move(win, nx, ny):
-    """Move the top window win to (nx, ny) (x a whole byte), as a drag's
-    step does."""
-    wx, wy, w, h = win.rect
-    keep = _drag[0]
-    drag_start(win, wx, wy)
-    drag_to(nx, ny)
-    drag_end()
-    _drag[0] = keep

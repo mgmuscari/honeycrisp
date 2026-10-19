@@ -282,11 +282,10 @@ def _work(m, evs):
     if x != _last[0] or y != _last[1]:
         _last[0] = x
         _last[1] = y
+        cursor.hide()
         if wm._drag[0] is not None:
-            # (the drag's copy carries the pointer: wm.drag_to)
             wm.drag_to(x, y)
         else:
-            cursor.hide()
             _move(x, y)
     if evs:
         for e in evs:

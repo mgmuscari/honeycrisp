@@ -1,7 +1,8 @@
-# U3: dragging by the title: the window moves by copy, x snapped to whole
-# bytes, kept on the screen; what it uncovers is repainted (the desk, the
-# window below). Right, down, up-right; then 640, whose SCBs stay put
-# (reviewer #3.2). Left and up or down at once: wm_drag_left.py.
+# U3: dragging by the title (an outline drag, lead #L10): the outline
+# follows, x snapped to whole bytes, kept on the screen; on release the
+# window moves there by copy and what it uncovers is repainted (the desk,
+# the window below). Then 640, whose SCBs stay put (reviewer #3.2). Left
+# and up or down at once: wm_drag_left.py.
 from deck import screen, wm
 screen.start(320, 'amber')
 wm.desktop()

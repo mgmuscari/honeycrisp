@@ -388,9 +388,10 @@ fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
 }
 
 /// A deck app whose window `w` (W x H) is dragged by its title through
-/// the ADB for 120 frames, the pointer moving (dx, dy) a frame; the
-/// window's moves a second, counted by the app in ticks.
-fn drag_rate(w: i32, h: i32, dx: i32, dy: i32, lower: bool) -> f64 {
+/// the ADB for 120 frames, the pointer moving (dx, dy) a frame: the
+/// outline's moves a second, counted by the app in ticks, and the frames
+/// the release took (the window's one move).
+fn drag_rate(w: i32, h: i32, dx: i32, dy: i32, lower: bool) -> (f64, u64) {
     let src = format!("import deck, iigs
 from deck import wm
 deck.start(320)
@@ -408,9 +409,16 @@ def counted(x, y):
         n[0] += 1
         n[2] = t
 wm.drag_to = counted
+rel = [0]
+end = wm.drag_end
+def timed():
+    t = iigs.ticks()
+    end()
+    rel[0] = iigs.ticks() - t
+wm.drag_end = timed
 deck.after(1, lambda: print('ready'))
 deck.run()
-print(n[0], n[2] - n[1])
+print(n[0], n[2] - n[1], rel[0])
 ", if lower { "low = deck.Window('LOW', 100, 60, 180, 120)\n" } else { "" });
     let mut r = running(&src);
     let tx0 = r.m.sys.scc.b.tx.len();
@@ -432,33 +440,47 @@ print(n[0], n[2] - n[1])
     let out = until_prompt(&mut r, tx0, 600).replace('\r', "");
     let last = out.lines().filter(|l| !l.is_empty() && *l != "ready" && !l.starts_with(">>>")).last().unwrap_or("").to_string();
     let v: Vec<u64> = last.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-    assert_eq!(v.len(), 2, "{out}");
-    assert!(v[0] >= 10, "the window hardly moved: {out}");
+    assert_eq!(v.len(), 3, "{out}");
+    assert!(v[0] >= 10, "the outline hardly moved: {out}");
     let rate = (v[0] - 1) as f64 * 60.0 / v[1] as f64;
-    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: {} moves in {} frames: {rate:.1} a second", if lower { " across a lower window" } else { "" }, v[0], v[1]);
-    rate
+    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: the outline {} moves in {} frames: {rate:.1} a second; the release {} frames", if lower { " across a lower window" } else { "" }, v[0], v[1], v[2]);
+    (rate, v[2])
 }
 
-/// The drag as it stands, pinned against creeping back down: a 120 x 64
-/// window over the bare desk, moved by the pointer through the ADB
-/// (measured 2026-10-18: 16.5 a second; was 9.1 before the cursor rode
-/// the copy and drag_to went flat).
+/// The outline drag as it stands (lead #L10), pinned against creeping
+/// back: a 120 x 64 window over the bare desk, dragged through the ADB.
+/// Measured 2026-10-18 with save-under edges: the outline 9.1 a second,
+/// the release 5 frames (mailbox #14 (deck-impl)).
 #[test]
 fn deck_drag_rate_is_pinned() {
-    let rate = drag_rate(120, 64, 2, 1, false);
-    assert!(rate >= 16.0, "{rate:.1} a second");
+    let (rate, release) = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 8.5, "{rate:.1} a second");
+    assert!(release <= 6, "the release took {release} frames");
 }
 
-/// The design's drag target: at least 20 updates a second. Not met: a
-/// step is ~2 frames of Python whatever the size (80 x 48: 19.7 a second)
-/// plus the copy (1.4 frames at 120 x 64). Mailbox #13 (deck-impl).
+/// #L10's targets: the outline follows at 20 a second or more, any size;
+/// a 120 x 64 release within 3 frames. Not met with save-under edges (a
+/// 1-byte column costs a grab row and a blit row per pixel row, and the
+/// pointer's hide and show ~0.9 frames a step); needs a native XOR
+/// outline (mailbox #13, #14 (deck-impl)).
 #[test]
-#[ignore = "unmet: ~2 frames of Python a step plus the copy (mailbox #13 (deck-impl))"]
+#[ignore = "needs a native XOR outline (mailbox #13, #14 (deck-impl))"]
 fn deck_drag_holds_20_updates_a_second() {
-    let rate = drag_rate(120, 64, 2, 1, false);
-    assert!(rate >= 20.0, "{rate:.1} a second");
+    let (rate, release) = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 20.0 && release <= 3, "120x64: {rate:.1} a second, release {release} frames");
+    let (rate, _) = drag_rate(300, 180, 2, 1, false);
+    assert!(rate >= 20.0, "300x180: {rate:.1} a second");
 }
 
+/// A probe (not a pin): the drag rate at several window sizes.
+#[test]
+#[ignore]
+fn deck_drag_rates() {
+    for (w, h) in [(80, 48), (96, 56), (112, 60), (120, 64), (160, 80), (200, 100)] {
+        drag_rate(w, h, 2, 1, false);
+    }
+    drag_rate(120, 64, 2, 1, true);
+}
 /// A probe for development (not a pin): DECK_PROFILE=FILE runs FILE on
 /// the machine and prints where the time went, by the ROM symbol each
 /// instruction is under (clock ticks, so slow-RAM waits count).
@@ -496,12 +518,3 @@ fn deck_profile() {
     for (k, t) in v.iter().take(std::env::var("DECK_PROFILE_N").ok().and_then(|n| n.parse().ok()).unwrap_or(30)) { eprintln!("{:8.3} f {:5.1}% {k}", *t as f64 / TICKS_A_FRAME as f64, 100.0 * *t as f64 / total as f64); }
 }
 
-/// A probe (not a pin): the drag rate at several window sizes.
-#[test]
-#[ignore]
-fn deck_drag_rates() {
-    for (w, h) in [(80, 48), (96, 56), (112, 60), (120, 64), (160, 80), (200, 100)] {
-        drag_rate(w, h, 2, 1, false);
-    }
-    drag_rate(120, 64, 2, 1, true);
-}
