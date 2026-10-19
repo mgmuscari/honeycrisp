@@ -66,6 +66,19 @@ retrocomputer. Her calls:
      so a failure never points the manifest at a missing file.
   - Credentials come from `~/.tokens` (the names the website session
     uses). The script refuses to run if any would land in the repo.
+  - **As built (D3):** the check is `honeycrisp-disk --check IMG`;
+    `library.json` is planned by `scripts/library-manifest.mjs`, which
+    validates with the page's own parser, keeps fields it doesn't know,
+    and refuses a published version with other bytes or an older one.
+    Uploads go through wrangler (`HONEYCRISP_R2_BUCKET`, `_PREFIX`,
+    `_TOKEN_NAME`, `_ACCOUNT_NAME`, `WRANGLER`); the token goes into
+    wrangler's environment only, and wrangler runs outside the repo. The
+    image is `Cache-Control: public, max-age=31536000, immutable`, the list
+    `no-cache`. The current list and an existing image are read through
+    the R2 API, never the public URL: this account's edge caches a 404
+    for hours, so a probe before the upload would hide the disk after
+    it. `--dry-run` reads no credentials, uploads nothing and leaves the
+    repo as it was.
 - **Integrity and safety:**
   - a disk is data: the emulator mounts it, and nothing on it runs
     outside the guest;
