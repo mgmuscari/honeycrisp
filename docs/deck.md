@@ -5,21 +5,20 @@ menus on super hi-res (320 or 640), driven by callbacks. Its design is
 docs/design/deck-library.md; its source is libs/deck; its API card (the
 agent's, and a newcomer's) is libs/deck/CARD.txt.
 
-```python
-import deck
-from deck.widgets import Button, Label, TextInput
-w = deck.Window('UPLINK', 20, 20, 200, 100)
-log = w.add(Label('idle', 4, 4))
-w.add(TextInput(4, 20, 180, on_enter=lambda s: log.set('> ' + s)))
-w.add(Button('PING', 4, 40, on_click=lambda: log.set('pong')))
-deck.run()
-```
-
 ## Getting started: your first window
 
-With the deck library in a drive (below), save this as `hello.py` on
-your disk (at Threadsnake's `>>>`: `save('hello', src)` with src the
-text, or build the disk on your computer), then type `import hello`:
+**1. Mount the deck disk.** On the web: File ▸ Disk Library…, then
+Insert on "deck" (it needs Honeycrisp 0.2.7 or later). In the desktop
+launcher: tick "Deck library in drive 2".
+
+**2. Be patient once.** `import deck` reads about 60 KB from the
+emulated disk at the real machine's speed: expect **about 47 seconds**
+(about a minute with the widgets; measured) before the first window appears. It's the
+disk, not a hang. Later imports in the same session are instant.
+
+**3. Your first window.** Save this as `hello.py` on your disk (at
+Threadsnake's `>>>`: `save('hello', src)` with src the text), then type
+`import hello`:
 
 ```python
 import deck
@@ -38,6 +37,18 @@ deck.run()
 Click the button; drag the window by its title; Esc ends it and the
 text screen comes back. Next: `help(deck.widgets)` and the card
 (`print(open('/DECK/deck/CARD.txt').read())`) list every brick.
+
+## The library
+
+```python
+import deck
+from deck.widgets import Button, Label, TextInput
+w = deck.Window('UPLINK', 20, 20, 200, 100)
+log = w.add(Label('idle', 4, 4))
+w.add(TextInput(4, 20, 180, on_enter=lambda s: log.set('> ' + s)))
+w.add(Button('PING', 4, 40, on_click=lambda: log.set('pong')))
+deck.run()
+```
 
 **Running it.** In the launcher, tick "Deck library in drive 2": the app
 writes its own deck disk (800K, volume DECK, built from libs/deck by
