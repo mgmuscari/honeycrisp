@@ -878,12 +878,14 @@ async function pythiaSettings() {
       return ui.el("div", { class: "row" }, ui.check(label, p.on, (on) => { p.on = on; input.disabled = !on; }), input);
     });
     const steps = textField("Step limit", String(d.maxSteps), { inputmode: "numeric" });
+    const context = textField("Context size (tokens)", String(d.contextTokens), { inputmode: "numeric" });
     const user = textField("Your name in its history", d.user, { placeholder: "User" });
     const reasoning = ui.popup([["", "Model default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]], d.reasoning, (v) => { d.reasoning = v; }, "Reasoning effort");
     const accept = () => {
       const e = pythia.endpointProblem(url.input.value);
       if (e) { ui.setText(problem, e); return; }
-      Object.assign(d, { endpoint: url.input.value.trim(), model: model.input.value.trim(), maxSteps: Number(steps.input.value) || 80, user: user.input.value.trim() });
+      Object.assign(d, { endpoint: url.input.value.trim(), model: model.input.value.trim(), maxSteps: Number(steps.input.value) || 80,
+        contextTokens: Number(context.input.value) || 32000, user: user.input.value.trim() });
       ring.retarget(d.endpoint);
       if (key.input.value.trim()) ring.set(key.input.value, d.endpoint, remember);
       else if (ring.keyFor(d.endpoint)) ring.set(ring.keyFor(d.endpoint), d.endpoint, remember);
@@ -902,7 +904,8 @@ async function pythiaSettings() {
             ui.el("div", { class: "row" }, ui.button("Forget Key", () => { ring.forget(); remember = false; key.input.placeholder = pythia.keyHint(ring, url.input.value); note("Key forgotten."); })))),
         ui.el("div", {},
           ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Parameters (off: the provider's)")), params),
-          ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Agent")), ui.el("div", { class: "row" }, ui.t("Reasoning"), reasoning), steps.row, user.row))),
+          ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Agent")), ui.el("div", { class: "row" }, ui.t("Reasoning"), reasoning), steps.row, context.row,
+            ui.el("p", { class: "note" }, ui.t("What the agent sees each turn: the model's window less Max tokens.")), user.row))),
       problem,
       ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Save", accept, "default")),
     );

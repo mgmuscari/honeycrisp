@@ -106,7 +106,7 @@ test("redaction takes the key out of anything the page shows", () => {
 test("the core gets the parameters as text, off ones empty", () => {
   const s = { ...P.defaultSettings(), model: "m", maxSteps: 12, user: "Ada", reasoning: "low",
     params: { temperature: { on: true, value: "0.3" }, top_p: { on: false, value: "0.9" }, max_tokens: { on: true, value: "4000" }, seed: { on: false, value: "7" } } };
-  assert.deepEqual(JSON.parse(P.coreConfig(s)), { model: "m", reasoning: "low", user: "Ada", max_steps: 12, temperature: "0.3", top_p: "", max_tokens: "4000", seed: "" });
+  assert.deepEqual(JSON.parse(P.coreConfig(s)), { model: "m", reasoning: "low", user: "Ada", max_steps: 12, context_tokens: 32000, temperature: "0.3", top_p: "", max_tokens: "4000", seed: "" });
   const d = P.defaultSettings();
   assert.equal(d.maxSteps, 80, "80 steps by default");
   assert.equal(JSON.parse(P.coreConfig({ ...s, maxSteps: "" })).max_steps, 80, "and when the field is empty");
@@ -197,6 +197,22 @@ test("the key field's hint fits the endpoint", () => {
   assert.match(P.keyHint(ring, "https://openrouter.ai/api/v1"), /is set/);
   assert.ok(!P.keyHint(ring, "https://openrouter.ai/api/v1").includes(KEY));
   assert.match(P.keyHint(ring, "https://other.example/v1"), /paste/i, "not for another origin");
+});
+
+test("the agent's context size is a setting: 32000 tokens by default, saved, and to the core", () => {
+  const d = P.defaultSettings();
+  assert.equal(d.contextTokens, 32000);
+  assert.equal(JSON.parse(P.coreConfig({ ...d, contextTokens: 100000 })).context_tokens, 100000);
+  assert.equal(JSON.parse(P.coreConfig({ ...d, contextTokens: "" })).context_tokens, 32000, "an empty field: the default");
+  const store = new Map(); const st = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  // Saved before it existed (v3): the default.
+  store.set(P.SETTINGS_STORE, JSON.stringify({ v: 3, model: "qwen/qwen3", maxSteps: 25 }));
+  let s = P.loadSettings(st);
+  assert.equal(s.contextTokens, 32000); assert.equal(s.maxSteps, 25);
+  // A choice stays, and the format is 4.
+  P.saveSettings({ ...s, contextTokens: 64000 }, st);
+  assert.equal(JSON.parse(store.get(P.SETTINGS_STORE)).v, 4);
+  assert.equal(P.loadSettings(st).contextTokens, 64000);
 });
 
 test("a change of endpoint origin is told apart from an edit within one", () => {

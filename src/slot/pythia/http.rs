@@ -54,6 +54,8 @@ struct Job {
     /// Where each agent run's training log goes (`trajectory.rs`), if anywhere.
     log_dir: Option<std::path::PathBuf>,
     cancel: Arc<AtomicBool>,
+    /// The agent's context size in tokens (`budget`).
+    context_tokens: usize,
     /// The generation `start` gave this job; its events carry it.
     generation: u64,
 }
@@ -140,6 +142,8 @@ pub struct Http {
     log_dir: Option<std::path::PathBuf>,
     /// The display mode of the next frame, kept with it once stored.
     next_mode: u8,
+    /// The agent's context size in tokens (`budget`).
+    context_tokens: usize,
     /// Work for the network thread.
     jobs: Sender<Job>,
     /// Driver verdicts on proposals, for the agent loop.
@@ -197,6 +201,7 @@ impl Http {
             conversation: false,
             user: String::new(),
             log_dir: None,
+            context_tokens: super::budget::DEFAULT_TOKENS,
             next_mode: 0,
             jobs,
             results,
@@ -319,6 +324,13 @@ impl Http {
         self
     }
 
+    /// The agent's context size in tokens: every part of its prompt gets
+    /// a share of it (`budget`).
+    pub fn with_context_tokens(mut self, n: usize) -> Self {
+        self.context_tokens = n;
+        self
+    }
+
     /// Cap on agent-loop steps before it gives up.
     pub fn with_max_steps(mut self, n: usize) -> Self {
         self.max_steps = n;
@@ -347,7 +359,7 @@ impl Http {
         // Through the card: the guest's bytes, as every one is (mailbox #32).
         let prompt = super::guest_lines(&std::mem::take(&mut self.prompt));
         let context = super::guest_lines(&std::mem::take(&mut self.context));
-        let _ = self.jobs.send(Job { model: self.model.clone(), params: self.params, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), conversation: self.conversation, log_dir: self.log_dir.clone(), cancel: self.cancel.clone(), generation: self.generation });
+        let _ = self.jobs.send(Job { model: self.model.clone(), params: self.params, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), conversation: self.conversation, log_dir: self.log_dir.clone(), cancel: self.cancel.clone(), generation: self.generation, context_tokens: self.context_tokens });
     }
 }
 
@@ -601,16 +613,21 @@ fn await_verdict(results: &Receiver<(u8, u8, Vec<u8>)>, cancelled: &dyn Fn() -> 
     Err(NO_VERDICT.into())
 }
 
+/// The session's configuration from a job.
+fn config(job: &Job) -> Config {
+    Config {
+        goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.params.max_tokens,
+        line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
+        conversation: job.conversation, context_tokens: job.context_tokens,
+    }
+}
+
 /// AGENT: look, decide one action, propose it, wait for the driver's
 /// verdict, let the screen settle, repeat (`machine::Machine`). The model
 /// only ever *proposes*: the card's deny set and the driver's allowlist
 /// decide.
 fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8, Vec<u8>)>) -> Result<(), String> {
-    let cfg = Config {
-        goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.params.max_tokens,
-        line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
-        conversation: job.conversation, context_tokens: super::budget::DEFAULT_TOKENS,
-    };
+    let cfg = config(job);
     let target = if job.palimpsest { Target::Palimpsest } else if job.listing { Target::Applesoft } else { Target::Keyboard };
     let log = job.log_dir.as_deref().and_then(|dir| match super::trajectory::Recorder::create(dir, &job.model, target_name(target)) {
         Ok(r) => { eprintln!("[pythia] training log: {}", r.path().display()); Some(r) }
@@ -938,10 +955,23 @@ mod tests {
     }
 
     #[test]
+    fn the_context_size_goes_from_the_backend_to_the_session() {
+        let http = Http::new("http://127.0.0.1:9/v1", "m");
+        assert_eq!(http.context_tokens, crate::slot::pythia::budget::DEFAULT_TOKENS);
+        let http = http.with_context_tokens(100_000);
+        let job = Job {
+            model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(), reasoning: String::new(),
+            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: true, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
+            context_tokens: http.context_tokens,
+        };
+        assert_eq!(config(&job).context_tokens, 100_000);
+    }
+
+    #[test]
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
-            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
+            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1, context_tokens: 32_000,
         };
         let plain = system_prompt(&job(false, true, false, ""));
         assert!(!plain.contains("do \"revise\""), "revision is opt-in");
@@ -1034,7 +1064,7 @@ mod tests {
         // to its cap: 32 x 250 ms, 8 s a step.
         let job = Job {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1, context_tokens: 32_000,
         };
         let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let (tx, _events) = channel();
@@ -1051,7 +1081,7 @@ mod tests {
         let mut h = Http::new("http://127.0.0.1:9/v1", "m");
         let job = Job {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: true, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: true, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1, context_tokens: 32_000,
         };
         let (tx, _events) = channel();
         let tx = Out { tx, generation: 1 };
@@ -1182,7 +1212,7 @@ mod tests {
     fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
         let job = Job {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1, context_tokens: 32_000,
         };
         let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let (tx, events) = channel();
