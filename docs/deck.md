@@ -38,7 +38,7 @@ the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
 | A button press redraws only the button, inside one frame | 2.15 frames (the natives alone: 0.3) | no | ≤ 2.5 |
 | Text input echoes a key inside one frame | 2.80 frames (natives: 0.2) | no | ≤ 3.0 |
 | Dragging holds ≥ 20 updates a second (now: the outline follows, any size; lead #L10) | outline 9.5/s at 120x64 (10.4 at 80x48, 7.9 at 200x100) | no | ≥ 8.5 |
-| The release moves the window within ~3 frames, 120x64 (#L10) | 5 frames (bare desk); 24 across a lower window | no | ≤ 6 |
+| The release moves the window within ~3 frames, 120x64 (#L10) | drag_end alone 5 frames (bare desk), 24 across a lower window; from the button's release to a settled screen (the verifier's meter, #13) 8 and 37 | no | ≤ 6 (drag_end) |
 | An idle loop costs ≤ 10% of a frame | 29.7% (iigs.events) | no | ≤ 36% |
 | A menu opens and closes with save-under, no full redraw | yes: restored byte for byte; open+close 12.8 frames, a highlight's move 4.25 | yes (as stated) | ≤ 14, ≤ 5 |
 | (not a design target) `import deck` | 2,797 frames (47 s) from 800K; with widgets 3,751 (62 s); from 140K 3,806 / 5,119 | — | — |
