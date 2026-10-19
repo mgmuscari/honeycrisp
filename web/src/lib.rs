@@ -668,7 +668,7 @@ mod tests {
         e.agent_end_session();
         tick_until(&mut e, &mut replies, &mut asked, |e| !e.agent_running());
         assert_eq!(asked.len(), 1, "no call after End");
-        assert_eq!(e.agent_status(), "done: ended by the user");
+        assert_eq!(e.agent_status(), "cancelled", "before any hand-back: Interrupted");
     }
 
     #[test]

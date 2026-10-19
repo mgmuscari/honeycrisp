@@ -538,10 +538,10 @@ impl Machine {
 
     /// End while the agent worked: the step in flight has finished. The
     /// card hears the turn end (its driver lets go), and the session ends
-    /// as the last hand-back would have.
+    /// as the last hand-back would have. Before any hand-back the user
+    /// stopped it mid-work: Interrupted (Maddy, 2026-10-18).
     fn end_mid_turn<E: Env>(&mut self, env: &mut E) {
-        let (state, why, message) = self.last_back.clone()
-            .unwrap_or((State::Done, "ended by the user".into(), "ended by the user".into()));
+        let Some((state, why, message)) = self.last_back.clone() else { return self.interrupted(env) };
         env.emit(Event::Tokens { text: to_ascii(&message), last: true });
         self.go(env, state, &why);
     }
@@ -1840,6 +1840,20 @@ mod tests {
         assert_eq!(m.transitions.last().unwrap().why, "Shown on screen.");
         // The card hears the turn end, so its driver goes back to the user.
         assert_eq!(tokens(&env).last(), Some(&("Shown on screen.".to_string(), true)));
+    }
+
+    #[test]
+    fn end_before_any_hand_back_interrupts_the_session() {
+        // Maddy's call (2026-10-18): the user stopped it mid-work.
+        let mut env = Script::new(&[KEY_I, KEY_I]);
+        env.end_after_replies = Some(1);
+        let mut m = Machine::new(talk());
+        assert_eq!(block_once(m.run(&mut env, &mut Keyboard::default())), Ok(()));
+        assert_eq!(env.asked.len(), 1, "no call after End");
+        assert_eq!(env.proposals, [Action::KeyInject(b'I')], "the step in flight finished");
+        assert_eq!(m.state, Interrupted);
+        assert_eq!(env.events.last(), Some(&Event::Error(super::super::backend::CANCELLED.to_vec())), "the card hears the end");
+        assert!(tokens(&env).is_empty(), "no answer: nothing was handed back");
     }
 
     #[test]
