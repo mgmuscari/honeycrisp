@@ -291,8 +291,6 @@ pub struct Modem {
     esc: u8,
     last_tx: u64,
     dtr: bool,
-    armed: bool,
-    disarmed_why: String,
     now: u64,
     log: Vec<Call>,
     reason: Option<String>,
@@ -308,12 +306,11 @@ pub struct Modem {
 /// The nearest standard rate to the SCC's actual one, for CONNECT.
 fn standard_baud(char_ticks: u64) -> u32 {
     const RATES: [u32; 13] = [110, 300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 38400, 57600, 115200];
+    // Nearest by ratio (the larger over the smaller): it orders as |ln| does,
+    // with no platform transcendental (fmath's lint: they differ on wasm).
     let actual = (TICKS_PER_SECOND * 10) as f64 / char_ticks.max(1) as f64;
-    *RATES.iter().min_by(|a, b| {
-        let da = (actual / **a as f64).ln().abs();
-        let db = (actual / **b as f64).ln().abs();
-        da.total_cmp(&db)
-    }).unwrap()
+    let off = |r: u32| { let r = r as f64; if actual > r { actual / r } else { r / actual } };
+    *RATES.iter().min_by(|a, b| off(**a).total_cmp(&off(**b))).unwrap()
 }
 
 impl Modem {
@@ -331,8 +328,6 @@ impl Modem {
             esc: 0,
             last_tx: 0,
             dtr: false,
-            armed: true,
-            disarmed_why: String::new(),
             now: 0,
             log: Vec::new(),
             reason: None,
@@ -381,18 +376,6 @@ impl Modem {
     /// ended), for the desktop's stderr and the web page.
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
-    }
-
-    /// Refuse every dial until `arm` (a KILL latches this, so a loop the
-    /// agent left behind can't redial).
-    pub fn disarm(&mut self, why: &str) {
-        self.hangup(why);
-        self.armed = false;
-        self.disarmed_why = why.to_string();
-    }
-
-    pub fn arm(&mut self) {
-        self.armed = true;
     }
 
     /// Run the modem up to `now` (ticks): take what the guest sent, poll
@@ -650,13 +633,6 @@ impl Modem {
         let Some(target) = Target::parse(number) else { return Err(()) };
         self.log.push(Call { at: self.now, target: target.describe(), addr: None, cert_none: false, result: String::new(), sent: 0, received: 0, ended: None });
         if target.scheme == Scheme::Tls && !target.verify { self.mark_cert_none(); }
-        if !self.armed {
-            let why = format!("disarmed by the host ({})", self.disarmed_why);
-            self.finish_dial(&format!("NO CARRIER: {why}"));
-            self.reason = Some(why);
-            self.result(Code::NoCarrier);
-            return Ok(());
-        }
         self.reason = None;
         self.telnet = Telnet::Data;
         let wait = self.cfg.s[7].max(1) as u64 * TICKS_PER_SECOND;
@@ -1133,6 +1109,14 @@ mod tests {
     }
 
     #[test]
+    fn the_reported_rate_is_the_nearest_standard_one() {
+        let ticks = |baud: f64| (TICKS_PER_SECOND as f64 * 10.0 / baud) as u64;
+        for (actual, want) in [(9321.0, 9600), (57600.0, 57600), (2400.0, 2400), (40000.0, 38400), (48000.0, 57600), (1.0e6, 115200), (50.0, 110)] {
+            assert_eq!(standard_baud(ticks(actual)), want, "{actual}");
+        }
+    }
+
+    #[test]
     fn connect_reports_the_scc_baud() {
         let mut r = Rig::loopback();
         baud_9600(&mut r);
@@ -1305,21 +1289,17 @@ mod tests {
     }
 
     #[test]
-    fn host_hangup_and_disarm() {
+    fn host_hangup() {
         let mut r = Rig::loopback();
         r.send("ATE0DT127.0.0.1:7\r");
         r.take();
-        r.m.disarm("KILL");
+        r.m.hangup("host");
         r.ms(10);
         assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
-        assert!(!r.dcd(), "KILL drops carrier");
-        assert_eq!(r.m.log()[0].ended.as_deref(), Some("KILL"));
+        assert!(!r.dcd(), "the host's hang-up drops carrier");
+        assert_eq!(r.m.log()[0].ended.as_deref(), Some("host"));
         r.send("ATDT127.0.0.1:7\r");
-        assert_eq!(r.take(), "\r\nNO CARRIER\r\n", "no redial after KILL");
-        assert_eq!(r.m.log()[1].result, "NO CARRIER: disarmed by the host (KILL)");
-        r.m.arm();
-        r.send("ATDT127.0.0.1:7\r");
-        assert!(r.take().starts_with("\r\nCONNECT"));
+        assert!(r.take().starts_with("\r\nCONNECT"), "and the next dial goes ahead (no latch: #L4)");
     }
 
     #[test]
