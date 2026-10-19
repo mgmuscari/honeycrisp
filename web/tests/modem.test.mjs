@@ -36,17 +36,17 @@ test("the relay URL is saved; a bad saved one gives the default", () => {
   assert.equal(M.loadRelay(s), M.DEFAULT_RELAY);
 });
 
-test("the token is kept only when asked, and only under its own name", () => {
+test("the token is never stored, and a token an older page stored is cleared on load (audit F4)", () => {
   const s = memoryStorage();
+  s.setItem(M.TOKEN_STORE, "from-a-0.2.8-preview");
   const t = new M.Token(s);
-  t.set("abc", false);
+  assert.equal(t.value, "", "an old stored token isn't taken up");
+  assert.deepEqual(s.dump(), {}, "and it's removed");
+  t.set("abc");
   assert.equal(t.value, "abc");
-  assert.deepEqual(s.dump(), {});
-  t.set("abc", true);
-  assert.deepEqual(s.dump(), { [M.TOKEN_STORE]: "abc" });
-  assert.equal(new M.Token(s).value, "abc");
-  t.forget();
-  assert.deepEqual(s.dump(), {});
+  assert.deepEqual(s.dump(), {}, "set keeps it in memory only");
+  assert.equal(new M.Token(s).value, "", "a reload starts with none");
+  assert.equal(M.Token.prototype.remembered, undefined, "no remember option");
 });
 
 test("a call's line names where it went and how", () => {

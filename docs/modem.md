@@ -95,8 +95,10 @@ Pages can't open TCP, so on the web the modem dials through
 - **Start it:** the launcher's **Web relay** panel (Start, Copy token, Stop),
   or `honeycrisp-relay`. It listens on `ws://127.0.0.1:6502`.
 - **The token:** made at first run and kept owner-only beside the launcher's
-  settings. Paste it into Machine › Modem…. The page sends it in its first
-  message, never in a URL, and it never enters the emulator's core.
+  settings. Paste it into Machine › Modem… at each visit: the page holds it
+  in memory and never stores it (the published origin hosts other pages,
+  and browser storage is origin-wide; audit F4). The page sends it in its
+  first message, never in a URL, and it never enters the emulator's core.
   `honeycrisp-relay --print-token` prints it.
 - **Chrome asks first.** A public page (the published one) may reach this
   computer only with your permission (local network access). **Test Relay**

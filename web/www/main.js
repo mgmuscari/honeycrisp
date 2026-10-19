@@ -873,7 +873,6 @@ async function modemSettings() {
   await ui.dialog((inner, done) => {
     const url = textField("Relay", d.relay, { placeholder: modem.DEFAULT_RELAY });
     const tok = textField("Token", "", { type: "password", autocomplete: "new-password", placeholder: relayToken.value ? "(kept)" : "from the launcher's Web relay" });
-    let remember = relayToken.remembered();
     const status = ui.el("p", { class: "note" });
     const problem = ui.el("p", { class: "note problem" });
     const typed = () => tok.input.value.trim() || relayToken.value;
@@ -887,8 +886,7 @@ async function modemSettings() {
       const p = modem.relayProblem(url.input.value);
       if (p) { ui.setText(problem, p); return; }
       d.relay = url.input.value.trim();
-      if (tok.input.value.trim()) relayToken.set(tok.input.value, remember);
-      else if (relayToken.value) relayToken.set(relayToken.value, remember);
+      if (tok.input.value.trim()) relayToken.set(tok.input.value);
       done(d);
     };
     inner.append(
@@ -896,8 +894,8 @@ async function modemSettings() {
       ui.check("Modem on the modem port (this visit only)", d.on, (on) => { d.on = on; }),
       ui.el("p", { class: "note" }, ui.t("Programs on this machine, an agent's included, can then reach the internet. TCP goes through your relay; wss:// services directly.")),
       url.row, tok.row,
-      ui.check("Remember the token on this device", remember, (on) => { remember = on; }),
-      ui.el("div", { class: "row" }, ui.button("Test Relay", test), ui.button("Forget Token", () => { relayToken.forget(); remember = false; tok.input.placeholder = "from the launcher's Web relay"; })),
+      ui.el("p", { class: "note" }, ui.t("The token is kept for this visit only, never stored.")),
+      ui.el("div", { class: "row" }, ui.button("Test Relay", test)),
       status, problem,
       pinForm(),
       ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Calls this visit")), ...modemCalls()),

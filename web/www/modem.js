@@ -3,12 +3,14 @@
 // becomes a WebSocket: to the visitor's own relay (honeycrisp-relay, run
 // beside the browser) for a TCP host, or straight to a ws(s):// service.
 //
-// The relay's token: held here, in memory, for this tab; "Remember on this
-// device" stores it in localStorage under its own name. It goes only in the
-// relay's hello (never a URL), and never into the core, the log or a
-// message. Turning the modem on is never saved: it's off at every visit.
+// The relay's token: held here, in memory, for this visit only, and never
+// stored (audit F4, Maddy: the page's origin is shared with other sites'
+// pages, and storage is origin-wide). It goes only in the relay's hello
+// (never a URL), and never into the core, the log or a message. Turning
+// the modem on is never saved either: it's off at every visit.
 
 export const RELAY_STORE = "honeycrisp.modem.relay";
+/** Where a 0.2.8 preview remembered the token: cleared on load. */
 export const TOKEN_STORE = "honeycrisp.modem.token";
 export const DEFAULT_RELAY = "ws://127.0.0.1:6502";
 
@@ -34,22 +36,15 @@ export function saveRelay(url, storage = globalThis.localStorage) {
   storage.setItem(RELAY_STORE, String(url).trim());
 }
 
-/** The relay's token: in memory, remembered on this device only if asked. */
+/** The relay's token, in memory for this visit; nothing is ever stored,
+ *  and a token an older page stored is removed. */
 export class Token {
   constructor(storage = globalThis.localStorage) {
-    this.storage = storage;
     this.value = "";
-    try { this.value = storage.getItem(TOKEN_STORE) ?? ""; } catch { /* nothing remembered */ }
+    try { storage?.removeItem(TOKEN_STORE); } catch { /* no storage */ }
   }
-  set(token, remember) {
-    this.value = String(token).trim();
-    if (remember && this.value) this.storage.setItem(TOKEN_STORE, this.value);
-    else this.storage.removeItem(TOKEN_STORE);
-  }
-  remembered() {
-    try { return this.storage.getItem(TOKEN_STORE) !== null; } catch { return false; }
-  }
-  forget() { this.value = ""; this.storage.removeItem(TOKEN_STORE); }
+  set(token) { this.value = String(token).trim(); }
+  forget() { this.value = ""; }
 }
 
 /** Chrome's permission for a public page to reach this computer

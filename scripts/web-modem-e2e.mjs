@@ -89,6 +89,9 @@ execFileSync(join(BIN, "honeycrisp-disk"), ["--deck", join(work, "deck.po")]);
 // ---- The page, served from localhost ---------------------------------------
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
 const page = createServer((req, res) => {
+  // A second page on the same origin (audit F4: the published origin
+  // hosts other sites' pages too): it looks for the token in storage.
+  if (req.url === "/other.html") { res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html><title>other</title>"); return; }
   const path = join(site, decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/\/$/, "/index.html"));
   if (!path.startsWith(site) || !existsSync(path)) { res.writeHead(404).end(); return; }
   res.writeHead(200, { "Content-Type": TYPES[extname(path)] ?? "application/octet-stream" }).end(readFileSync(path));
@@ -173,7 +176,26 @@ async function type(text) {
   }
 }
 
+/** Every storage the origin has, as one string (localStorage,
+ *  sessionStorage, every IndexedDB database's every store). */
+const STORAGE = `async () => {
+  const parts = [JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage })];
+  for (const { name } of await indexedDB.databases()) {
+    const db = await new Promise((r, x) => { const q = indexedDB.open(name); q.onsuccess = () => r(q.result); q.onerror = x; });
+    for (const st of db.objectStoreNames) {
+      parts.push(await new Promise((r) => { const q = db.transaction(st).objectStore(st).getAll(); q.onsuccess = () => r(JSON.stringify(q.result, (k, v) => v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? "" : v)); q.onerror = () => r(""); }));
+    }
+    db.close();
+  }
+  return parts.join(" | ");
+}`;
+const holds = async (t) => (await page$(STORAGE)).includes(t);
+
 try {
+  // A token an older page stored (a 0.2.8 preview's "remember"): cleared on load.
+  await cdp("Page.navigate", { url: origin + "/other.html" });
+  await sleep(300);
+  await page$(`async () => localStorage.setItem("honeycrisp.modem.token", "stale-token-from-a-preview")`);
   await cdp("Page.navigate", { url: origin + "/" });
   await until("the page", `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`);
   await insert(0, join(work, "prog.po"));
@@ -213,7 +235,10 @@ try {
   const tested = await answer();
   check("Test Relay once allowed: the relay answers and takes the token", /relay answers/.test(tested), tested);
   await page$(`async () => [...document.querySelectorAll("#dialog .btn .t")].find((t) => t.dataset.text === "Save").closest("button").click()`);
-  check("nothing of the token in localStorage (not remembered)", await page$(`async (t) => !Object.values(localStorage).some((v) => v.includes(t))`, token));
+  // Audit F4: the token is never stored, anywhere a page on this origin
+  // could read it, before or after a reload; an old one is gone.
+  check("F4: the token isn't in any storage after Save", !(await holds(token)));
+  check("F4: a token an older page stored was cleared on load", !(await holds("stale-token-from-a-preview")));
 
   await act("power");
   await until("the machine on", `() => window.honeycrisp.running`);
@@ -242,6 +267,13 @@ try {
       && calls.some((c) => c.startsWith(`127.0.0.1:${tlsEcho.address().port} (127.0.0.1:${tlsEcho.address().port}): CONNECT`) && c.includes("certificate NOT checked")), JSON.stringify(calls));
   }
   await shot(LIVE ? "web-https-calls.png" : "web-modem-calls.png");
+  check("F4: still in no storage after the calls", !(await holds(token)));
+  await cdp("Page.navigate", { url: origin + "/other.html" });
+  await sleep(300);
+  check("F4: a second page on the origin finds no token in any storage", !(await holds(token)));
+  await cdp("Page.navigate", { url: origin + "/" });
+  await until("the page once more", `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`);
+  check("F4: and the page, reloaded, has none either", !(await holds(token)));
 } catch (e) {
   console.log(`FAIL ${e.message}`);
   const notes = await page$(`async () => [...document.querySelectorAll("#dialog p")].map((p) => p.dataset.text ?? p.innerText)`).catch((x) => String(x));
