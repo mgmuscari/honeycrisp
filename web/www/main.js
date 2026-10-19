@@ -235,10 +235,9 @@ async function libraryWindow() {
   const list = async () => {
     const mine = ++seq;
     let where;
-    try { where = new URL(url.input.value.trim()); } catch { return say("That isn't a URL.", true); }
-    if (!/^https?:$/.test(where.protocol)) return say("A library's URL starts https:// (or http://).", true);
+    try { where = library.libraryHref(url.input.value, location.href); } catch (e) { return say(e.message, true); }
     // Files remembered: the library's downloads are kept too (by hash); not: nothing is.
-    lib = library.openLibrary({ url: where.href, have: CAT.version ?? "", cache: S.remember ? library.idbCache(library.openLibraryDb) : library.memoryCache() });
+    lib = library.openLibrary({ url: where, have: CAT.version ?? "", cache: S.remember ? library.idbCache(library.openLibraryDb) : library.memoryCache() });
     shelf.replaceChildren();
     say("Asking the library...");
     try {

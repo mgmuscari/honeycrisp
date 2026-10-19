@@ -25,9 +25,20 @@
 export const FORMAT = 1;
 export const KINDS = ["library", "app", "data"];
 
-/** Until the website session supplies the real library: a host under
- * .invalid, which never resolves (RFC 6761), so it reaches nobody. */
-export const DEFAULT_URL = "https://library.honeycrisp.invalid/library.json";
+/** The site's own library, beside the page: the website session serves
+ * it (Maddy: Cloudflare is its job); scripts/pack-disk.sh stages it. */
+export const DEFAULT_URL = "./library/library.json";
+
+/** The library's URL as typed (relative to the page, or http(s)), as an
+ * absolute href; anything else throws, saying what. */
+export function libraryHref(typed, page) {
+  const v = String(typed ?? "").trim();
+  if (!v) fail("Give the library's URL.");
+  let u;
+  try { u = new URL(v, page); } catch { fail("That isn't a URL."); }
+  if (!/^https?:$/.test(u.protocol)) fail("A library's URL starts https:// (or http://), or is a path on this site.");
+  return u.href;
+}
 
 const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SHA = /^[0-9a-f]{64}$/;

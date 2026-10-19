@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { parseManifest, sha256Hex, memoryCache, idbCache, openLibrary, sizeLabel, needsProblem, offlineNote, openLibraryDb, DEFAULT_URL } from "../www/library.js";
+import { parseManifest, sha256Hex, memoryCache, idbCache, openLibrary, sizeLabel, needsProblem, offlineNote, openLibraryDb, libraryHref, DEFAULT_URL } from "../www/library.js";
 
 const BASE = "https://disks.example.test/lib/library.json";
 const bytes = (n, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
@@ -108,8 +108,18 @@ test("needs: honeycrisp >= X is checked against this page's version", () => {
   assert.equal(needsProblem("honeycrisp >= 0.2.7", ""), "", "no version known: nothing enforced");
 });
 
-test("the default library URL is a placeholder that can't reach anyone", () => {
-  assert.match(DEFAULT_URL, /^https:\/\/[^/]+\.invalid\//);
+test("the default library is the site's own, beside the page (the website session serves it)", () => {
+  assert.equal(DEFAULT_URL, "./library/library.json");
+  assert.equal(libraryHref(DEFAULT_URL, "https://example.test/honeycrisp/index.html"), "https://example.test/honeycrisp/library/library.json");
+});
+
+test("libraryHref takes a URL relative to the page or an http(s) one, and nothing else", () => {
+  const page = "http://127.0.0.1:8000/";
+  assert.equal(libraryHref(" https://disks.example.test/library.json ", page), "https://disks.example.test/library.json");
+  assert.equal(libraryHref("/lib/library.json", page), "http://127.0.0.1:8000/lib/library.json");
+  assert.throws(() => libraryHref("javascript:alert(1)", page), /https:\/\//);
+  assert.throws(() => libraryHref("file:///etc/passwd", page), /https:\/\//);
+  assert.throws(() => libraryHref("", page), /URL/);
 });
 
 // ---- The hash ---------------------------------------------------------------

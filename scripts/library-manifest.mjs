@@ -1,10 +1,10 @@
-// The disk library's library.json, as the publish script edits it: the
+// The disk library's library.json, as scripts/pack-disk.sh edits it: the
 // current list (or none), plus one disk, gives the new list. Checked with
 // the page's own parser (web/www/library.js), so the script never writes a
 // list the page can't read. Versions are immutable.
 //
 //   node scripts/library-manifest.mjs CURRENT|- OUT ENTRY.json
-//     CURRENT: the current library.json, or - for none (the first publish).
+//     CURRENT: the current library.json, or - for none (a new library).
 //     ENTRY.json: { id, version, bytes, sha256, name?, kind?, description?, needs? }
 //   Prints the action (add, replace, same) and writes OUT.
 import { readFileSync, writeFileSync } from "node:fs";

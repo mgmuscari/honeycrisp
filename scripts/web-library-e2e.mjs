@@ -1,7 +1,8 @@
 // The Disk Library (File > Disk Library...) in headless Chrome, against a
 // local static server standing in for R2: a library.json and two disks
 // built by honeycrisp-disk. It checks that:
-// - nothing is asked of the library until the window opens;
+// - nothing is asked of the library until the window opens; the default is
+//   the site's own ./library/library.json;
 // - a tampered file is refused (and drive 1 stays empty);
 // - both disks insert, the machine boots, and Threadsnake's os.listdir
 //   (typed by a Pythia agent, answered by the mock model) shows their files;
@@ -35,7 +36,7 @@ const check = (name, ok, detail = "") => {
 if (!existsSync(join(site, "index.html"))) { console.error(`no ${site}: run scripts/build-web.sh first`); process.exit(1); }
 setTimeout(() => { console.log("FAIL the whole run took over 6 minutes"); process.exit(1); }, 6 * 60_000).unref();
 
-// ---- Two disks, as the publish script would make them -----------------------
+// ---- Two disks, as scripts/pack-disk.sh would make them -----------------------
 const work = mkdtempSync(join(tmpdir(), "honeycrisp-library-"));
 const tool = join(target, "release/honeycrisp-disk");
 if (!existsSync(tool)) execFileSync("cargo", ["build", "--release", "--bin", "honeycrisp-disk"], { cwd: root, stdio: "inherit" });
@@ -61,7 +62,9 @@ writeFileSync(join(lib, "library.json"), JSON.stringify({ format: 1, updated: "2
 
 // ---- The page, and the stand-in for R2 (CORS for the page's origin) ---------
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
+const sameOrigin = []; // the page server asked for the default, same-origin library
 const page = createServer((req, res) => {
+  if (req.url.startsWith("/library/")) sameOrigin.push(req.url);
   if (req.url === "/seed") { res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html><title>seed</title>"); return; }
   const path = join(site, decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/\/$/, "/index.html"));
   if (!path.startsWith(site) || !existsSync(path)) { res.writeHead(404).end(); return; }
@@ -179,15 +182,15 @@ try {
   const stores = await page$(`async () => new Promise((resolve) => { const r = indexedDB.open("honeycrisp"); r.onsuccess = () => { resolve({ v: r.result.version, s: [...r.result.objectStoreNames] }); r.result.close(); }; })`);
   check("the page's database is untouched: v1, files only", stores.v === 1 && stores.s.join() === "files", JSON.stringify(stores));
   await sleep(1000);
-  check("nothing is asked of the library on page load", asked.length === 0, JSON.stringify(asked));
+  check("nothing is asked of the library on page load", asked.length === 0 && sameOrigin.length === 0, JSON.stringify([asked, sameOrigin]));
 
-  // ---- 2. The window: the placeholder, then the stand-in's list --------------
+  // ---- 2. The window: the site's own library (none here), then the stand-in --
   await act("library");
   await until("the window", `() => !document.getElementById("win-library").classList.contains("hidden")`);
-  const placeholder = await page$(`async () => document.querySelector('#win-library input[aria-label="Library"]').value`);
-  check("the default URL is the placeholder", /\.invalid\//.test(placeholder), placeholder);
-  await until("the placeholder to fail", `() => /reach/i.test(document.getElementById("library-status")?.dataset.text ?? "")`, 15_000);
-  check("the placeholder reaches nobody, and says so", asked.length === 0);
+  const deflt = await page$(`async () => document.querySelector('#win-library input[aria-label="Library"]').value`);
+  check("the default URL is the site's own library, beside the page", deflt === "./library/library.json", deflt);
+  const none = await until("the default to answer", `() => { const s = document.getElementById("library-status")?.dataset.text ?? ""; return /answered/.test(s) && s; }`, 15_000);
+  check("it is asked of this site only, and its absence is said", sameOrigin.join() === "/library/library.json" && asked.length === 0 && /answered 404/.test(none), `${none} ${JSON.stringify(sameOrigin)}`);
   await field("#win-library", "Library", libraryUrl);
   await click("#win-library", "Load");
   const listed = await until("the list", `() => { const s = document.getElementById("library-status").dataset.text; return /disks/.test(s) && s; }`);

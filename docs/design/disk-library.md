@@ -1,7 +1,7 @@
-# Honeycrisp disk library (web), served from Cloudflare R2
+# Honeycrisp disk library (web), packed here, served by the website
 
 **Status:** DRAFT · **Weight:** design (a public manifest format; a
-publish path with credentials) · **Companion:** `deck-library.md` (deck's
+pack script; serving and uploads belong to the website session) · **Companion:** `deck-library.md` (deck's
 disk is the first library entry).
 
 ## Situation
@@ -13,6 +13,8 @@ retrocomputer. Her calls:
 - **The bucket:** the website session owns Cloudflare and R2, so its
   details come from there.
 - **Publishing:** only Maddy, by script; nothing uploads from the page.
+  Honeycrisp packs a disk and its list; the website session uploads and
+  serves them (her call, 2026-10-19).
 - **Platforms:** web only for now; the desktop launcher later.
 
 ## Proposal
@@ -52,42 +54,46 @@ retrocomputer. Her calls:
     portal's page, an unknown format, a bad entry) shows the list as last
     seen, with its date and the reason; with none kept, the failure is
     the answer;
-  - the library URL is a setting with Maddy's library as the default (no
-    secrets in it). Until the website session supplies it, the default
-    is `https://library.honeycrisp.invalid/library.json`, which reaches
-    nobody;
+  - the library URL is a setting. The default is the site's own,
+    `./library/library.json`, relative to the page (the website session
+    serves it there; to be confirmed by that session). A typed URL may
+    be a path on this site or http(s), nothing else;
   - nothing is fetched until the window is opened (privacy: no beacon
     on page load).
-- **The publish script,** `scripts/publish-disk.sh <folder|.po> <id> <version>`:
+- **Packing, not publishing** (Maddy, 2026-10-19: Cloudflare ops,
+  meaning serving, uploads and credentials, belong to the website
+  session, not Honeycrisp). `scripts/pack-disk.sh [options] <folder|.po> <id> <version>`:
   1. builds the `.po` with honeycrisp-disk (for a folder);
-  2. runs prodos::check on it;
+  2. checks it with `honeycrisp-disk --check` (prodos::check);
   3. hashes it;
-  4. uploads the image;
-  5. then updates library.json, fetch, edit, upload, as the last step,
-     so a failure never points the manifest at a missing file.
-  - Credentials come from `~/.tokens` (the names the website session
-    uses). The script refuses to run if any would land in the repo.
-  - **As built (D3):** the check is `honeycrisp-disk --check IMG`;
-    `library.json` is planned by `scripts/library-manifest.mjs`, which
-    validates with the page's own parser, keeps fields it doesn't know,
-    and refuses a published version with other bytes or an older one.
-    Uploads go through wrangler (`HONEYCRISP_R2_BUCKET`, `_PREFIX`,
-    `_TOKEN_NAME`, `_ACCOUNT_NAME`, `WRANGLER`); the token goes into
-    wrangler's environment only, and wrangler runs outside the repo. The
-    image is `Cache-Control: public, max-age=31536000, immutable`, the list
-    `no-cache`. The current list and an existing image are read through
-    the R2 API, never the public URL: this account's edge caches a 404
-    for hours, so a probe before the upload would hide the disk after
-    it. `--dry-run` reads no credentials, uploads nothing and leaves the
-    repo as it was.
+  4. plans the new `library.json` with `scripts/library-manifest.mjs`,
+     against `--from FILE|URL` (the list now served), else the staging
+     folder's own list (so packs accumulate), else none. The planner
+     validates with the page's own parser, keeps fields it doesn't know,
+     and refuses a version already listed with other bytes, or an older
+     one;
+  5. writes `<staging>/<id>-<version>.po` and `<staging>/library.json`
+     (default `dist/library/`, ignored by git). An image already staged
+     with other bytes is refused, and nothing in the folder changes
+     unless the whole pack succeeds.
+  - The website session uploads the image first, then `library.json`, so
+    the list never names a missing file. Suggested headers: the image
+    `Cache-Control: public, max-age=31536000, immutable`, the list
+    `no-cache`. This account's edge caches a 404 for hours, so nothing
+    should request a disk's URL before its upload.
+  - The script uploads nothing and reads no credentials. As hygiene it
+    refuses to run if the repo holds a `.env` or `.tokens` file.
+  - (An earlier D3 uploaded through wrangler. The verifier's finding that
+    it overwrote a version when its existence check errored is moot: the
+    upload, and its existence check, are no longer here.)
 - **Integrity and safety:**
   - a disk is data: the emulator mounts it, and nothing on it runs
     outside the guest;
   - the SHA-256 check guards against a truncated or corrupted file and a
     stale edge cache. It is not a signature: the manifest is unsigned and
-    lives in the same bucket, which is enough for guest data;
-  - CORS on the bucket allows GET from the site's origin, plus localhost
-    for testing.
+    is served beside the disks, which is enough for guest data;
+  - served from the page's own origin, no CORS is needed; a library on
+    another origin must allow GET from the site's origin.
 
 ## Verification
 
@@ -95,11 +101,12 @@ retrocomputer. Her calls:
 - **The sha256 check:** a refusal on a mismatch; a cache hit with no
   network.
 - **Web end to end:** headless Chrome, muted, against a local static
-  server standing in for R2 (a manifest plus two disks): open the window,
-  insert, boot, `os.listdir('/')` shows the disk's files, reload, served
-  from the cache.
-- **The publish script, dry run:** it builds, checks and hashes, and
-  prints the planned uploads without credentials.
+  server standing in for the website (a manifest plus two disks): open
+  the window, insert, boot, `os.listdir('/')` shows the disk's files,
+  reload, served from the cache.
+- **Packing:** it builds, checks and hashes, stages the image and the
+  list, refuses other bytes for a listed version and an older version,
+  and leaves the repo as it was.
 
 ## Units
 
@@ -107,5 +114,5 @@ retrocomputer. Her calls:
    cache), with tests.
 2. **D2:** the Disk Library window, insertion, and the e2e with a local
    stand-in server.
-3. **D3:** `publish-disk.sh` (with a dry run), and publishing deck once
-   it exists.
+3. **D3:** `pack-disk.sh`, and packing deck once it exists. The website
+   session uploads.
