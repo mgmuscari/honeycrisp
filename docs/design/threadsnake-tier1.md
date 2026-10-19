@@ -5265,6 +5265,76 @@ trip. Nothing touches a disk yet; that's U10c.
   bitmap block (4,096 blocks: both T7b drives); a volume over 2 MB is
   Tier 2's.
 
+#### Track reads (trackread, as built; deck mailbox #12)
+
+**Why:** `import deck` took 57 s; a 12.8 KB file read at about one disk
+revolution a sector.
+
+**What:** a block not in the track buffer reads its whole track first,
+every sector the buffer lacks as it passes under the head; the block,
+and the track's others, are served from there. `rom/threadsnake/track.s`,
+bank `$FF:E000-` (between Palimpsest's `fw_end` and the bridge, seen
+from bank 0 through the language card). The buffer: bank `$00`
+`$7000-$90FF`, its state `$9100-$910A` (memory map:
+palimpsest-python.md; pinned unused by anything else).
+- **5.25":** `rdtrk` is rdblk's way to the track (motor, seek, recal,
+  address search, busy returns); `tf_take` keeps each data field
+  unmerged (86 groups + 256 values); `tc_merge` merges a block's two
+  sectors when served, the buffer only read.
+- **3.5":** `tf35` seeks (sn_seek), then takes each data field's 704
+  nibbles, translated as they come (`tf_field`, 34 cycles of a nibble's
+  45); `tc_blk35` serves through `sn_decv` (sn_decode after its
+  translation pass), which checks the checksum.
+- **Polling:** busy every 8 fields (about 0.1 s), or at the 3rd field
+  past a sector already in (its data passes meanwhile, nothing lost).
+- **Failures:** the 5.25" fill ends at the first bad checksum; a 3.5"
+  sector that fails its check at serve time leaves the buffer; a wrong
+  track or side ends the fill with the head's place unknown. Whatever
+  the buffer can't give reads alone, the old way, with all its retries;
+  its errors are the old way's.
+- **Seeks (lead's ruling):** ProDOS 8's Disk II seek (DOS 3.3's
+  SEEKABS), cited from GS/OS 6.0.4 System.Disk's P8 (offset $343B, tables
+  $3673/$367C) and pinned against it, in pieces of 16 half tracks polled
+  between. The spin-up (U11d's 659,456 cycles) is a debt every wait pays
+  into, the seek's and the recal's included, the rest waited after the
+  seek and before the first search; a write waits it first, as before.
+- **Speed register:** tc_merge and pd_copy run with `$C036`'s slot 6
+  motor detect off (2.8 MHz under the motor); nothing in them waits on
+  the disk, and a reset rewrites `$C036`. pd_read turns the 5.25" motor
+  off before its newline pass (its callers end the session next).
+
+**Kept:** the buffer is one disk session's (pd_begin forgets it: a Disk
+II can't sense a swap); a write forgets its block's sectors first
+(tc_forget) and reads back from the drive (tc_dir); pw_watch, a reset
+(ts_init) and a drive switch forget it; the writer's identity check
+reads the drive (pw_ident: the A3 audit pin caught a stale block 2 there).
+
+**Measured** (12.8 KB file, frames; before = ff3ab62):
+
+| | open() | one-line open() | transfer | `t = open().read()` |
+|---|---|---|---|---|
+| 5.25" before | 513 | 112 | 401 | 538 |
+| 5.25" after | 140 | 76 | 64 (6.3x) | 161 |
+| 3.5" before | 320 | 51 | 269 | 344 |
+| 3.5" after | 109 | 62 | 47 (5.7x) | 124 |
+
+What's left is mostly fixed cost: the spin-up (39 frames on the 5.25",
+24 on the 3.5"), about a revolution a track, and read()'s slice of the
+text (runtime, after the session). The one-line open() on the 3.5" is
+slower (51 to 62): a whole track-side where one sector was read.
+
+**Pins:** `a_12_8_kb_read_transfers_five_times_faster_on_the_5_25` and
+`_on_the_3_5`; `a_swapped_disk_is_read_fresh_after_a_track_read_and_a_reset`;
+`pd_wblk_keeps_the_block_cache_coherent` (catches either forget taken
+out); `bank_00_7000_to_910a_is_written_by_nothing_but_the_disk_reader`;
+`prodos_8s_seek_tables_are_tf_seeks`;
+`universal_newlines_hold_across_blocks_and_from_the_first_cr`. Two tests
+that stopped a read at a fixed frame now aim at the middle of the
+measured motor-on window (`motor_window`), as the reads end sooner.
+
+**Unchecked on real hardware:** the 3.5" fill loop's margin (34 cycles
+a nibble, of 45); the seek-in-spin-up order; the `$C036` toggle.
+
 **Estimate:** T7a has 6 units, about 4-6 hours of team time. T7b has 6
 units plus the audit, about 8-12 hours. The risks are the write
 protocol's timing on the emulator, crash ordering, and the cache's
@@ -5493,6 +5563,8 @@ Per slice, the RED test that starts it, and its acceptance:
 - **3.5" drives: decided (Maddy, 2026-10-09).** 5.25" in T6, on Palimpsest's
   existing sector code; the 3.5" GCR driver (5 speed zones, two sides, the
   `$C031` select) is its own slice T7, right after.
+- **Done (trackread):** both drives read a track at a time; see "Track
+  reads" under T7. The item below is kept as it was.
 - **The 3.5" reads a sector a block, 12.2 frames a block** (T7a U5: a
   59-block file in 719 frames, about 1.5 turns a block). Reading a track
   at a time into a buffer would use the 2:1 interleave. T7b's writes

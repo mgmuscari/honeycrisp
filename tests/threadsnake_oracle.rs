@@ -1450,12 +1450,14 @@ fn ctrl_c_stops_a_long_3_5_read_within_a_block() {
     let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "LONG", true);
     let mut r = with_disks(&[(0, &img)]);
     say(&mut r, "print(open('small.txt').read(), end='')", 4000); // (the table read)
-    let whole = say(&mut r, "t = open('big.txt').read()", 6000).1;
-    eprintln!("a 59-block read from the 3.5\": {whole} frames, {:.1} a block", whole as f64 / 59.0);
-    assert!(whole > 300, "{whole}");
+    // (trackread: the read's disk work measured, and the Ctrl-C aimed at
+    // its middle; it was whole / 2 when a read was its statement's bulk)
+    let (on, off) = motor_window(&mut r, "t = open('big.txt').read()", |r| r.m.sys.iwm.drives35[0].motor_on());
+    eprintln!("a 59-block read from the 3.5\": the motor on {} frames, {:.1} a block", off - on, (off - on) as f64 / 59.0);
+    assert!(off - on > 40, "the motor on from {on} to {off}");
     r.exec("t = None", 100).unwrap();
     r.type_line("t = open('big.txt').read()");
-    r.frames(whole / 2);
+    r.frames((on + off) / 2);
     assert!(r.m.sys.iwm.drives35[0].motor_on(), "mid-read");
     r.sync();
     let at = r.m.sys.scc.b.tx.len();
@@ -2029,13 +2031,13 @@ fn a_12_8_kb_read_transfers_five_times_faster_on_the_5_25() {
 }
 
 /// The same on the 3.5". Before: open() 320, one line 51 (269); the
-/// statement 344.
+/// statement 344. As built: 109, 62 (47); 124.
 #[test]
-#[ignore = "trackread: the 3.5\" track buffer is the next unit"]
 fn a_12_8_kb_read_transfers_five_times_faster_on_the_3_5() {
     let m = read_12k8(true);
     eprintln!("12.8 KB, 3.5\": open() {} frames, one line {}, transfer {}; statement {}", m.big, m.small, m.big - m.small, m.statement);
     assert!((m.big - m.small) * 5 <= 269, "the transfer: {} - {}", m.big, m.small);
+    assert!(m.big <= 120 && m.statement <= 135, "open() {}, the statement {}", m.big, m.statement);
 }
 
 /// Universal newlines through pd_newlines (trackread: it scans for the

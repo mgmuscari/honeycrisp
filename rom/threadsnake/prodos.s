@@ -689,6 +689,14 @@ pd_blk:
 @map:   lda 1,s
         jsr sn_map
         pha                     ; (1,s: the request; 3,s: the block)
+        lda f:tc_dir            ; (a read-back, an identity: the drive's)
+        and #$00FF
+        bne @r35
+        lda 1,s                 ; from the track buffer, its track-side
+        jsr tc_blk35            ; read first (track.s, trackread)
+        bcc @ok35
+        cmp #$0000
+        bne @e35                ; (not from it: the block alone)
 @r35:   lda 1,s
         jsr sn_rdts
         bcc @ok35
