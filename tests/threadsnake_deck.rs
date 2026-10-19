@@ -313,7 +313,8 @@ print('done')
 ";
 
 /// U4 on the machine: a deck app driven through the ADB: a click on a
-/// child (its content coordinates), keys to the focused child, Esc ends
+/// child (its content coordinates), a burst of keys a frame apart to the
+/// focused child (iigs.events), Esc ends
 /// run() and the text screen comes back.
 #[test]
 fn deck_u4_input_on_the_machine() {
@@ -327,13 +328,16 @@ fn deck_u4_input_on_the_machine() {
     point(&mut r, 44, 46, false, 40);
     point(&mut r, 44, 46, true, 3);
     point(&mut r, 44, 46, false, 3);
-    // (30 frames apart: through the adapter, a key typed while a step is
-    // busy is overwritten by the next one in $C000's latch; at 4 frames
-    // apart 'a' was lost. iigs.events (lead #L4) queues them.)
-    key(&mut r, b'a', 30);
+    // a burst, 2 frames apart: iigs.events queues each (through the old
+    // adapter, $C000's one latch lost all but the last). 1 frame apart
+    // lost the second (measured; the emulator's ADB holds one key byte:
+    // mailbox #16 (deck-impl), for the verifier)
+    key(&mut r, b'a', 2);
+    key(&mut r, b'x', 2);
+    key(&mut r, b'y', 2);
     key(&mut r, 27, 30);
     let out = until_prompt(&mut r, tx0, 600);
-    assert!(out.replace('\r', "").contains("ready\ndown 20 14\nup True\nkey 97\nkey 27\ndone\n"), "{out}");
+    assert!(out.replace('\r', "").contains("ready\ndown 20 14\nup True\nkey 97\nkey 120\nkey 121\nkey 27\ndone\n"), "{out}");
     assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "the text screen at the end");
 }
 
