@@ -406,10 +406,29 @@ def drag_to(x, y):
     elif ny < 0:
         ny = 0
     if nx != d[6] or ny != d[7]:
-        # erase and redraw together, as the beam leaves the screen, so no
-        # frame shows the outline half moved (the lead's flicker point)
-        if SYNC and _NATIVE:
-            _vbl()
+        if _NATIVE and _ol[0] is not None:
+            # the new outline drawn, then the old erased, back to back
+            # after the vertical blank: xor is order-free, so the result
+            # is the same, and no moment shows no outline (the verifier's
+            # flicker: a frame with it erased and not yet redrawn; one
+            # xor rect outlasts the blank, so erasing first always showed
+            # one). The pointer is off first, the loop's (it shows it
+            # again after).
+            ox = d[6]
+            oy = d[7]
+            w1 = d[8] - 1
+            h1 = d[9] - 1
+            c = screen.FG
+            if screen._cur[0]:
+                screen._hide[0]()
+            if SYNC:
+                _vbl()
+            _rect(nx, ny, nx + w1, ny + h1, c, True)
+            _rect(ox, oy, ox + w1, oy + h1, c, True)
+            d[6] = nx
+            d[7] = ny
+            _ol[0] = (nx, ny, d[8], d[9])
+            return
         erase_outline()
         d[6] = nx
         d[7] = ny
