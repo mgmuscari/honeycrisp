@@ -123,15 +123,21 @@ tf_take:
 @done:  clc
         rts
 
-; Step the head from pd_ht toward pd_tgt with Apple DOS 3.3 RWTS's seek
-; (SEEKABS), half track by half track: the new position's phase on,
-; ONTBL(y) x 100 us, the old position's phase off, OFFTBL(y) x 100 us,
-; where y is the steps taken so far or the steps still to take after this
-; one, whichever is fewer, at most 11 (the head speeds up, then slows
-; down); at the end 25.6 ms (MSWAIT(0)), then the phase off. The tables
-; are DOS 3.3's ONTABLE ($BA11) and OFFTABLE ($BA1D) (listed in Beneath
-; Apple DOS, Worth and Lechner); no step is shorter than theirs, since
-; tf_ms's unit is longer than MSWAIT's (106 cycles at 1 MHz to its 101).
+; Step the head from pd_ht toward pd_tgt with ProDOS 8's Disk II seek
+; (DOS 3.3 RWTS's SEEKABS, as ProDOS 8 keeps it), half track by half
+; track: the new position's phase on, ONTBL(y) x 100 us, the old
+; position's phase off, OFFTBL(y) x 100 us, where y is the steps taken so
+; far or the steps still to take after this one, whichever is fewer, at
+; most 8 (the head speeds up, then slows down); at the end 25.6 ms
+; (MSWAIT(0)), then the phase off. Cited from the P8 file of GS/OS
+; 6.0.4's System.Disk (roms/gsos604_System.Disk.po, SYSTEM/P8, loaded at
+; its offset + $9D00): the loop at offset $343B ($D33B), CMP #$09 its
+; cap, ONTBL at $3673 ($D373), OFFTBL at $367C ($D37C), MSWAIT at $3685
+; ($D385, MONTIME at $D36F); pinned against that file
+; (rom.rs prodos_8s_seek_tables_are_tf_seeks). DOS 3.3's own tables are
+; 12 long, capped at 12, the last 4 the same $1C: the same steps. No
+; step is shorter than P8's, since tf_ms's unit is longer than MSWAIT's
+; (106 cycles at 1 MHz to its 101).
 ; At most TF_SSTEP half tracks a call, each such piece a whole SEEKABS of
 ; its own (it slows to a stop): the caller polls between (pd_sector).
 ; Every unit waited counts against the spin-up still owed (pd_mt), as
@@ -172,7 +178,7 @@ tf_seek:
 @min:   cmp tf_cnt
         bcc @max
         lda tf_cnt
-@max:   cmp #12
+@max:   cmp #9                  ; (P8's cap)
         bcs @step
         tay
 @step:  lda pd_ht               ; the new phase on
@@ -203,8 +209,8 @@ tf_seek:
         lda $C080,x
 @x:     ldx #$60
         rts
-tf_ontbl:  .byte $01, $30, $28, $24, $20, $1E, $1D, $1C, $1C, $1C, $1C, $1C
-tf_offtbl: .byte $70, $2C, $26, $22, $1F, $1E, $1D, $1C, $1C, $1C, $1C, $1C
+tf_ontbl:  .byte $01, $30, $28, $24, $20, $1E, $1D, $1C, $1C
+tf_offtbl: .byte $70, $2C, $26, $22, $1F, $1E, $1D, $1C, $1C
 
 ; A x 100 us (0: 256) by DOS 3.3's MSWAIT loop (106 cycles a unit here),
 ; each unit taken off pd_mt, the spin-up still owed (not below 0).
