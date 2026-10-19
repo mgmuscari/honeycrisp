@@ -392,6 +392,16 @@ def events(on=None):
     return None
 
 
+def wait(n):
+    """iigs.wait(frames) (main 2bb0847): sleep until an event is queued
+    (capturing) or n frames pass; True if events wait. Here the test
+    fills the queue, so a wait with nothing queued lets the frames pass."""
+    if _capture[0] and _queue:
+        return True
+    frames[0] += n
+    return False
+
+
 # ---- test hooks (CPython only) ------------------------------------------
 
 def inject(e):

@@ -36,6 +36,13 @@ TAB = 9
 ESC = 27
 
 _native = [hasattr(iigs, 'events')]
+_wait = [hasattr(iigs, 'wait')]
+# (bound once: a module attribute's lookup each step costs more than this)
+_events = iigs.events if _native[0] else None
+_sleep = iigs.wait if _wait[0] else None
+_idle = [0]        # frames since anything happened
+IDLE_AFTER = 30    # frames of quiet before the loop sleeps longer
+IDLE_WAIT = 4      # then it sleeps this many frames at a time
 _btn = [False]
 _last = [-1, -1]
 _press = [None]        # the child pressed, or ('close', window)
@@ -262,22 +269,43 @@ def dispatch(e):
 
 def step():
     """One frame: the input, the pointer's move, the timers due, the
-    cursor last; with nothing to do, wait for the vertical blank. (Idle, it is a few
-    lines: each Python line costs ~1% of a frame on the machine.)"""
+    cursor last; with nothing to do, sleep (iigs.wait: an event wakes
+    it at once) a frame, or after IDLE_AFTER quiet frames IDLE_WAIT of
+    them. (Idle, it is a few lines: each Python line costs ~1% of a frame
+    on the machine.)"""
     m = _mouse()
     if _native[0]:
-        evs = iigs.events()
+        evs = _events()
     elif m[2] != _btn[0] or peek(0xC000) > 127:
         evs = _adapt(m)
     else:
         evs = None
     t = _timers
     if evs or m[0] != _last[0] or m[1] != _last[1] or t and due(_ticks(), t[0].at):
-        # (no vbl() after work: its wait would round each busy step up
-        # to whole frames; an idle step waits)
+        # (no wait after work: it would round each busy step up to whole
+        # frames; an idle step waits)
+        _idle[0] = 0
         _work(m, evs)
-    else:
+    elif not _wait[0]:
         _vbl()
+    else:
+        q = _idle[0]
+        if q < IDLE_AFTER:
+            # lately busy: a frame at a time (the pointer follows); an
+            # event (a click, a key) ends the wait at once
+            _idle[0] = q + 1
+            _sleep(1)
+            return
+        # quiet: sleep a few frames, or to the next timer, whichever is
+        # sooner; an event still ends it at once, and the pointer's first
+        # move is seen within IDLE_WAIT frames (a Python step costs ~30 %
+        # of a frame; so idle costs about a quarter of that)
+        n = IDLE_WAIT
+        if t:
+            k = (t[0].at - _ticks()) & MASK
+            if k < n:
+                n = k if k > 0 else 1
+        _sleep(n)
 
 
 def _work(m, evs):
@@ -332,6 +360,7 @@ def quit():
 
 def reset():
     """Forget handlers, timers, grabs and presses (deck.start's)."""
+    _idle[0] = 0
     del _keys[:]
     del _timers[:]
     _grab[0] = None

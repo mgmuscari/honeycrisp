@@ -313,7 +313,7 @@ print('done')
 ";
 
 /// U4 on the machine: a deck app driven through the ADB: a click on a
-/// child (its content coordinates), a burst of keys a frame apart to the
+/// child (its content coordinates), a burst of keys one frame apart to the
 /// focused child (iigs.events), Esc ends
 /// run() and the text screen comes back.
 #[test]
@@ -328,64 +328,56 @@ fn deck_u4_input_on_the_machine() {
     point(&mut r, 44, 46, false, 40);
     point(&mut r, 44, 46, true, 3);
     point(&mut r, 44, 46, false, 3);
-    // a burst, 2 frames apart: iigs.events queues each (through the old
-    // adapter, $C000's one latch lost all but the last). 1 frame apart
-    // lost the second (measured; the emulator's ADB holds one key byte:
-    // mailbox #16 (deck-impl), for the verifier)
-    key(&mut r, b'a', 2);
-    key(&mut r, b'x', 2);
-    key(&mut r, b'y', 2);
+    // a burst, a frame apart: iigs.events queues each (through the old
+    // adapter, $C000's one latch lost all but the last; before main
+    // 2bb0847 a key waiting through a busy step's polls was lost too)
+    key(&mut r, b'a', 1);
+    key(&mut r, b'x', 1);
+    key(&mut r, b'y', 1);
     key(&mut r, 27, 30);
     let out = until_prompt(&mut r, tx0, 600);
     assert!(out.replace('\r', "").contains("ready\ndown 20 14\nup True\nkey 97\nkey 120\nkey 121\nkey 27\ndone\n"), "{out}");
     assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "the text screen at the end");
 }
 
-/// The share of a frame an idle deck loop (120 steps, no input, no
-/// timers) spends outside vbl()'s wait: the time from vbl()'s entry to
-/// its return is waiting, the rest the loop's.
+/// The share of a frame a settled idle deck loop (no input, no timers)
+/// spends outside its sleeps: the time from vbl()'s or wait()'s entry to
+/// its return is sleeping, the rest the loop's. 200 steps; the first 60
+/// (deck's lately-busy frames, IDLE_AFTER, and the start) aren't counted.
 fn idle_share() -> f64 {
-    let src = "import deck\nfrom deck import events\ndeck.start(320)\nw = deck.Window('IDLE', 20, 20, 160, 80)\nevents.capture(True)\nfor i in range(120):\n    events.step()\n";
+    let src = "import deck\nfrom deck import events\ndeck.start(320)\nw = deck.Window('IDLE', 20, 20, 160, 80)\nevents.capture(True)\nfor i in range(200):\n    events.step()\n";
     let mut r = Repl::boot().unwrap();
     r.insert_disk(&deck_disk()).unwrap();
     r.load_program(src).unwrap();
-    let (entry, exit) = (rom_sym("igb_vbl"), rom_sym("ig_vblx"));
-    let (mut waiting, mut since, mut first, mut last) = (0u64, None, None, 0u64);
-    let o = r.exec_hook("run()", 8000, honeycrisp::threadsnake::EVERY, &mut |m| {
+    let sleeps = [(rom_sym("igb_vbl"), rom_sym("ig_vblx")), (rom_sym("ev_wait"), rom_sym("ev_waitx"))];
+    let (mut waiting, mut since, mut n, mut first, mut last) = (0u64, None, 0, None, 0u64);
+    let o = r.exec_hook("run()", 12_000, honeycrisp::threadsnake::EVERY, &mut |m| {
         let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
-        if pc == entry {
+        if sleeps.iter().any(|s| s.0 == pc) {
             since = Some(m.sys.ticks);
-        } else if pc == exit {
+        } else if sleeps.iter().any(|s| s.1 == pc) {
             if let Some(t) = since.take() {
-                waiting += m.sys.ticks - t;
-                first.get_or_insert(t);
-                last = m.sys.ticks;
+                n += 1;
+                if n > 60 {
+                    waiting += m.sys.ticks - t;
+                    first.get_or_insert(t);
+                    last = m.sys.ticks;
+                }
             }
         }
     }).unwrap();
     assert_eq!(o.text, "");
-    // from the first vbl()'s entry to the last's return: 120 waits, 119
-    // loops' work
-    let total = last - first.unwrap();
+    let total = last - first.expect("the loop slept");
     let share = (total - waiting) as f64 / total as f64;
-    eprintln!("idle: {:.1} frames for 120 steps; the loop's share {:.1}% of a frame", total as f64 / TICKS_A_FRAME as f64, 100.0 * share);
+    eprintln!("idle: {:.1} frames for the last {} steps; the loop's share {:.1}% of a frame", total as f64 / TICKS_A_FRAME as f64, n - 60, 100.0 * share);
     share
 }
 
-/// U4: the idle loop as it stands, pinned against creeping back up
-/// (measured 2026-10-18: 34.1%; was 60.1% before step() went flat).
+/// U4's target (the design's): a settled idle deck loop costs at most 10%
+/// of a frame. Met with iigs.wait (main 2bb0847): after IDLE_AFTER quiet
+/// frames deck sleeps IDLE_WAIT frames at a time, an event waking it at
+/// once (stepping every frame it was 29.7%).
 #[test]
-fn deck_u4_idle_loop_cost_is_pinned() {
-    let share = idle_share();
-    assert!(share <= 0.36, "idle loop {:.1}% of a frame", 100.0 * share);
-}
-
-/// The design's target: an idle loop at most 10% of a frame. Not met in
-/// Python (mouse(), peek and vbl() are ~1.3K cycles each; the rest is
-/// ~400 cycles a bytecode); it needs a native that sleeps until input or
-/// a deadline (mailbox #12 (deck-impl)).
-#[test]
-#[ignore = "needs a native wait for input or a deadline (mailbox #12 (deck-impl))"]
 fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
     let share = idle_share();
     assert!(share <= 0.10, "idle loop {:.1}% of a frame", 100.0 * share);

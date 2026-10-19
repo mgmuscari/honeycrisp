@@ -75,7 +75,7 @@ the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
 | Text input echoes a key inside one frame | 2.80 frames (natives: 0.2) | no | ≤ 3.0 |
 | Dragging holds ≥ 20 updates a second (now: the outline follows, any size; lead #L10) | outline 9.5/s at 120x64 (10.4 at 80x48, 7.9 at 200x100) | no | ≥ 8.5 |
 | The release moves the window within ~3 frames, 120x64 (#L10) | drag_end alone 5 frames (bare desk), 24 across a lower window; from the button's release to a settled screen (the verifier's meter, #13) 8 and 37 | no | ≤ 6 (drag_end) |
-| An idle loop costs ≤ 10% of a frame | 29.7% (iigs.events) | no | ≤ 36% |
+| An idle loop costs ≤ 10% of a frame | 9.3% settled (iigs.wait: 4 frames at a time after 30 quiet ones; was 29.7%) | yes | ≤ 10% |
 | A menu opens and closes with save-under, no full redraw | yes: restored byte for byte; open+close 12.8 frames, a highlight's move 4.25 | yes (as stated) | ≤ 14, ≤ 5 |
 | (not a design target) `import deck` | 2,797 frames (47 s) from 800K; with widgets 3,751 (62 s); from 140K 3,806 / 5,119 | — | — |
 
@@ -93,6 +93,5 @@ one cover check per redraw), and what remains is the VM's.
 - the drag's outline: `iigs.rect(..., xor=True)` (clipnative; #L11) and
   exposure: `iigs.clip` (#L9); deck's draw/erase and drawing-rule seams
   are ready for both;
-- idle: a native wait for input or a deadline (iigs.wait, inputq);
 - import time: the disk reader (~1.2 KB a second; ~0.4 s a 512-byte
   block) or the bytecode cache (lead's call; mailbox #12 (deck-impl)).
