@@ -1494,37 +1494,7 @@ fl_one:
         sta r0
         stz r0+2
         rts
-@map:   lda f:pd_cp             ; (a name map past 8 KB: its folder, the
-        beq @root               ; path before the component, its '/'
-        dec a                   ; left off; or the root's)
-        beq @root
-        pha
-        jsr str_new
-        lda err_b
-        clc
-        adc #6
-        sta p1
-        lda err_b+2
-        sta p1+2
-        lda p0
-        clc
-        adc #6
-        sta p2
-        lda p0+2
-        sta p2+2
-        pla
-        jsr ts_copy
-        lda p0
-        sta err_b
-        lda p0+2
-        sta err_b+2
-        bra @mr
-@root:  lda #s_root & $FFFF
-        sta err_b
-        lda #^s_root
-        sta err_b+2
-@mr:    ldx #e_bigmap & $FFFF
-        bra @raise
+@map:   jmp fl_bigmap
 @found: lda f:pd_est            ; a directory: its own error
         cmp #$000D
         bne @file
@@ -1574,6 +1544,338 @@ fl_one:
         sta [p0],y
         pla
         rts
+
+; ---- os.listdir (os-listdir, 2026-10-18) ---------------------------------------
+
+; <listdir>(path='/'): os.listdir (prodos.s bm_os binds it), the names in
+; the folder at the Python path (None and '.' are '/', the disk's root, as
+; CPython's current directory), a list in the folder's own order, each as
+; open() and import take it: its name map's Python name (an entry the map
+; doesn't list has no name there, and the map's own file isn't listed), or
+; in a folder without a map its ProDOS name (the default spelling takes it
+; back). FileNotFoundError when it isn't there; OSError [Errno 20] for a
+; file (CPython's NotADirectoryError: as [Errno 21], the deviations doc),
+; [Errno 19] with no disk in any drive (a write's), [Errno 5] for a damaged
+; disk, a map past 8 KB <fread>'s. One disk session, the motor off after.
+bi_listdir:
+        ldx #0
+        ldy #1
+        jsr bi_nargs
+        jsr fl_wdrop            ; (a dropped writer first: T7b U8b)
+        jsl pd_begin_l
+        jsl vt_need_l           ; (the volume table and sys.path's '/NAME's,
+        bcs @vols               ; as <fread>'s)
+        jsr md_volsync
+@vols:  lda bi_argc
+        beq @root
+        jsr bi_arg0
+        lda t0+2
+        bne @str
+        lda t0
+        cmp #C_NONE
+        beq @root
+@str:   jsr str_t0              ; (p2: it)
+        bcs @dot
+        lda t0
+        sta err_a
+        lda t0+2
+        sta err_a+2
+        ldx #ec_fname & $FFFF
+        jmp ts_raise_fc
+@dot:   ldy #4                  ; '.' is the root
+        lda [p2],y
+        cmp #1
+        bne @path
+        ldy #6
+        lda [p2],y
+        and #$00FF
+        cmp #'.'
+        bne @path
+@root:  lda #s_root & $FFFF
+        sta t0
+        lda #^s_root
+        sta t0+2
+@path:  lda t0                  ; err_b: the path, for the messages; p1:
+        sta err_b               ; its characters
+        clc
+        adc #6
+        sta p1
+        lda t0+2
+        sta err_b+2
+        sta p1+2
+        ldy #4
+        lda [t0],y
+        beq @fail               ; ('': not there, as CPython's)
+        cmp #2                  ; a trailing '/' (not the root's) left off:
+        bcc @find               ; 'sub/' is 'sub', as CPython's
+        tay
+        dey
+        lda [p1],y
+        and #$00FF
+        cmp #'/'
+        beq @trim
+        iny
+@trim:  tya
+@find:  pha
+        lda #$0001              ; (a volume's root is a folder: storage
+        sta f:pw_wdir           ; type $F, key 2, as a write's folder;
+        pla                     ; repl.s ts_clear_native clears it too)
+        jsl pd_find_l
+        php
+        pha
+        lda #$0000
+        sta f:pw_wdir
+        pla
+        plp
+        bcs @found
+@fail:  pha
+        jsl pd_done_l
+        pla
+        ldx #e_fnf & $FFFF
+        cmp #$0000
+        beq @raise
+        ldx #e_nodisk & $FFFF
+        cmp #$0028
+        beq @raise
+        cmp #PD_EMAP
+        bne @eio
+        jmp fl_bigmap
+@eio:   ldx #e_eio & $FFFF
+@raise: jmp ts_raise
+@found: lda f:pd_est            ; a folder (a volume's root: $F)?
+        cmp #$000D
+        beq @dir
+        cmp #$000F
+        beq @dir
+        jsl pd_done_l
+        ldx #e_notdir & $FFFF
+        bra @raise
+@dir:   lda f:pd_ekey
+        sta f:pd_dkey
+        jsl pd_loadmap_l        ; (its name map: pd_mlen, 0 for none)
+        bcs @list
+        lda f:pd_ferr
+        pha
+        jsl pd_done_l
+        pla
+        cmp #PD_EMAP
+        bne @eio
+        ldx #e_bigmap & $FFFF   ; (the folder's own: the path)
+        bra @raise
+@list:  lda #$0000
+        jsr ls_new
+        jsr gc_hold             ; (the list: md_held's)
+        lda f:pd_dkey
+        sta f:pd_dblk
+        lda #PD_DIRMAX
+        sta f:pd_nblk
+        lda #$0001              ; (the key block's slot 0 is its header)
+        sta f:pd_ix
+@blk:   lda f:pd_dblk           ; (0: the chain's end)
+        bne @rd
+        brl @end
+@rd:    lda f:pd_nblk           ; (a chain that loops: bounded, as
+        bne @rd1                ; prodos.s pd_entry's)
+@bad:   jsl pd_done_l
+        ldx #e_eio & $FFFF
+        jmp ts_raise
+@rd1:   dec a
+        sta f:pd_nblk
+        jsr vm_poll             ; (KILL and Ctrl-C between blocks)
+        lda f:pd_dblk
+        jsl pd_blk_l
+        bcs @bad
+@slot:  lda f:pd_ix
+        cmp #13
+        bcc @ent
+        lda f:PD_BUF_L+2        ; the next block
+        sta f:pd_dblk
+        lda #$0000
+        sta f:pd_ix
+        bra @blk
+@ent:   asl a                   ; X: the entry, 4 + 39 * slot
+        asl a
+        asl a
+        sta f:pd_put
+        asl a
+        asl a
+        clc
+        adc f:pd_put
+        sec
+        sbc f:pd_ix
+        clc
+        adc #4
+        tax
+        lda f:pd_ix
+        inc a
+        sta f:pd_ix
+        lda f:PD_BUF_L,x        ; its storage type and name's length
+        and #$00FF
+        cmp #$10
+        bcc @slot               ; (deleted)
+        and #$000F
+        sta f:pd_pn
+        txa                     ; p2, pd_cp: its name, in PD_BUF
+        inc a
+        clc
+        adc #PD_BUF_L & $FFFF
+        sta p2
+        sta f:pd_cp
+        lda #^PD_BUF_L
+        sta p2+2
+        lda f:pd_mlen
+        bne @own
+        lda #^PD_BUF_L          ; no map: the ProDOS name
+        brl @mk
+@own:   lda f:pd_pn             ; the map's own file isn't listed
+        cmp #7
+        bne @look
+        ldx #$0000
+        txy
+@o:     lda [p2],y
+        eor f:s_pynames,x
+        and #$00DF
+        bne @look
+        inx
+        iny
+        cpy #7
+        bne @o
+        brl @slot
+@look:  ldx #PD_HEAD            ; each line, "python prodos" CR: the one
+@line:  txa                     ; whose ProDOS name is the entry's (case
+        cmp f:pd_mlen           ; aside, as pd_entry's)
+        bcc @l0
+        brl @slot               ; (none: no name here)
+@l0:    sta f:pd_left           ; (the line's start)
+@sp:    lda f:pd_map,x          ; past the Python name and its space
+        and #$00FF
+        inx
+        cmp #13
+        beq @line
+        cmp #' '
+        beq @pro
+        txa
+        cmp f:pd_mlen
+        bcc @sp
+        brl @slot
+@pro:   txa
+        sta f:pd_ce             ; (just past the space)
+        ldy #$0000
+@pc:    tya
+        cmp f:pd_pn
+        bcs @pend
+        txa
+        cmp f:pd_mlen
+        bcs @skip
+        lda f:pd_map,x
+        eor [p2],y
+        and #$00DF
+        bne @skip
+        inx
+        iny
+        bra @pc
+@pend:  txa                     ; the whole of it: the line's end next
+        cmp f:pd_mlen
+        bcs @hit
+        lda f:pd_map,x
+        and #$00FF
+        cmp #13
+        beq @hit
+@skip:  txa                     ; to the next line
+        cmp f:pd_mlen
+        bcc @sk
+        brl @slot
+@sk:    lda f:pd_map,x
+        and #$00FF
+        inx
+        cmp #13
+        bne @skip
+        bra @line
+@hit:   lda f:pd_ce             ; the Python name: pd_left .. pd_ce - 2
+        clc
+        sbc f:pd_left
+        sta f:pd_pn
+        lda f:pd_left
+        clc
+        adc #pd_map & $FFFF
+        sta f:pd_cp
+        lda #^pd_map
+@mk:    sta f:pd_ce             ; pd_cp, pd_ce: its characters (long),
+        lda f:pd_pn             ; pd_pn of them
+        jsr str_new
+        lda f:pd_cp             ; (p2 six before them: one Y for both)
+        sec
+        sbc #6
+        sta p2
+        lda f:pd_ce
+        sta p2+2
+        lda f:pd_pn
+        tax
+        ldy #6
+        M8
+@cp:    cpx #$0000
+        beq @cpd
+        lda [p2],y
+        sta [p0],y
+        iny
+        dex
+        bra @cp
+@cpd:   M16
+        lda p0                  ; onto the list
+        sta t1
+        lda p0+2
+        sta t1+2
+        jsr md_held
+        lda t3
+        sta p1
+        lda t3+2
+        sta p1+2
+        jsr ls_append
+        brl @slot
+@end:   jsl pd_done_l
+        jsr md_held
+        jsr gc_drop
+        lda t3
+        sta r0
+        lda t3+2
+        sta r0+2
+        rts
+
+; OSError: the name map of a folder on the path err_b (a str) is past 8 KB
+; (PD_EMAP): pd_cp's component's folder, the path before it, its '/' left
+; off; or the root's. Never returns.
+fl_bigmap:
+        lda f:pd_cp             ; (a name map past 8 KB: its folder, the
+        beq @root               ; path before the component, its '/'
+        dec a                   ; left off; or the root's)
+        beq @root
+        pha
+        jsr str_new
+        lda err_b
+        clc
+        adc #6
+        sta p1
+        lda err_b+2
+        sta p1+2
+        lda p0
+        clc
+        adc #6
+        sta p2
+        lda p0+2
+        sta p2+2
+        pla
+        jsr ts_copy
+        lda p0
+        sta err_b
+        lda p0+2
+        sta err_b+2
+        bra @mr
+@root:  lda #s_root & $FFFF
+        sta err_b
+        lda #^s_root
+        sta err_b+2
+@mr:    ldx #e_bigmap & $FFFF
+        jmp ts_raise
 
 ; <filecode>(): open()'s file class (prodos.s fl_src), compiled into the
 ; prelude's module as the driver's code is (TSF_DRIVER: CF_DRIVER), so
@@ -2003,6 +2305,7 @@ e_nodisk0: .byte "OSError: [Errno 19] no disk in drive",0
 e_fnf:  .byte "FileNotFoundError: [Errno 2] No such file or directory: ",7,0
 e_eio:  .byte "OSError: [Errno 5] Input/output error",0
 e_isdir: .byte "OSError: [Errno 21] Is a directory: ",7,0
+e_notdir: .byte "OSError: [Errno 20] Not a directory: ",7,0
 e_bigmap: .byte "OSError: the name map of folder ",7," is over 8 KB",0
 
 ; ---- import (T6a U6) ------------------------------------------------------------
@@ -2823,8 +3126,8 @@ bi_compmod:
         jmp p0_r0
 
 ; <bisrc>(name): the number of the built-in module named name (prodos.s
-; bm_names: 0 sys, 1 math and 3 iigs, which the importer takes before
-; sys.path; 2 string, after it), or None (U8, T6b U1).
+; bm_names: 0 sys, 1 math, 3 iigs and 4 os, which the importer takes
+; before sys.path; 2 string, after it), or None (U8, T6b U1).
 bi_bisrc:
         ldx #1
         ldy #1

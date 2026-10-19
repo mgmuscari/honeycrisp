@@ -56,7 +56,7 @@ mod tests {
 
     /// T6b U1 (mailbox #3, Seam 5): the iigs module's natives, in their own
     /// table (`<text>` there; `text` its public name), each named in the
-    /// reference as iigs.NAME.
+    /// reference as iigs.NAME (or os.NAME: os.listdir's native follows them).
     #[test]
     fn the_reference_names_every_iigs_call() {
         let src = include_str!("../../../rom/threadsnake/objects.s");
@@ -70,7 +70,8 @@ mod tests {
             .find_map(|l| l.strip_prefix("IG_N")).and_then(|l| l.split(';').next()?.trim().strip_prefix('=')?.trim().parse().ok())
             .expect("defs.s IG_N");
         assert!(names.contains(&"text".to_string()) && names.len() == ig_n, "IG_N = {ig_n}: {names:?}");
-        let missing: Vec<_> = names.iter().filter(|n| !PALIMPSEST.contains(&format!("iigs.{n}("))).collect();
+        // (the os module's natives sit at the table's end: os.listdir)
+        let missing: Vec<_> = names.iter().filter(|n| !PALIMPSEST.contains(&format!("iigs.{n}(")) && !PALIMPSEST.contains(&format!("os.{n}("))).collect();
         assert!(missing.is_empty(), "iigs calls the reference doesn't name: {missing:?}");
     }
 

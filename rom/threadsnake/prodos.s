@@ -98,6 +98,7 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
         LONG vt_reset_l, vt_reset
         LONG vt_sync1_l, vt_sync1
         LONG vt_stale_l, vt_stale
+        LONG pd_loadmap_l, pd_loadmap   ; (modules.s bi_listdir)
 
 ; Carry set: the file or directory the Python path at [p1] (A bytes)
 ; names, its entry in pd_est, pd_ekey, pd_eeof, pd_etyp. Carry clear: A =
@@ -1840,7 +1841,7 @@ gl_intro:
         .byte "\t\th = 'method %s in module %s' % (n, f.__globals__.get('__name__'))",10
         .byte "\t\ts = n + sg(f, 1)",10
         .byte "\telif t == 'builtin_function_or_method':",10
-        .byte "\t\tu = 'iigs' if n and getattr(<sysmods>().get('iigs'), n, None) is x else 'builtins'",10
+        .byte "\t\tu = ([k for k in ('iigs', 'os') if n and getattr(<sysmods>().get(k), n, None) is x] + ['builtins'])[0]",10
         .byte "\t\th = 'built-in function %s in module %s' % (n, u) if n else 'built-in method'",10
         .byte "\t\ts = <sig>(x) or (n or '') + '(...)'",10
         .byte "\telse:",10
@@ -1960,12 +1961,17 @@ gl_import:
 
 
 ; ---- the built-in modules (T6a U8) --------------------------------------------
-; sys, math, string and iigs (T6b; its source is iigs.s's): Python source compiled on the first import of each
+; sys, math, string, iigs (T6b; its source is iigs.s's) and os (its listdir
+; modules.s bi_listdir's): Python source compiled on the first import of each
 ; into its own module (modules.s <bisrc>, <compmod>), as the driver's code
 ; is (TSF_PRELUDE: <names> are names; TSF_DRIVER: hidden from pauses, as
 ; CPython's C modules have no frames). Their names in bm_names' order.
-bm_names: .byte 3,"sys", 4,"math", 6,"string", 4,"iigs", 0
-bm_tab: .word bm_sys & $FFFF, bm_math & $FFFF, bm_string & $FFFF, bm_iigs & $FFFF
+bm_names: .byte 3,"sys", 4,"math", 6,"string", 4,"iigs", 2,"os", 0
+bm_tab: .word bm_sys & $FFFF, bm_math & $FFFF, bm_string & $FFFF, bm_iigs & $FFFF, bm_os & $FFFF
+bm_os:
+        .byte "sep = '/'",10
+        .byte "listdir = <listdir>",10
+        .byte 0
 bm_sys:
         .byte "modules = <sysmods>()",10
         .byte "path = <syspath>()",10
