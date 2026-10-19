@@ -245,6 +245,12 @@ struct Config {
     /// The deck UI library's disk in drive 2 (3.5"): deck_args.
     #[serde(default)]
     deck: bool,
+    /// A modem on the modem port (dial-out): modem_args. Off by default.
+    #[serde(default)]
+    modem: bool,
+    /// Private destinations the modem may also dial (--modem-allow).
+    #[serde(default)]
+    modem_allow: String,
 }
 
 impl Config {
@@ -270,6 +276,8 @@ impl Config {
             agent_goal: None,
             agent: None,
             deck: false,
+            modem: false,
+            modem_allow: String::new(),
         }
     }
 }
@@ -489,6 +497,13 @@ fn log_path(cfg: &Config) -> PathBuf {
 /// put in drive 2, which an 800K image makes the 3.5" drive 2, where
 /// Threadsnake's `import deck` looks ('/DECK' in sys.path). Refused when
 /// drive 2 already holds a disk.
+/// The modem: off unless switched on; an allow list rides along.
+fn modem_args(cfg: &Config) -> Vec<String> {
+    if !cfg.modem { return Vec::new(); }
+    let allow = cfg.modem_allow.trim();
+    if allow.is_empty() { vec!["--modem".into()] } else { vec!["--modem-allow".into(), allow.into()] }
+}
+
 fn deck_args(cfg: &Config, dir: &Path) -> Result<Vec<String>, String> {
     if !cfg.deck {
         return Ok(Vec::new());
@@ -521,6 +536,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
         if save { cmd.arg("--writeback-drive").arg((i + 1).to_string()); }
     }
     cmd.args(deck_args(cfg, &support_dir())?);
+    cmd.args(modem_args(cfg));
     if cfg.joystick {
         cmd.arg("--joystick");
     }
@@ -953,6 +969,26 @@ impl App {
             }
             ui.end_row();
 
+            ui.label("Network");
+            ui.vertical(|ui| {
+                if ui.checkbox(&mut cfg.modem, "Modem on the modem port (dial-out: ATDT host:port)")
+                    .on_hover_text("A Hayes modem on SCC channel A. Programs on this machine, an agent's included, can reach the internet while it's on. Every call is logged.")
+                    .changed() {
+                    changed = true;
+                }
+                if cfg.modem {
+                    ui.horizontal(|ui| {
+                        ui.label("Also allow:");
+                        if ui.text_edit_singleline(&mut cfg.modem_allow)
+                            .on_hover_text("Private addresses the modem may dial, comma-separated ip[/prefix][:port] (e.g. 192.168.1.20:6400 for a BBS on your LAN). Loopback, LAN, link-local and 100.64/10 are refused unless listed here.")
+                            .changed() {
+                            changed = true;
+                        }
+                    });
+                }
+            });
+            ui.end_row();
+
             ui.label("Input");
             if ui.checkbox(&mut cfg.joystick, "Start in joystick mode (arrows = stick)").changed() {
                 changed = true;
@@ -1153,6 +1189,20 @@ mod tests {
     /// it in drive 2 (an 800K image there is the 3.5" drive 2, which
     /// Threadsnake's import reads); it refuses a drive 2 already holding
     /// a disk; old settings have it off.
+    #[test]
+    fn the_modem_is_off_by_default_and_passes_its_allow_list() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        let c = &saved.configs[0];
+        assert!(!c.modem && modem_args(c).is_empty(), "old settings: no modem");
+        assert!(modem_args(&Config::new("x")).is_empty(), "new machines: no modem");
+        let on = Config { modem: true, ..c.clone() };
+        assert_eq!(modem_args(&on), ["--modem"]);
+        let lan = Config { modem_allow: " 192.168.1.20:6400 ".into(), ..on.clone() };
+        assert_eq!(modem_args(&lan), ["--modem-allow", "192.168.1.20:6400"]);
+        assert!(modem_args(&Config { modem: false, ..lan }).is_empty(), "the list alone doesn't turn it on");
+    }
+
     #[test]
     fn the_deck_library_goes_in_drive_2() {
         let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;

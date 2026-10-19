@@ -9,6 +9,10 @@
 
 use std::collections::VecDeque;
 
+pub mod policy;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tcp;
+
 use crate::scc::Channel;
 use crate::timing::TICKS_PER_SECOND;
 
@@ -102,7 +106,7 @@ pub enum Event {
 /// Carries a call's bytes. Nothing here blocks: `dial` starts a call that
 /// completes later as `Event::Connected` or `Event::Failed`, which `poll`
 /// returns at a later step.
-pub trait Transport {
+pub trait Transport: Send {
     fn dial(&mut self, target: &Target);
     fn send(&mut self, b: &[u8]);
     fn poll(&mut self) -> Option<Event>;
@@ -268,6 +272,7 @@ pub struct Modem {
     telnet: Telnet,
     /// The SCC's rate, as CONNECT reports it.
     baud: u32,
+    notes: Vec<String>,
 }
 
 /// The nearest standard rate to the SCC's actual one, for CONNECT.
@@ -303,6 +308,7 @@ impl Modem {
             reason: None,
             telnet: Telnet::Data,
             baud: 0,
+            notes: Vec::new(),
         }
     }
 
@@ -324,6 +330,26 @@ impl Modem {
             self.result(Code::NoCarrier);
         }
         self.state = State::Command;
+    }
+
+    /// A machine reset: the modem is power-cycled from the host, whatever
+    /// the guest set &D to (mailbox #8, modem-reviewer). The call closes,
+    /// carrier drops at the next step, settings go back to ATZ's, and
+    /// nothing is said to the guest, which is starting over.
+    pub fn power_cycle(&mut self, why: &str) {
+        if self.connected || matches!(self.state, State::Dialing { .. }) { self.drop_call(why); }
+        self.state = State::Command;
+        self.cfg = Config::default();
+        self.out.clear();
+        self.held.clear();
+        self.line.clear();
+        self.esc = 0;
+    }
+
+    /// The host's log lines since the last call (dials and how calls
+    /// ended), for the desktop's stderr and the web page.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// Refuse every dial until `arm` (a KILL latches this, so a loop the
@@ -583,7 +609,11 @@ impl Modem {
 
     fn finish_dial(&mut self, result: &str) {
         if let Some(call) = self.log.last_mut() {
-            if call.result.is_empty() { call.result = result.to_string(); }
+            if call.result.is_empty() {
+                call.result = result.to_string();
+                let note = format!("modem: dial {}: {result}", call.target);
+                self.notes.push(note);
+            }
         }
     }
 
@@ -671,7 +701,11 @@ impl Modem {
     fn end_call(&mut self, why: &str) {
         if self.connected {
             if let Some(call) = self.log.last_mut() {
-                if call.ended.is_none() { call.ended = Some(why.to_string()); }
+                if call.ended.is_none() {
+                    call.ended = Some(why.to_string());
+                    let note = format!("modem: {} ended ({why}): sent {}, received {}", call.target, call.sent, call.received);
+                    self.notes.push(note);
+                }
             }
         }
         self.connected = false;
@@ -719,19 +753,19 @@ mod tests {
     struct Script {
         on_dial: Vec<Event>,
         events: VecDeque<Event>,
-        dialled: std::rc::Rc<std::cell::RefCell<Vec<Target>>>,
-        sent: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
-        closed: std::rc::Rc<std::cell::Cell<u32>>,
+        dialled: std::sync::Arc<std::sync::Mutex<Vec<Target>>>,
+        sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        closed: std::sync::Arc<std::sync::atomic::AtomicU32>,
     }
 
     impl Transport for Script {
         fn dial(&mut self, t: &Target) {
-            self.dialled.borrow_mut().push(t.clone());
+            self.dialled.lock().unwrap().push(t.clone());
             self.events.extend(self.on_dial.drain(..));
         }
-        fn send(&mut self, b: &[u8]) { self.sent.borrow_mut().extend_from_slice(b); }
+        fn send(&mut self, b: &[u8]) { self.sent.lock().unwrap().extend_from_slice(b); }
         fn poll(&mut self) -> Option<Event> { self.events.pop_front() }
-        fn close(&mut self) { self.closed.set(self.closed.get() + 1); }
+        fn close(&mut self) { self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
     }
 
     /// The modem on channel A, a guest that reads every byte, and the clock.
@@ -1040,7 +1074,7 @@ mod tests {
         assert_eq!(r.take(), "", "still waiting");
         r.ms(200);
         assert_eq!(r.take(), "\r\nNO ANSWER\r\n");
-        assert_eq!(closed.get(), 1, "the attempt is abandoned");
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1, "the attempt is abandoned");
     }
 
     #[test]
@@ -1053,7 +1087,18 @@ mod tests {
         r.send("ATDT127.0.0.1:9\r");
         r.send("x");
         assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
-        assert_eq!(closed.get(), 1);
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn host_notes_record_dials_and_ends() {
+        let mut r = Rig::loopback();
+        r.send("ATE0\r");
+        r.send("ATDT127.0.0.1:7\r");
+        r.send("hi");
+        r.m.hangup("host");
+        assert_eq!(r.m.take_notes(), ["modem: dial 127.0.0.1:7: CONNECT", "modem: 127.0.0.1:7 ended (host): sent 2, received 2"]);
+        assert!(r.m.take_notes().is_empty());
     }
 
     #[test]
@@ -1083,10 +1128,10 @@ mod tests {
         r.ms(10);
         let got = std::mem::take(&mut r.got);
         assert!(got.ends_with(&[b'a', IAC, b'b']), "{got:?}");
-        assert_eq!(*sent.borrow(), vec![IAC, WONT, 24, IAC, DO, 1]);
+        assert_eq!(*sent.lock().unwrap(), vec![IAC, WONT, 24, IAC, DO, 1]);
         r.scc.a.tx.push(IAC);
         r.ms(10);
-        assert_eq!(&sent.borrow()[6..], &[IAC, IAC], "IAC doubled going out");
+        assert_eq!(&sent.lock().unwrap()[6..], &[IAC, IAC], "IAC doubled going out");
     }
 
     #[test]

@@ -219,6 +219,7 @@ impl System {
         self.diskreg = 0; // reset clears $C031's two bits (HW Ref ch. 7), as Iwm::reset does sel35 and SEL
         self.mem.c8_owner = None;
         for card in self.slots.iter_mut().flatten() { card.reset(); }
+        if let Some(m) = self.modem.as_mut() { m.power_cycle("reset"); }
     }
 
     /// Mega II 1 MHz cycles since power-on (65 per line, the last one stretched).
@@ -779,6 +780,59 @@ mod tests {
         }
         assert_eq!(String::from_utf8_lossy(&got), "AT\r\r\nOK\r\n");
         assert!(s.scc.b.tx.is_empty(), "channel B, the console, untouched");
+    }
+
+    /// Mailbox #8 (modem-reviewer): a machine reset power-cycles the modem
+    /// from the host: the call is closed (the far end sees FIN), carrier
+    /// drops, the log says so, whatever the guest set &D to.
+    #[test]
+    fn a_reset_hangs_the_modem_up_whatever_and_d_says() {
+        use crate::modem::{policy::Policy, tcp::Tcp, Modem};
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let fin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f2 = fin.clone();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 64];
+            loop {
+                match c.read(&mut b) {
+                    Ok(0) | Err(_) => { f2.store(true, std::sync::atomic::Ordering::SeqCst); break; }
+                    Ok(n) => { let _ = c.write_all(&b[..n]); }
+                }
+            }
+        });
+        let mut s = sys();
+        let policy = Policy::parse(&format!("127.0.0.1:{port}")).unwrap();
+        s.modem = Some(Modem::new(Box::new(Tcp::new(policy))));
+        let lines = |s: &mut System, n: usize| for _ in 0..n {
+            s.ticks = s.line_start + TICKS_LINE;
+            s.end_line();
+        };
+        for &b in format!("AT&D0DT127.0.0.1:{port}\r").as_bytes() {
+            s.io_write(0xC03B, b);
+            lines(&mut s, 20);
+        }
+        let t0 = std::time::Instant::now();
+        while !s.modem.as_ref().unwrap().connected() {
+            assert!(t0.elapsed().as_secs() < 5, "no CONNECT");
+            lines(&mut s, 100);
+        }
+        s.io_write(0xC039, 0x10);
+        assert_ne!(s.io_read(0xC039) & 0x08, 0, "DCD up during the call");
+        s.reset();
+        lines(&mut s, 2);
+        s.io_write(0xC039, 0x10);
+        assert_eq!(s.io_read(0xC039) & 0x08, 0, "DCD down after the reset");
+        let t0 = std::time::Instant::now();
+        while !fin.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(t0.elapsed().as_secs() < 5, "the far end never saw the hang-up");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let m = s.modem.as_ref().unwrap();
+        assert_eq!(m.log()[0].ended.as_deref(), Some("reset"));
+        assert!(!m.connected());
     }
 
     fn with_board(site: crate::board::Site) -> System {

@@ -43,6 +43,13 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     hiss, crackle, distort, each with an optional strength
                     0-2 (buzz=0.5; default 1); and alias, the DOC held a
                     scan line at a time (the old crunch; 0-1)
+  --modem           a Hayes modem on the modem port (SCC channel A), dial-out
+                    only: ATDT host:port reaches the internet over TCP.
+                    Off by default; every call is logged here
+  --modem-allow L   private destinations the modem may also dial (implies
+                    --modem), comma-separated ip[/prefix][:port], e.g.
+                    192.168.1.20:6400. Loopback, LAN, link-local and
+                    100.64/10 are refused unless listed
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
@@ -132,6 +139,9 @@ struct Args {
     fullscreen: bool,
     self_test: bool,
     adb_rom: Option<String>,
+    /// A modem on the modem port, and the private places it may dial.
+    modem: bool,
+    modem_allow: honeycrisp::modem::policy::Policy,
 }
 
 /// The training log's directory: `--agent-log` wins over PYTHIA_LOG_DIR; a
@@ -174,7 +184,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_allow: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -193,6 +203,11 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 d => return Err(format!("--writeback-drive: 1 or 2, not {d}")),
             },
             "--joystick" => a.joystick = true,
+            "--modem" => a.modem = true,
+            "--modem-allow" => {
+                a.modem_allow = honeycrisp::modem::policy::Policy::parse(&val()?).map_err(|e| format!("--modem-allow: {e}"))?;
+                a.modem = true;
+            }
             "--pythia" => a.pythia = true,
             "--agent" => { a.agent = Some(val()?); a.pythia = true; }
             "--agent-dma" => a.agent_dma = true,
@@ -280,6 +295,12 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
             eprintln!("board: {}: {:?} contact, strength {:.2}", f.site.describe(), f.contact, f.strength);
         }
         m.sys.set_board(p);
+    }
+    if args.modem {
+        let allowed: Vec<String> = args.modem_allow.allow.iter().map(|a| format!("{a:?}")).collect();
+        eprintln!("modem: on the modem port, dial-out only{}", if allowed.is_empty() { String::new() } else { format!("; private destinations allowed: {}", allowed.len()) });
+        let tcp = honeycrisp::modem::tcp::Tcp::new(args.modem_allow.clone());
+        m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tcp)));
     }
     if args.pythia && args.agent.is_none() && !args.agent_debug {
         m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));
@@ -472,6 +493,13 @@ fn serial_line(bytes: &[u8]) -> String {
     format!("serial out: {}", honeycrisp::slot::pythia::guest_lines(bytes))
 }
 
+/// The modem's log lines (dials, hang-ups) to stderr: the launcher's log.
+fn print_modem_notes(m: &mut Machine) {
+    if let Some(md) = m.sys.modem.as_mut() {
+        for n in md.take_notes() { eprintln!("{n}"); }
+    }
+}
+
 fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String> {
     let mut typist = Typist { queue: args.typed.bytes().collect(), wait: args.type_delay };
     let mut self_test = SelfTest::new(args.self_test);
@@ -481,6 +509,7 @@ fn run_headless(m: &mut Machine, args: &Args, frames: u64) -> Result<(), String>
         if self_test.hold == 0 && self_test.wait == 0 && args.self_test { m.sys.adb.modifiers = 0; }
         typist.tick(m);
         m.run_frame();
+        print_modem_notes(m);
         m.sys.sound.samples.clear();
     }
     let secs = t0.elapsed().as_secs_f64();
@@ -1023,6 +1052,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let frames = if stream.is_none() { 1 } else { Pacer::by_audio(audio.lock().unwrap().q.len()) };
         for _ in 0..frames {
             m.run_frame();
+            print_modem_notes(m);
             let mut a = audio.lock().unwrap();
             a.q.extend(m.sys.sound.samples.drain(..));
         }
@@ -1230,6 +1260,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_modem_is_off_unless_asked_for() {
+        let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
+        let off = p(&[]).unwrap();
+        assert!(!off.modem);
+        assert!(build_machine(&off).unwrap().sys.modem.is_none());
+        let on = p(&["--modem"]).unwrap();
+        assert!(on.modem && on.modem_allow.allow.is_empty());
+        assert!(build_machine(&on).unwrap().sys.modem.is_some());
+        let allow = p(&["--modem-allow", "127.0.0.1:7,192.168.1.0/24"]).unwrap();
+        assert!(allow.modem, "an allow list implies the modem");
+        assert_eq!(allow.modem_allow.allow.len(), 2);
+        assert!(p(&["--modem-allow", "bbs.local:23"]).is_err(), "names aren't allow entries: addresses are");
+    }
 
     #[test]
     fn writeback_can_be_for_one_drive_or_both() {
