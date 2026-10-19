@@ -484,6 +484,7 @@ def move(win, nx, ny):
     screen._cursor_off((nx, ny, w, h))
     _copy(ox, oy, ox + w - 1, oy + h - 1, dx, dy)
     win.rect = (nx, ny, w, h)
+    screen.moved()
     below = [l.rect for l in screen._layers if l is not win]
     desk = screen.DESK
     # the rows left (the old width), then the columns left (on the rows

@@ -39,6 +39,9 @@ _layers = []
 _dirty = []
 _repainting = [False]
 _direct = [False]
+# Layers nothing above covers anywhere: begin()'s answer for any box in
+# them, kept until the stack or a layer's place changes (moved()).
+_free = {}
 _nclip = [False]   # wm.expose holds the native clip: draw straight
 # The pointer (deck.cursor's): [shown, x0, y0, w, h, x, y], and its hide.
 _cur = [False, 0, 0, 0, 0, 0, 0]
@@ -61,6 +64,7 @@ def start(mode=320, theme='neon'):
     DIM, WARN, OK = ix['dim'], ix['warn'], ix['ok']
     del _layers[:]
     del _dirty[:]
+    _free.clear()
     _repainting[0] = False
 
 
@@ -176,10 +180,18 @@ class Layer:
         x, y, w, h = rect
         x0 = snap(x)
         self.rect = (x0, y, snap_up(x + w) - x0, h)
+        _free.clear()
+
+
+def moved():
+    """A layer's place changed (set its rect directly): forget which
+    layers are uncovered."""
+    _free.clear()
 
 
 def push(layer):
     """Put layer on top."""
+    _free.clear()
     if layer in _layers:
         _layers.remove(layer)
     _layers.append(layer)
@@ -187,6 +199,7 @@ def push(layer):
 
 def pull(layer):
     """Take layer out of the stack."""
+    _free.clear()
     if layer in _layers:
         _layers.remove(layer)
 
@@ -228,6 +241,14 @@ def begin(layer, r):
     if _layers and _layers[-1] is layer:
         _direct[0] = True
         return True
+    f = _free.get(layer)
+    if f is None:
+        # (once until the stack changes: is any of layer covered at all?)
+        f = layer is not None and not _over(layer, layer.rect)
+        _free[layer] = f
+    if f:
+        _direct[0] = True
+        return True
     d = not _over(layer, r)
     _direct[0] = d
     return d
@@ -253,16 +274,30 @@ def repainting():
 
 
 def _over(layer, r):
-    """The rectangles above layer that overlap r (empty: draw freely)."""
-    if layer is None:
-        top = _layers
-    else:
-        top = _layers[_layers.index(layer) + 1:]
+    """The rectangles above layer that overlap r (empty: draw freely).
+    (Inline tests, no inter() calls: a window under another pays this on
+    every draw; measured, a clock's progress bar spent most of its 2.5
+    frames here.)"""
+    lay = _layers
+    n = len(lay)
+    i = 0
+    if layer is not None:
+        while i < n and lay[i] is not layer:
+            i += 1
+        i += 1
+    rx, ry, rw, rh = r
+    rx1 = rx + rw
+    ry1 = ry + rh
     out = []
-    for l in top:
-        i = inter(l.rect, r)
-        if i is not None:
-            out.append(i)
+    while i < n:
+        lx, ly, lw, lh = lay[i].rect
+        lx1 = lx + lw
+        ly1 = ly + lh
+        if lx < rx1 and rx < lx1 and ly < ry1 and ry < ly1:
+            out.append((lx if lx > rx else rx, ly if ly > ry else ry,
+                        (lx1 if lx1 < rx1 else rx1) - (lx if lx > rx else rx),
+                        (ly1 if ly1 < ry1 else ry1) - (ly if ly > ry else ry)))
+        i += 1
     return out
 
 

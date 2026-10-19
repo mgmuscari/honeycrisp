@@ -136,6 +136,9 @@ class Timer:
 
 
 def _add(r):
+    if not _timers:
+        _timers.append(r)
+        return
     now = _ticks()
     d = (r[0] - now) & MASK
     i = 0

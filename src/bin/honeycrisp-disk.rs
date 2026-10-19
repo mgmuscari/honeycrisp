@@ -3,6 +3,8 @@
 //!
 //!     honeycrisp-disk FOLDER OUT.po [--800k] [--name VOLUME]
 //!     honeycrisp-disk --check IMG     (prodos::check: exit 1 on an error)
+//!     honeycrisp-disk --deck OUT.po   (the app's deck disk: 800K, /DECK,
+//!                                      its sources stripped; for pack-disk.sh)
 //!
 //! Every directory on the disk gets a name map, PYNAMES, from each file's
 //! Python name to the ProDOS name it was given (docs/threadsnake-disks.md).
@@ -44,6 +46,13 @@ fn run() -> Result<(), String> {
     if first.first().map(String::as_str) == Some("--check") {
         let [_, img] = &first[..] else { return Err("usage: honeycrisp-disk --check IMG".into()) };
         return check(img);
+    }
+    if first.first().map(String::as_str) == Some("--deck") {
+        let [_, out] = &first[..] else { return Err("usage: honeycrisp-disk --deck OUT.po".into()) };
+        let img = honeycrisp::deck::image()?;
+        std::fs::write(out, &img).map_err(|e| format!("{out}: {e}"))?;
+        println!("{out}: /DECK, the deck library (its sources stripped), {} blocks", img.len() / 512);
+        return Ok(());
     }
     let mut args = std::env::args().skip(1);
     let mut pos = Vec::new();

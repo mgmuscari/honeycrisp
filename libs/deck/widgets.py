@@ -76,13 +76,14 @@ class Label(Widget):
         if text == self.text:
             return
         self.text = text
-        win = self.win
+        n = len(text)
         w = self.w
-        n = len(text) << 3
-        if n > w and self.grows:
-            most = n if win is None else win.rect[2] - IX - 2 - self.x
-            w = n if n < most else most
+        if n << 3 > w and self.grows:
+            win = self.win
+            most = n << 3 if win is None else win.rect[2] - IX - 2 - self.x
+            w = n << 3 if n << 3 < most else most
             self.w = w
+        win = self.win
         if win is None or not win.shown:
             return
         # (straight to the screen when nothing covers it: a clock's label
@@ -92,9 +93,7 @@ class Label(Widget):
         y = r[1] + IY + self.y
         if screen.begin(win, (x, y, w, self.h)):
             k = w >> 3
-            s = text[:k]
-            if len(s) < k:
-                s = s + ' ' * (k - len(s))
+            s = text + ' ' * (k - n) if n < k else text[:k]
             fg = self.fg
             bg = self.bg
             screen.text(x, y, s, screen.FG if fg is None else fg, screen.BG if bg is None else bg, self.font, win)
@@ -423,20 +422,33 @@ class ProgressBar(Widget):
 
     def set(self, value):
         """Show value (clamped to 0..max)."""
-        v = self._clamp(value)
-        a = self._px(self.value)
-        b = self._px(v)
+        m = self.max
+        v = 0 if value < 0 else m if value > m else value
+        w2 = self.w - 2
+        a = w2 * self.value // m
+        b = w2 * v // m
         self.value = v
         win = self.win
         if a == b or win is None or not win.shown:
             return
+        # (one cover check, then the fill straight: a clock's bar, once a
+        # second; measured 2.5 frames through the methods and the rule)
         r = win.rect
         x = r[0] + IX + self.x + 1
         y = r[1] + IY + self.y + 1
+        h = self.h - 2
         if b > a:
-            screen.fill(x + a, y, b - a, self.h - 2, screen.ACCENT, win)
+            box = (x + a, y, b - a, h)
+            c = screen.ACCENT
         else:
-            screen.fill(x + b, y, a - b, self.h - 2, screen.BG, win)
+            box = (x + b, y, a - b, h)
+            c = screen.BG
+        if screen.begin(win, box):
+            screen.fill(box[0], box[1], box[2], h, c, win)
+        else:
+            screen.end()
+            screen.fill(box[0], box[1], box[2], h, c, win)
+        screen.end()
 
 
 class Panel(Widget):
