@@ -145,3 +145,51 @@ fn deck_u1_fake_and_disk() {
     let bad = run_cases(|n| n.starts_with("fake_") || n.starts_with("import_"));
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
+
+/// The machine's clock ticks a frame (src/machine.rs's pin: 238,944).
+const TICKS_A_FRAME: u64 = 238_944;
+
+/// What run() on `setup` then `body` costs, deck's disk in: (CPU cycles,
+/// clock ticks). Ticks are time, slow-RAM stalls included (the SHR bank
+/// is 1 MHz memory), so a frame budget is checked in ticks; cycles are
+/// the CPU's own work. Subtract the same with an empty body.
+fn cost_of(setup: &str, body: &str) -> (u64, u64) {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    r.load_program(&format!("{setup}\n{body}")).unwrap();
+    let (c0, t0) = (r.m.cpu.cycles, r.m.sys.ticks);
+    let o = r.exec("run()", 20_000).unwrap();
+    assert!(!o.text.contains("Error"), "{body}: {}", o.text);
+    (r.m.cpu.cycles - c0, r.m.sys.ticks - t0)
+}
+
+/// A probe for development (not a pin): DECK_PROBE=FILE runs FILE's
+/// `# setup` part, then reports each `# case NAME` part's cycles.
+#[test]
+#[ignore]
+fn deck_probe() {
+    let Ok(f) = std::env::var("DECK_PROBE") else { return };
+    let src = std::fs::read_to_string(f).unwrap();
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for l in src.lines() {
+        if let Some(n) = l.strip_prefix("# case ") { parts.push((n.to_string(), String::new())); continue; }
+        if l.starts_with("# setup") { parts.push(("setup".into(), String::new())); continue; }
+        if let Some(p) = parts.last_mut() { p.1.push_str(l); p.1.push('\n'); }
+    }
+    let setup = parts.iter().find(|p| p.0 == "setup").map(|p| p.1.clone()).unwrap_or_default();
+    let (ec, et) = cost_of(&setup, "pass\n");
+    for (name, body) in parts.iter().filter(|p| p.0 != "setup") {
+        let (c, t) = cost_of(&setup, body);
+        let (c, t) = (c.saturating_sub(ec), t.saturating_sub(et));
+        eprintln!("{name}: {c} cycles, {:.2} frames", t as f64 / TICKS_A_FRAME as f64);
+    }
+}
+
+/// U2: deck.screen and deck.theme in both modes: roles, palettes, the
+/// rectangle algebra, dirty rectangles, and the drawing rule (a covered
+/// draw skipped and its layer stale; clipped while repainting).
+#[test]
+fn deck_u2_screen_and_theme() {
+    let bad = run_cases(|n| n.starts_with("screen_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}

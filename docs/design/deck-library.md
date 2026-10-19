@@ -39,13 +39,13 @@ What exists to build on:
 
 | Module | What it gives |
 |---|---|
-| `deck.screen` | `start(mode=320, theme=…)`; colour *roles* (bg, fg, accent, dim, warn, ok) mapped per mode; dirty rectangles; clipping helpers |
-| `deck.theme` | named themes (neon, amber, ice); each fills the roles for 320 (16 colours) and 640 (a 4-colour palette per line band) |
+| `deck.screen` | `start(mode=320, theme=…)`; colour *roles* (desk, bg, fg, accent, dim, warn, ok) mapped per mode; dirty rectangles; layers and the drawing rule (below) |
+| `deck.theme` | named themes (neon, amber, ice); each fills the roles for 320 (16 colours) and 640 (one 4-colour palette on every line) |
 | `deck.font` | faces built from `iigs.font()` (bold, thin, a 12-row display face); `measure(s)` |
-| `deck.wm` | `Window(title, x, y, w, h)`, z-order, focus, drag by title, close box, raise; save-under via grab/blit; `copy` for drags |
+| `deck.wm` | `Window(title, x, y, w, h)`, z-order, focus, drag by title, close box, raise; exposure repaints (no per-window save-under); `copy` for drags |
 | `deck.widgets` | Label, Button, TextInput, ListView, Menu (dropdown with save-under), ProgressBar, Panel (layout box), Checkbox |
 | `deck.events` | the loop: mouse (`iigs.mouse`), keys (`$C000`), timers `every(ticks, f)` and `after(ticks, f)`, paced by `vbl`; dispatch to the focused window and widget |
-| `deck.cursor` | a compiled-sprite cursor with save-under, drawn last each frame |
+| `deck.cursor` | a compiled-sprite cursor, pre-shifted (2 phases in 320, 4 in 640) so any x draws at a whole byte; save-under; drawn last each frame |
 | `deck.app` | `run(root)`: the loop until Esc or `app.quit()`; an app is a few lines |
 
 **An app, as an agent would write it:**
@@ -59,13 +59,28 @@ w.add(Button("PING", 4, 40, on_click=lambda: log.set("pong")))
 deck.run(w)
 ```
 
+### The drawing rule (reviewer #2, lead #L2)
+
+A draw reaches the screen only where no layer above its own covers it.
+Covered while running, it is skipped and its layer marked stale; while
+repainting it is clipped (fills exactly, text and blits by restoring the
+covered bytes), and the layers above keep their bytes. So:
+- **Save-under is only for transients** (a menu, a drag, the cursor);
+  nothing beneath one changes while it is up.
+- **A raise, close or move repaints the exposed rectangle:** the desk,
+  then each window touching it, bottom to top.
+- **A covered window pauses** (a clock under another window stops) and
+  is current again when it is exposed.
+
 ### Both modes
 
 Code names colour *roles*, never colour numbers:
-- **320:** a theme's roles map to entries of palette 0.
-- **640** (4 colours a line): each window band gets a palette, through
-  the SCBs, holding bg, fg, accent and dim. Colour beyond 4 a band comes
-  from per-line palettes.
+- **320:** a theme's roles map to entries 0-6 of palette 0 (desk is 0,
+  so a cleared screen is desktop); 7-15 keep the standard colours.
+- **640** (4 colours a line): one palette on every line, its four column
+  groups alike: bg (and desk), dim, accent, fg. warn folds onto accent
+  and ok onto fg. No per-window SCB bands: an SCB covers a whole line,
+  and windows overlap and move.
 
 Widths come in *cells*, the font's width; geometry is in pixels. Layout
 helpers keep x byte-aligned (even in 320, ×4 in 640) wherever `blit`
@@ -84,12 +99,14 @@ needs it.
 
 - Every public name has a docstring; `help(deck.Button)` and `dir(deck)`
   show the API.
-- **A short API card** (≤ 2 KB): a new section of the agent reference,
-  added to the prompt only when a disk holding `deck` is mounted (the
-  DISKS catalog shows it). The card says what each brick is for, with
-  the example above.
-- **The library disk:** the desktop launcher and the web page get a
-  "deck library" option, which mounts deck.po in drive 2.
+- **A short API card** (≤ 2 KB) ships on the disk as `deck/CARD.txt`
+  (lead #L2 on reviewer #4): the host reads it from a mounted disk that
+  holds the `deck` package and adds it to the prompt (a host-side unit
+  after the context-budget work merges). The card says what each brick
+  is for, with the example above.
+- **The library disk:** the desktop launcher gets a "deck library"
+  option, which mounts deck.po in drive 2; the web page's is the Disk
+  Library's Insert for the `deck` entry (no bundled copy).
 
 ### How it's tested
 

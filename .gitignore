@@ -3,3 +3,4 @@
 /.claude/worktrees
 /roms
 /dist
+__pycache__/
