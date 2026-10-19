@@ -59,6 +59,7 @@ rom_files!(
     "threadsnake/bytearray.s",
     "threadsnake/show3200.s",
     "threadsnake/text.s",
+    "threadsnake/events.s",
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
@@ -744,6 +745,7 @@ mod tests {
             ("bytearray.s", "a program's bytearrays (graphics U2): $FE's dispatch calls it; its moves tick the frame clock"),
             ("show3200.s", "iigs.show3200 (graphics U9): a native that runs for frames, polling for Ctrl-C and its key"),
             ("text.s", "iigs.text_at, font and grab (2026-10-19): natives that tick the frame clock"),
+            ("events.s", "iigs.events (ts-deck #L4): a native, and the frame routine's capture"),
         ];
         let exempt: std::collections::HashSet<&str> = FILES.iter()
             .filter(|(n, _)| runtime.iter().any(|(r, _)| n.strip_prefix("threadsnake/") == Some(*r)))
@@ -2730,7 +2732,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -3914,6 +3916,165 @@ pea0:   php
         }
     }
 
+    /// iigs.events (ts-deck #L4): `prog` run with run(); once it prints
+    /// "go", `inject(r, k)` before each frame k until the prompt. What it
+    /// printed after "go" comes back. Input goes in through the ADB GLU
+    /// (m.sys.adb), as a person's does, not the type-ahead queue.
+    fn ev_run(r: &mut crate::threadsnake::Repl, prog: &str, budget: u64, inject: &mut dyn FnMut(&mut crate::threadsnake::Repl, u64)) -> String {
+        r.load_program(prog).unwrap();
+        let tx0 = r.m.sys.scc.b.tx.len();
+        let out = |r: &crate::threadsnake::Repl| String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).into_owned();
+        for c in b"run()\r" { r.press(*c); }
+        let mut f = 0;
+        while !out(r).contains("go\n") {
+            assert!(f < 600, "no go: {}", out(r));
+            r.frames(1);
+            f += 1;
+        }
+        let mut k = 0;
+        while !out(r).ends_with(">>> ") {
+            assert!(k < budget, "still running after {budget} frames: {}", out(r));
+            inject(r, k);
+            r.frames(1);
+            k += 1;
+        }
+        r.sync();
+        let o = out(r);
+        o[o.find("go\n").unwrap() + 3..o.len() - 4].to_string()
+    }
+
+    /// A loop whose iterations take 4+ frames: a full-screen fill (a long
+    /// native: its ticks sample the clock) and a wait to the 4th frame.
+    const EV_SLOW: &str = "import iigs\niigs.shr()\n\
+        def slow():\n    t0 = iigs.ticks()\n    iigs.fill(0, 0, 319, 199, t0 & 15)\n    while iigs.ticks() - t0 < 4:\n        pass\n";
+
+    /// A 1-frame click in a loop of 4-frame iterations is captured, down
+    /// and up, each with the pointer where it was; at every phase of the
+    /// iteration. (Polling mouse() once an iteration sees none of them:
+    /// the verifier's V-b.)
+    #[test]
+    fn iigs_events_catch_a_one_frame_click_in_a_slow_loop() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = format!("{EV_SLOW}iigs.events(True)\ngot = []\nn = 0\nprint('go')\n\
+            t = iigs.ticks()\nwhile iigs.ticks() - t < 90:\n    slow()\n    n += 1\n    got.extend(iigs.events())\n\
+            print(got)\nprint((iigs.ticks() - t) // n)\n");
+        // the pointer to (10, 20) first, the button up
+        r.exec("import iigs; iigs.shr()", 600).unwrap();
+        for _ in 0..8 { r.m.sys.adb.mouse_move(-64, -64, false); }
+        r.frames(3);
+        r.m.sys.adb.mouse_move(10, 20, false);
+        r.frames(3);
+        let mut want = Vec::new();
+        let (mut x, mut y) = (10, 20);
+        for i in 0..5 {
+            x += 3 + i;
+            y += 2;
+            want.push(format!("('down', {x}, {y}), ('up', {x}, {y})"));
+        }
+        let o = ev_run(&mut r, &prog, 400, &mut |r, k| {
+            // a click every 9 frames from frame 5: each 1 frame down, at
+            // a new place, landing at each phase of the 4-frame loop
+            if k >= 5 && (k - 5) % 9 == 0 && (k - 5) / 9 < 5 {
+                let i = ((k - 5) / 9) as i32;
+                r.m.sys.adb.mouse_move(3 + i, 2, true);
+            } else if k >= 6 && (k - 6) % 9 == 0 && (k - 6) / 9 < 5 {
+                r.m.sys.adb.mouse_move(0, 0, false);
+            }
+        });
+        let mut lines = o.lines();
+        assert_eq!(lines.next().unwrap(), format!("[{}]", want.join(", ")));
+        let per: u32 = lines.next().unwrap().parse().unwrap();
+        assert!(per >= 4, "an iteration took {per} frames");
+    }
+
+    /// A burst of 5 keys a frame apart, in 4-frame iterations, arrives
+    /// whole and in order, each with its modifiers ($C025: shift 1,
+    /// control 2, Option $40, Open-Apple $80).
+    #[test]
+    fn iigs_events_keep_a_key_burst_in_order_with_modifiers() {
+        use crate::adb::modkey::*;
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = format!("{EV_SLOW}iigs.events(True)\ngot = []\nprint('go')\n\
+            t = iigs.ticks()\nwhile iigs.ticks() - t < 60:\n    slow()\n    got.extend(iigs.events())\nprint(got)\n");
+        let keys = [(b'a', 0), (b'B', SHIFT), (4u8, CONTROL), (b'e', COMMAND), (b'f', OPTION | SHIFT | CAPS)];
+        let o = ev_run(&mut r, &prog, 400, &mut |r, k| {
+            let k = k as usize;
+            if (10..15).contains(&k) {
+                let (c, m) = keys[k - 10];
+                r.m.sys.adb.modifiers = m;
+                r.m.sys.adb.key_down(c);
+            } else if k == 15 {
+                r.m.sys.adb.modifiers = 0;
+            }
+            if (11..16).contains(&k) { r.m.sys.adb.key_up(); }
+        });
+        assert_eq!(o.trim(), "[('key', 97, 0), ('key', 66, 1), ('key', 4, 2), ('key', 101, 128), ('key', 102, 65)]",
+            "caps lock (4) is not a modifier events() reports");
+    }
+
+    /// Ctrl-C still stops a capturing program (KeyboardInterrupt, as
+    /// today: never queued); and >>> ends the capture, so the next line's
+    /// keys reach the REPL.
+    #[test]
+    fn iigs_events_leave_ctrl_c_and_the_prompt_alone() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = format!("{EV_SLOW}iigs.events(True)\nprint('go')\nwhile True:\n    slow()\n");
+        let o = ev_run(&mut r, &prog, 300, &mut |r, k| {
+            if k == 20 { r.m.sys.adb.key_down(3); }
+            if k == 21 { r.m.sys.adb.key_up(); }
+        });
+        assert!(o.contains("KeyboardInterrupt"), "{o}");
+        // and from a long native's tick: the key lands mid-fill
+        let prog = "import iigs\niigs.shr()\niigs.events(True)\nprint('go')\nwhile True:\n    iigs.fill(0, 0, 319, 199, 1)\n";
+        let o = ev_run(&mut r, prog, 300, &mut |r, k| {
+            if k == 7 { r.m.sys.adb.key_down(3); }
+            if k == 8 { r.m.sys.adb.key_up(); }
+        });
+        assert!(o.contains("KeyboardInterrupt"), "{o}");
+        // at >>>: capture is off, a key typed goes to the line
+        r.exec("iigs.events(True)", 600).unwrap();
+        r.m.sys.adb.key_down(b'7');
+        r.m.sys.adb.key_up();
+        r.frames(10);
+        assert_eq!(r.exec("", 600).unwrap().text, "7\n", "the key reached the REPL");
+        assert_eq!(r.exec("print(iigs.events())", 600).unwrap().text, "[]\n");
+    }
+
+    /// Past 32 events the newest are dropped and counted, reported once
+    /// as ('dropped', n) after the rest.
+    #[test]
+    fn iigs_events_count_what_overflows() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = format!("{EV_SLOW}iigs.events(True)\nprint('go')\n\
+            t = iigs.ticks()\nwhile iigs.ticks() - t < 70:\n    slow()\nprint(iigs.events())\nprint(iigs.events())\n");
+        let o = ev_run(&mut r, &prog, 400, &mut |r, k| {
+            if (5..45).contains(&k) {
+                r.m.sys.adb.key_down(b'A' + (k as u8 - 5) % 26);
+                r.m.sys.adb.key_up();
+            }
+        });
+        let want: Vec<String> = (0..32).map(|i| format!("('key', {}, 0)", b'A' + i % 26)).collect();
+        assert_eq!(o, format!("[{}, ('dropped', 8)]\n[]\n", want.join(", ")));
+    }
+
+    /// With capture off (never on, or switched off) $C000 is the
+    /// program's, as before; and events() checks its arguments.
+    #[test]
+    fn iigs_events_off_leave_the_keyboard_to_the_program() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for setup in ["", "iigs.events(True)\niigs.events(False)\n"] {
+            let prog = format!("{EV_SLOW}{setup}print('go')\nwhile peek(0xC000) < 128:\n    slow()\nprint(peek(0xC000) & 127)\npoke(0xC010, 0)\n");
+            let o = ev_run(&mut r, &prog, 300, &mut |r, k| {
+                if k == 9 { r.m.sys.adb.key_down(b'q'); r.m.sys.adb.key_up(); }
+            });
+            assert_eq!(o, "113\n", "{setup:?}");
+        }
+        let o = r.exec("print(iigs.events(None), iigs.events(True), iigs.events(False))", 600).unwrap().text;
+        assert_eq!(o, "[] None None\n");
+        let o = r.exec("iigs.events(1, 2)", 600).unwrap().text;
+        assert!(o.ends_with("TypeError: events expected at most 1 argument, got 2\n"), "{o}");
+    }
+
     /// T6b U7: examples/paint.py on the emulator: Pythia's mouse_to drags
     /// with the button down and the line appears; a key clears; Ctrl-C ends
     /// it in text.
@@ -4367,14 +4528,23 @@ pea0:   php
         let tx0 = r.m.sys.scc.b.tx.len();
         for ch in b"run()\r" { r.press(*ch); }
         let mut log = Vec::new();
+        // (the track's time starts at play()'s entry, #76: its copy, ~23,000
+        // cycles, may end in the next frame, so the first note is timed
+        // from the entry's frame)
+        let (play, mut entry) = (sym("igb_play"), None);
         for _ in 0..20_000 {
-            r.frames(1);
+            let i = log.len();
+            r.m.run_frame_hook(play, &mut |_| entry = entry.or(Some(i)));
             log.push((sounding(&r, 0), voice(&r, 0).freq));
             if r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") { break; }
         }
         let ch = changes(&log);
         assert!(ch.len() > 15, "{ch:?}");
+        let start = log.iter().position(|e| e.0).unwrap();
+        let entry = entry.expect("play() ran");
+        assert!(start - entry <= 1, "play() sounded {} frames after its entry", start - entry);
         let mut last = 0;
+        let ch: Vec<usize> = ch.iter().map(|c| c + start - entry).collect();
         for &c in &ch[..ch.len() - 1] {
             assert!((c as i64 - last as i64 - 30).abs() <= 1, "a note of {} frames: {ch:?}", c - last);
             last = c;
