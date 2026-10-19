@@ -902,7 +902,7 @@ mod tests {
             ("eq", "PL_SUM", &["bxv_sum"]),
             ("eq", "PL_HOP", HOP),
             ("eq", "PL_HMAP", HMAP),
-            ("eq", "NOPL hash", &["bi_type"]),
+            ("eq", "NOPL hash", &["bi_type", "bxv_mkclass"]),
             ("eq", "PL_HSET", HSET),
             ("order", "PL_BINOP", &["op_binary"]),
             ("order", "PL_SORTEDN", &["bxv_sorted"]),
@@ -954,7 +954,7 @@ mod tests {
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
             ("hash", "PL_HMAP", HMAP),
-            ("hash", "NOPL hash", &["bi_type"]),
+            ("hash", "NOPL hash", &["bi_type", "bxv_mkclass"]),
             ("hash", "PL_HSET", HSET),
             ("hash", "PL_HOP", HOP),
             ("hash", "PL_HASH", &["bi_hash"]),
@@ -2758,6 +2758,34 @@ mod tests {
         }
     }
 
+    /// ts-attrhash (1): the classes' attribute cache (classes.s ca_*)
+    /// follows every change that could move an answer: a method replaced,
+    /// added lower in the MRO, deleted, set and deleted by setattr and
+    /// delattr; a plain class value rewritten (no descriptor, so cl_epoch
+    /// didn't move); a class made; a lookup that found nothing, then a
+    /// write that adds it; under torture too (a collection at every
+    /// allocation: classes made and freed, their addresses reused). And a
+    /// class body's locals() dict is not the class's namespace (CPython's
+    /// type() copies it), so writing it can't reach the class behind the
+    /// cache's back.
+    #[test]
+    fn attr_class_cache_follows_every_class_change() {
+        let prog = "class A:\n    def m(self): return 'A'\nclass B(A): pass\nb = B()\nr = [b.m(), b.m()]\n\
+            A.m = lambda self: 'A2'\nr.append(b.m())\nB.m = lambda self: 'B'\nr.append(b.m())\n\
+            del B.m\nr.append(b.m())\nsetattr(A, 'm', lambda self: 'A3')\nr.append(b.m())\n\
+            delattr(A, 'm')\nr.append(hasattr(b, 'm'))\nr.append(hasattr(b, 'm'))\nA.m = lambda self: 'A4'\nr.append(b.m())\n\
+            A.k = 1\nr.append(b.k)\nA.k = 2\nr.append(b.k)\nr.append(B.k)\n\
+            for i in range(3):\n    class D(B):\n        k = i\n    r.append(D().k)\n    r.append(D().m())\n\
+            class E:\n    ns = locals()\nE.ns['z'] = 1\nr.append(hasattr(E, 'z'))\nprint(r)\n";
+        let want = "['A', 'A', 'A2', 'B', 'A2', 'A3', False, False, 'A4', 1, 2, 2, 0, 'A4', 1, 'A4', 2, 'A4', False]\n";
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            r.load_program(prog).unwrap();
+            assert_eq!(r.exec("run()", if torture { 40_000 } else { 3000 }).unwrap().text, want, "torture {torture}");
+        }
+    }
+
     /// ts-attrhash (deck-impl #17): what an attribute read costs. An
     /// instance's own attribute, a long name, a method two classes up
     /// (bound, so its allocation too), against a module's attribute (cached
@@ -2769,13 +2797,15 @@ mod tests {
         let costs: Vec<(&str, u64)> = ["c.p", "c.pressedness", "c.m", "sys.path"].iter().map(|e| (*e, attr_cost(setup, e))).collect();
         eprintln!("attribute reads, cycles each: {costs:?}");
         let get = |e: &str| costs.iter().find(|c| c.0 == e).unwrap().1;
-        // before the memo (2bb0847): c.p 2,091, c.pressedness 4,438, c.m
-        // 6,506, sys.path 580. The name is no longer hashed at each read
+        // before (2bb0847): c.p 2,091, c.pressedness 4,438, c.m 6,506,
+        // sys.path 580. The hash memo: no name hashed at each read
         // (pressedness's extra over p is its dict's probe run, ht_step, not
-        // its letters); what's left is the dict machinery, per namespace.
+        // its letters): 1,840, 2,207, 5,253. The classes' attribute cache:
+        // c.m's MRO walk answered at once, 2,986 (its bound method's
+        // allocation is most of the rest).
         assert!(get("c.p") <= 1950, "{costs:?}");
         assert!(get("c.pressedness") <= get("c.p") + 500, "a long name costs no more per letter: {costs:?}");
-        assert!(get("c.m") <= 5400, "a method two classes up: {costs:?}");
+        assert!(get("c.m") <= 3200, "a method two classes up: {costs:?}");
     }
 
     /// T6b U1: `iigs` is a built-in module of natives. Each is bound into

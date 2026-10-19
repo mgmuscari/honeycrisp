@@ -36,6 +36,7 @@ hp_init:
         lda #$0000
         sta f:gc_count
         sta f:gc_count+2
+        sta f:ca_ok             ; (the classes' attribute cache: empty)
         dec a                   ; (the strs' hash memo: no count's, so its
         sta f:hm_epoch          ; first lookup empties it: hash.s)
         sta f:hm_epoch+2
