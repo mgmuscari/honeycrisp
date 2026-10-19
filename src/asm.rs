@@ -17,6 +17,9 @@ pub struct Image {
     pub base: u32,
     pub bytes: Vec<u8>,
     pub symbols: HashMap<String, u32>,
+    /// Which bytes the source emitted (the layout's truth: the fill can't
+    /// tell an unused byte from a data byte of the same value).
+    pub emitted: Vec<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,11 +48,11 @@ pub fn assemble(src: &str, base: u32, size: usize, fill: u8) -> Result<Image, Ve
     for pass in 1..=MAX_PASSES {
         let mut p = Pass::new(&prev, &mut sizes, base, size, fill);
         p.run(&flat);
-        let Pass { cur, out, mut errors, grew, .. } = p;
+        let Pass { cur, out, mut errors, grew, written, .. } = p;
         if pass > 1 && !grew && cur == prev {
             if errors.is_empty() {
                 let symbols = cur.iter().map(|(k, &v)| (k.clone(), v as u32)).collect();
-                return Ok(Image { base, bytes: out, symbols });
+                return Ok(Image { base, bytes: out, symbols, emitted: written });
             }
             errors.sort_by_key(|e| e.line);
             errors.dedup();
@@ -815,6 +818,13 @@ struct Pass<'p> {
     base: i64,
     out: Vec<u8>,
     oob: Option<i64>,
+    /// Bytes emitted so far, and the bank the current .org started in:
+    /// a byte emitted twice (two sections overlapping) or a section
+    /// running into the next bank is an error, not a silent overwrite
+    /// (modem U7: bank $FD ran 4 bytes onto $FE's signature).
+    written: Vec<bool>,
+    org_bank: Option<i64>,
+    clash: Option<String>,
     conds: Vec<Cond>,
     errors: Vec<AsmError>,
     line: usize,
@@ -837,6 +847,9 @@ impl<'p> Pass<'p> {
             base: base as i64,
             out: vec![fill; size],
             oob: None,
+            written: vec![false; size],
+            org_bank: None,
+            clash: None,
             conds: Vec::new(),
             errors: Vec::new(),
             line: 0,
@@ -851,8 +864,12 @@ impl<'p> Pass<'p> {
         for (idx, (line, text)) in flat.iter().enumerate() {
             self.line = *line;
             self.oob = None;
+            self.clash = None;
             if let Err(e) = self.statement(idx, strip_comment(text).trim()) {
                 self.err(e);
+            }
+            if let Some(c) = self.clash.take() {
+                self.err(c);
             }
             if let Some(a) = self.oob {
                 let end = self.base + self.out.len() as i64;
@@ -911,7 +928,17 @@ impl<'p> Pass<'p> {
     fn emit(&mut self, b: u8) {
         let off = self.pc - self.base;
         if off >= 0 && (off as usize) < self.out.len() {
-            self.out[off as usize] = b;
+            let i = off as usize;
+            if self.written[i] && self.clash.is_none() {
+                self.clash = Some(format!("${:06X} emitted twice: this section overlaps an earlier one", self.pc));
+            }
+            if let Some(bank) = self.org_bank {
+                if self.pc >> 16 != bank && self.clash.is_none() {
+                    self.clash = Some(format!("${:06X}: this section runs past the end of bank ${bank:02X}", self.pc));
+                }
+            }
+            self.written[i] = true;
+            self.out[i] = b;
         } else if self.oob.is_none() {
             self.oob = Some(self.pc);
         }
@@ -1003,6 +1030,7 @@ impl<'p> Pass<'p> {
             ".org" => {
                 nargs(1, 1)?;
                 self.pc = self.eval(args[0])?.v & 0xFF_FFFF;
+                self.org_bank = Some(self.pc >> 16);
             }
             ".byte" | ".ascii" | ".asciiz" | ".hibytes" => {
                 nargs(1, usize::MAX)?;
@@ -1312,4 +1340,36 @@ fn check_abs(v: i64) -> R {
         return Err(format!("address ${v:X} out of range"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::assemble;
+
+    /// Two sections over the same bytes: an error naming the address.
+    #[test]
+    fn lint_overlapping_sections_are_an_error() {
+        let e = assemble("        .org $FE0000\n        .byte 1, 2, 3\n        .org $FE0001\n        .byte 9\n", 0xFE0000, 0x2_0000, 0xFF).unwrap_err();
+        assert!(e.iter().any(|e| e.msg.contains("$FE0001 emitted twice") && e.line == 4), "{e:?}");
+    }
+
+    /// A section running past its bank's end: an error at the first byte
+    /// over, even when nothing else is there (the next bank's bytes may
+    /// come later in the source, as $FE's signature does).
+    #[test]
+    fn lint_a_section_crossing_into_the_next_bank_is_an_error() {
+        let e = assemble("        .org $FDFFFE\n        .byte 1, 2, 3\n", 0xFD0000, 0x3_0000, 0xFF).unwrap_err();
+        assert!(e.iter().any(|e| e.msg.contains("$FE0000: this section runs past the end of bank $FD")), "{e:?}");
+        let e = assemble("        .org $FE0000\n        .byte 'S'\n        .org $FDFFFF\n        .byte 1, 2\n", 0xFD0000, 0x3_0000, 0xFF).unwrap_err();
+        assert!(e.iter().any(|e| e.msg.contains("$FE0000")), "{e:?}");
+    }
+
+    /// The emitted map is the layout: a data byte equal to the fill is
+    /// still used, and a gap is unused.
+    #[test]
+    fn the_image_records_what_was_emitted() {
+        let img = assemble("        .org $FE0000\n        .byte $FF, 1\n        .org $FE0010\n        .byte 2\n", 0xFE0000, 0x100, 0xFF).unwrap();
+        assert_eq!(&img.emitted[..3], &[true, true, false]);
+        assert!(img.emitted[0x10] && !img.emitted[0x11]);
+    }
 }
