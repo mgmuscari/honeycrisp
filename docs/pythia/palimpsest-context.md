@@ -2,9 +2,10 @@ REFERENCE: THREADSNAKE AND PALIMPSEST (what this machine is; trust it over what 
 
 Threadsnake is a subset of Python 3 that runs on the IIgs itself, compiled to bytecode in ROM. CPython 3.13 is
 its oracle: what it has behaves as CPython's, except where noted here. import reads NAME.py from slot 6's
-disk (sys, math, string, iigs: built in); open() reads, writes ('w') and appends ('a'). A relative path is from
+disk (sys, math, string, iigs, os: built in); open() reads, writes ('w') and appends ('a'). A relative path is from
 '/': the 5.25" disk's root, else the first 3.5" disk's; with no disk, a write is OSError [Errno 19].
 A 5.25" open('w') and close cost about 15 s together: build the text first and write it in one call, or save(name, text).
+os.listdir('/') lists a disk; a saved program NAME.py runs by `import NAME` (then call its entry function).
 iigs, the machine's own (not CPython's): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
 clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
 iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),

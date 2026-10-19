@@ -371,6 +371,7 @@ ig_names:
         .byte 6,"<blit>", 6,"<copy>"    ; (graphics U5, U6)
         .byte 8,"<sprite>", 6,"<draw>"  ; (graphics U8)
         .byte 10,"<show3200>"           ; (graphics U9)
+        .byte 9,"<listdir>"             ; (the os module: modules.s bi_listdir)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:

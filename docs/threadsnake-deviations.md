@@ -574,6 +574,17 @@ differs:
   `lib-dynload` (the oracle's), it does. `string` comes after
   `sys.path`, as CPython's does. Pinned by
   `tests/threadsnake/libs/math_shadow_dev`.
+- `os` is built in, found before `sys.path` as `sys` is, with `sep`
+  (`'/'`) and `listdir(path='/', /)` only. `listdir` takes its path by
+  position; `None` and `'.'` are the root. It lists the folder's names in
+  the folder's order, as `open()` and `import` take them: in a folder
+  with a name map, the map's Python names (the map's own `PYNAMES` file
+  isn't listed); in one without, the ProDOS names, in upper case. A file
+  is `OSError: [Errno 20] Not a directory`, where CPython raises its
+  subclass `NotADirectoryError`; no disk in any drive is `OSError:
+  [Errno 19] no disk in drive`, as a write's. `help(os.listdir)` names
+  module `os`, where CPython names `posix`. Pinned by
+  tests/threadsnake_os.rs.
 - `from m import *` reads `__all__` natively, by index as 3.13 does: a
   list, tuple, str or range, and CPython's TypeError for anything else.
   An instance whose class has its own `__getitem__` is a TypeError too,

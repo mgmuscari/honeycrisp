@@ -193,4 +193,5 @@ hl_text:
         .byte 112,"sprite(w, h, data, key=None, mask=None) -- compile blit's bitmap into code for draw(); mask: shows where nonzero"
         .byte 91,"draw(s, x, y) -- draw the sprite s at (x, y): its code where wholly on screen, else as blit"
         .byte 190,"show3200(pixels, palettes, frames=0) -- show a 3200-colour picture: 32000 bytes of 320 pixels, 6400 of palettes (16 $0RGB a line), for frames (0: until a key); uses $01:6000-$A00F as scratch"
+        .byte 89,"listdir(path='/', /) -- the names in folder path, a list: each one open() and import take"
 hl_end:

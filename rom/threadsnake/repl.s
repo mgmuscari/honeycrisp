@@ -827,6 +827,7 @@ ts_clear_native:
         sta f:gl_nob            ; (a module's new key: U3c)
         sta f:cp_gd             ; (a compile's module: T6a U2)
         sta f:cp_gd+2
+        sta f:pw_wdir           ; (pd_find's root-as-folder: os.listdir's)
         lda f:pd_on             ; (the disk's motor, if a read was left:
         and #$00FF              ; bridge.s pd_off, T6a U5 #5.2)
         cmp #PD_ON
