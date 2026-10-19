@@ -94,6 +94,10 @@ struct Shared {
     take_over: TakeOver,
     /// Source memory (`Env::definitions`): for the machine's life.
     defs: Arc<Mutex<Vec<(String, String)>>>,
+    /// The drives' catalog: asked for (`want_cat`), delivered on the
+    /// emulation thread's next frame wrap.
+    want_cat: Arc<AtomicBool>,
+    catalog: Arc<Mutex<String>>,
 }
 
 /// Print an agent event, and log it for the side panel.
@@ -149,7 +153,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -349,6 +353,15 @@ impl Backend for Http {
         self.shared.vision.load(Ordering::Relaxed) && self.shared.want.load(Ordering::Relaxed)
     }
 
+    fn wants_catalog(&self) -> bool {
+        self.shared.want_cat.load(Ordering::Relaxed)
+    }
+
+    fn disk_catalog(&mut self, text: &str) {
+        *self.shared.catalog.lock().unwrap() = text.to_string();
+        self.shared.want_cat.store(false, Ordering::Relaxed);
+    }
+
     fn frame(&mut self, px: &[u32], w: usize, h: usize) {
         // A memcpy under an uncontended lock; PNG work happens on the worker.
         // Busy lock: skip, and stay wanted, so the next frame is stored
@@ -501,6 +514,16 @@ impl Env for HttpEnv<'_> {
     async fn look(&mut self) -> (Option<Frame>, u8) {
         want_fresh(self.sh, &self.job.cancel);
         (latest(self.sh), self.sh.mode.load(Ordering::Relaxed))
+    }
+
+    async fn disks(&mut self) -> String {
+        self.sh.want_cat.store(true, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        while self.sh.want_cat.load(Ordering::Relaxed) && !self.job.cancel.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if self.sh.want_cat.swap(false, Ordering::Relaxed) { return String::new(); }
+        self.sh.catalog.lock().unwrap().clone()
     }
 
     fn busy(&self) -> bool { self.sh.busy.load(Ordering::Relaxed) }
@@ -983,7 +1006,7 @@ mod tests {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let (tx, _events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
@@ -1131,7 +1154,7 @@ mod tests {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();

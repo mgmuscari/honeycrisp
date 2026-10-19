@@ -344,6 +344,14 @@ impl Profile for Palimpsest {
             (v, why, _) => format!("(unavailable: the driver answered {v}, reason {why})"),
         };
         text.push_str(&format!("STATE (the session as it is now, from the driver; what the program wrote is quoted):\n{state}\n\n"));
+        // What each drive holds: what's on a disk is otherwise invisible
+        // from Python (Maddy's agent couldn't find the program it saved).
+        let disks = env.disks().await;
+        if !disks.is_empty() {
+            text.push_str("DISKS (what each drive holds; '/' is the boot volume, '/NAME/...' another; a saved NAME.py runs by import NAME):\n");
+            for l in disks.lines() { text.push_str(&format!("  {l}\n")); }
+            text.push('\n');
+        }
         let defs = env.definitions();
         if !defs.is_empty() { text.push_str(&format!("{}\n", render_definitions(&defs))); }
         if let Some(s) = render_pinned(&defs, &mut self.pinned) { text.push_str(&format!("{s}\n")); }

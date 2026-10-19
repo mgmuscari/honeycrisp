@@ -1673,6 +1673,14 @@ impl SlotCard for Pythia {
         self.backend.drive_busy(on);
     }
 
+    fn wants_catalog(&self) -> bool {
+        !self.killed && self.backend.wants_catalog()
+    }
+
+    fn disk_catalog(&mut self, text: &str) {
+        self.backend.disk_catalog(text);
+    }
+
     fn video_mode(&mut self, mode: u8) {
         if !self.killed { self.backend.video_mode(mode); }
     }

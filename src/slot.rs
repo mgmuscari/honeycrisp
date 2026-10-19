@@ -54,6 +54,10 @@ pub trait SlotCard {
     /// no screen shows). Not bus-visible. NOT-FROM-SCHEMATIC: an emulator
     /// signal, read by the host from the IWM; nothing on the slot bus
     /// carries it, so a physical card has no such input.
+    /// Wants each drive's catalog (an agent about to observe).
+    fn wants_catalog(&self) -> bool { false }
+    /// What each drive holds, a line a drive with a disk (`prodos::catalog`).
+    fn disk_catalog(&mut self, _text: &str) {}
     fn drive_busy(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}
