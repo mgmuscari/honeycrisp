@@ -208,10 +208,14 @@ vm_poll:
         bpl @queue
         and #$7F
         cmp #3
-        bne @queue
+        bne @evk
         lda f:kbdstrb
         M16
         bra @break
+@evk:   M16                     ; another key, while iigs.events captures:
+        lda f:ev_on             ; taken now, at any poll, not only at a
+        beq @queue              ; frame's (a second key a frame later
+        jsl ev_poll_l           ; would overwrite the latch: deck #16)
 @queue: M16
         lda f:kqhead            ; low byte the head, high byte the tail
         tay

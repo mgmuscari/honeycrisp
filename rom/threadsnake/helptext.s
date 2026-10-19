@@ -198,4 +198,5 @@ hl_text:
         .byte 101,"font() -- text_at's built-in 8x8 font, a new bytearray: 95 glyphs (' '..'~') of 8 bytes, a byte a row"
         .byte 121,"grab(x, y, w, h) -- the box's screen bytes, a new bytearray packed as blit takes them (0 off screen): blit puts them back"
         .byte 160,"events(on=None) -- True: queue input each frame (>>> stops it); False: stop; none: the queue, a list of ('down'|'up', x, y), ('key', code, mods), ('dropped', n)"
+        .byte 107,"wait(frames) -- sleep until an event is queued (events(True)) or frames pass (0-32767): True if events wait"
 hl_end:
