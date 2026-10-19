@@ -2184,6 +2184,47 @@ mod tests {
         }
     }
 
+    /// copy in every direction: dx and dy each negative, zero or positive,
+    /// in 320 and 640 mode, the box moved over itself and clear of it. The
+    /// destination gets the box's bytes exactly and the rest of the source
+    /// stays as it was (copy moves, it doesn't erase). Pins the left-and-
+    /// diagonal case that landed a byte short (deck MAILBOX #7: p2's sum
+    /// carried bdx < 0's wrap into the add of p1).
+    #[test]
+    fn copy_moves_exactly_in_all_nine_directions_both_modes() {
+        fn shr(r: &crate::threadsnake::Repl) -> Vec<u8> { r.m.sys.mem.slow[0x1_2000..0x1_2000 + 200 * 160].to_vec() }
+        // A pattern with every byte of a row different and every row
+        // shifted, so a move by a byte or a row shows.
+        let pattern: Vec<u8> = (0..200 * 160).map(|i| ((i / 160) * 7 + (i % 160) * 3 + 1) as u8).collect();
+        let (c0, c1, y0, y1) = (40i32, 60i32, 80i32, 99i32); // 20 bytes by 20 rows
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for (mode, ppb) in [(320, 2i32), (640, 4)] {
+            r.exec(&format!("import iigs; iigs.shr({mode})"), 600).unwrap();
+            for (bstep, ystep, kind) in [(3i32, 5i32, "overlapping"), (25, 25, "clear")] {
+                for sx in [-1i32, 0, 1] {
+                    for sy in [-1i32, 0, 1] {
+                        let (bdx, dy) = (sx * bstep, sy * ystep);
+                        r.m.sys.mem.slow[0x1_2000..0x1_2000 + 200 * 160].copy_from_slice(&pattern);
+                        let mut want = pattern.clone();
+                        for y in y0..=y1 {
+                            for c in c0..c1 {
+                                want[((y + dy) * 160 + c + bdx) as usize] = pattern[(y * 160 + c) as usize];
+                            }
+                        }
+                        let args = format!("{}, {y0}, {}, {y1}, {}, {dy}", c0 * ppb, c1 * ppb - 1, bdx * ppb);
+                        assert_eq!(r.exec(&format!("iigs.copy({args})"), 600).unwrap().text, "", "{args}");
+                        let got = shr(&r);
+                        if got != want {
+                            let first = (0..got.len()).find(|&i| got[i] != want[i]).unwrap();
+                            panic!("{mode} {kind} copy({args}): first wrong byte at row {} col {}: {:02X}, want {:02X}",
+                                first / 160, first % 160, got[first], want[first]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---- iigs.text_at, iigs.font, iigs.grab (Maddy, 2026-10-19: the
     // primitives an agent's window manager needs) ----------------------
 

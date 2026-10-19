@@ -792,6 +792,7 @@ sc_rows:
         jsr sc_160
         clc
         adc t2
+        clc                     ; (dy * 160 + bdx < 0 wraps with a carry)
         adc p1
         sta p2
         M8                      ; MVN, or MVP for a row moving right over
