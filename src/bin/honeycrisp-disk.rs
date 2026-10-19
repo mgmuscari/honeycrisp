@@ -2,6 +2,7 @@
 //! Threadsnake's `import` and `open()` (Tier 1 T6a U4).
 //!
 //!     honeycrisp-disk FOLDER OUT.po [--800k] [--name VOLUME]
+//!     honeycrisp-disk --check IMG     (prodos::check: exit 1 on an error)
 //!
 //! Every directory on the disk gets a name map, PYNAMES, from each file's
 //! Python name to the ProDOS name it was given (docs/threadsnake-disks.md).
@@ -16,7 +17,34 @@ fn main() {
     }
 }
 
+/// `--check IMG`: prodos::check's report (the publish script's gate).
+/// Errors fail it; leaked blocks and tolerated states are said, not fatal.
+fn check(path: &str) -> Result<(), String> {
+    let img = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let r = honeycrisp::prodos::check(&img);
+    for e in &r.errors {
+        println!("error: {e}");
+    }
+    if !r.leaks.is_empty() {
+        println!("leaked: {} block(s) marked used that nothing reaches: {:?}", r.leaks.len(), r.leaks);
+    }
+    for t in &r.tolerated {
+        println!("tolerated: {t}");
+    }
+    if r.ok() {
+        println!("{path}: ok, {} blocks", img.len() / 512);
+        Ok(())
+    } else {
+        Err(format!("{path}: {} error(s)", r.errors.len()))
+    }
+}
+
 fn run() -> Result<(), String> {
+    let first: Vec<String> = std::env::args().skip(1).collect();
+    if first.first().map(String::as_str) == Some("--check") {
+        let [_, img] = &first[..] else { return Err("usage: honeycrisp-disk --check IMG".into()) };
+        return check(img);
+    }
     let mut args = std::env::args().skip(1);
     let mut pos = Vec::new();
     let mut blocks = BLOCKS_140K;
