@@ -58,8 +58,9 @@ pub struct Talk {
 impl Talk {
     /// The hand-back message while it's the user's turn.
     pub fn yours(&self) -> Option<&str> { self.yours.as_deref() }
-    /// Give the machine back to the agent: only on the user's turn.
-    pub fn resume(&mut self) { if self.yours.is_some() { self.resume = true; } }
+    /// Give the machine back to the agent: only on the user's turn, which
+    /// is over at once (the machine sees it at its next look).
+    pub fn resume(&mut self) { if self.yours.take().is_some() { self.resume = true; } }
     /// End the session: at once on the user's turn, else after the
     /// agent's step in flight.
     pub fn end(&mut self) { self.end = true; }
