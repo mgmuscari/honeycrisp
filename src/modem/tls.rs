@@ -278,6 +278,8 @@ impl<T: Transport> Transport for Tls<T> {
 
     fn start_tls(&mut self, host: &str, verify: bool) -> bool {
         if !matches!(self.mode, Mode::Plain) { return false; }
+        // Plaintext not yet handed over goes too (mailbox #9 R2).
+        self.ready.retain(|e| !matches!(e, Event::Data(_)));
         if let Err(why) = self.begin(host, verify) { self.ready.push_back(Event::Failed(Failure::Failed(why))); }
         true
     }
@@ -515,6 +517,82 @@ mod tests {
         assert!(ok.ends_with("ping"), "{ok}");
         let bad = run(Trust::new(Pins::default()), &[("ATE0\r", "OK"), (&dial, "NO CARRIER"), ("ATI\r", "OK")]);
         assert!(bad.contains("LAST: certificate:"), "{bad}");
+    }
+
+    /// Mailbox #9 R2 (modem-reviewer), Q4: plaintext the far end sends
+    /// while the guest is in command mode, before AT+TLS, must never be
+    /// delivered after the upgrade, where it would pass for data from the
+    /// verified server (CVE-2011-0411's class). The host log counts it.
+    #[test]
+    fn plaintext_before_the_upgrade_never_follows_it() {
+        use crate::modem::Modem;
+        use crate::scc::Scc;
+        let (cert, key, _) = self_signed(false);
+        let cfg = server_cfg(vec![cert.der().clone()], &key);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut s).read_line(&mut line).unwrap();
+            s.write_all(b"go\n").unwrap();
+            // Long enough for the guest to be in command mode; then the
+            // injection, in the clear, and the TLS server.
+            std::thread::sleep(Duration::from_millis(300));
+            s.write_all(b"INJECT").unwrap();
+            let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg).unwrap(), s);
+            let mut b = [0u8; 256];
+            while let Ok(n) = tls.read(&mut b) {
+                if n == 0 || tls.write_all(&b[..n]).is_err() { break; }
+                let _ = tls.flush();
+            }
+        });
+        struct Guest { scc: Scc, m: Modem, now: u64, got: Vec<u8> }
+        impl Guest {
+            fn step(&mut self) {
+                self.now += crate::timing::TICKS_LINE * 20;
+                self.m.step(&mut self.scc.a, self.now);
+                while let Some(b) = self.scc.a.rx.pop_front() { self.got.push(b); }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            fn dtr(&mut self, on: bool) {
+                self.scc.write(1, 5);
+                self.scc.write(1, if on { 0xE8 } else { 0x68 });
+            }
+            fn say(&mut self, typed: &str, want: &str) {
+                let from = self.got.len();
+                let mut pending: std::collections::VecDeque<u8> = typed.bytes().collect();
+                let start = Instant::now();
+                while !pending.is_empty() || !String::from_utf8_lossy(&self.got[from..]).contains(want) {
+                    assert!(start.elapsed() < Duration::from_secs(10), "never {want:?}: {:?}", String::from_utf8_lossy(&self.got));
+                    if let Some(b) = pending.pop_front() { self.scc.a.tx.push(b); }
+                    self.step();
+                }
+            }
+        }
+        let mut g = Guest { scc: Scc::new(), m: Modem::new(Box::new(Tls::new(Tcp::new(allow(port)), Trust::new(pinned(&cert))))), now: 0, got: Vec::new() };
+        g.dtr(true);
+        g.say("ATE0&D1\r", "OK");
+        g.say(&format!("ATDT localhost:{port}\r"), "CONNECT");
+        g.say("hello\n", "go\n");
+        g.dtr(false); // &D1: command mode, the call up
+        g.say("", "OK");
+        g.dtr(true);
+        // The injection lands while the guest is in command mode.
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(600) { g.step(); }
+        let before = g.got.len();
+        g.say("AT+TLS=localhost\r", "CONNECT");
+        for _ in 0..1200 { g.step(); } // the guard time
+        g.say("+++", "OK");
+        for _ in 0..1200 { g.step(); }
+        g.say("ATO\r", "CONNECT");
+        g.say("secret", "secret");
+        let (got, mut m) = (g.got, g.m);
+        let after = String::from_utf8_lossy(&got[before..]).into_owned();
+        assert!(!after.contains("INJECT"), "pre-TLS plaintext delivered after the upgrade: {after:?}");
+        let notes = m.take_notes();
+        assert!(notes.iter().any(|n| n.contains("6 plaintext bytes discarded before TLS")), "{notes:?}");
     }
 
     #[test]

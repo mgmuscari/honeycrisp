@@ -295,6 +295,9 @@ pub struct Modem {
     /// The SCC's rate, as CONNECT reports it.
     baud: u32,
     notes: Vec<String>,
+    /// Plaintext dropped at an AT+TLS (held, or arriving while securing):
+    /// it must never pass for data from the verified server (mailbox #9 R2).
+    discarded: usize,
 }
 
 /// The nearest standard rate to the SCC's actual one, for CONNECT.
@@ -331,6 +334,7 @@ impl Modem {
             telnet: Telnet::Data,
             baud: 0,
             notes: Vec::new(),
+            discarded: 0,
         }
     }
 
@@ -579,6 +583,10 @@ impl Modem {
                     if !self.connected { return Ok(Some(Code::NoCarrier)); }
                     if !self.transport.start_tls(&host, verify) { return Err(()); }
                     if !verify { self.mark_cert_none(); }
+                    // What came in the clear before the upgrade is gone: it
+                    // can't follow the CONNECT of a secured call.
+                    self.discarded = self.held.len();
+                    self.held.clear();
                     let wait = self.cfg.s[7].max(1) as u64 * TICKS_PER_SECOND;
                     self.state = State::Securing { deadline: self.now + wait };
                     return Ok(None);
@@ -697,6 +705,13 @@ impl Modem {
                 }
             }
             (Event::Connected, State::Securing { .. }) => {
+                self.discarded += self.held.len();
+                self.held.clear();
+                if self.discarded > 0 {
+                    let note = format!("modem: {} plaintext bytes discarded before TLS", self.discarded);
+                    self.notes.push(note);
+                    self.discarded = 0;
+                }
                 self.state = State::Online;
                 self.esc = 0;
                 self.last_tx = self.now;
@@ -1006,6 +1021,29 @@ mod tests {
         assert!(got.starts_with("\r\nCONNECT") && got.ends_with("secret"), "{got:?}");
         assert_eq!(*asked.lock().unwrap(), [("example.test".to_string(), true)]);
         assert!(r.m.take_notes().iter().any(|n| n.ends_with("TLS up")));
+    }
+
+    /// Mailbox #9 R2: plaintext arriving while the call is being secured
+    /// is dropped and counted, never delivered once it's up.
+    #[test]
+    fn plaintext_while_securing_is_dropped_and_counted() {
+        let t = Script { on_dial: vec![Event::Connected], on_tls: Some(vec![Event::Data(b"PLAIN".to_vec()), Event::Connected, Event::Data(b"sealed".to_vec())]), ..Default::default() };
+        let mut r = Rig::new(Box::new(t));
+        r.set_dtr(true);
+        r.send("ATE0&D1\r");
+        r.send("ATDT example.test:443\r");
+        r.set_dtr(false);
+        r.ms(10);
+        r.set_dtr(true);
+        r.take();
+        r.send("AT+TLS=example.test\r");
+        r.ms(1100);
+        r.send("+++");
+        r.ms(1100);
+        r.send("ATO\r");
+        let got = r.take();
+        assert!(!got.contains("PLAIN") && got.contains("sealed"), "not after the upgrade, nor at ATO: {got:?}");
+        assert!(r.m.take_notes().iter().any(|n| n == "modem: 5 plaintext bytes discarded before TLS"));
     }
 
     #[test]
