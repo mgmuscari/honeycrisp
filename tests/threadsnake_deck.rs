@@ -658,3 +658,57 @@ fn deck_u7_the_apps_disk_imports_from_3_5_drive_2() {
     let o = r.exec("f = open('/DECK/deck/CARD.txt'); print(f.read(5)); f.close()", 3_000).unwrap();
     assert_eq!(o.text, "DECK:\n");
 }
+
+/// The screen as the machine shows it (its framebuffer, borders and
+/// all), as a PNG at `path`: DECK_SHOT=path with the demo's test.
+fn shot(r: &Repl, path: &str) {
+    let (w, h) = (honeycrisp::video::FB_W as u32, honeycrisp::video::FB_H as u32);
+    let f = std::fs::File::create(path).unwrap();
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    let rgb: Vec<u8> = r.m.sys.fb.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    e.write_header().unwrap().write_image_data(&rgb).unwrap();
+}
+
+/// U7: examples/deck_demo on the machine, driven through the ADB: a
+/// callsign typed and sent with Return, ENCRYPT ticked, SEND pressed,
+/// MODE's menu picked from by press-drag-release, LOG dragged by its
+/// title, the clock left to run; Esc ends it and it says what happened.
+#[test]
+fn deck_u7_the_demo_runs_on_the_machine() {
+    let src = std::fs::read_to_string(repo().join("examples/deck_demo/demo.py")).unwrap();
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    r.frames(1500);
+    for &c in b"K1MAD\r" {
+        key(&mut r, c, 6);
+    }
+    // the form's content is at (168, 16): ENCRYPT (0, 26), SEND (0, 42),
+    // MODE (56, 42) whose menu opens under it (y 70; rows 9 apart from 72)
+    point(&mut r, 172, 44, false, 40);
+    point(&mut r, 172, 44, true, 6);
+    point(&mut r, 172, 44, false, 30);
+    point(&mut r, 176, 61, false, 30);
+    point(&mut r, 176, 61, true, 6);
+    point(&mut r, 176, 61, false, 30);
+    point(&mut r, 230, 61, false, 30);
+    point(&mut r, 230, 61, true, 30);
+    point(&mut r, 232, 85, true, 30);
+    point(&mut r, 232, 85, false, 30);
+    // LOG by its title, down 30
+    point(&mut r, 60, 8, false, 40);
+    point(&mut r, 60, 8, true, 6);
+    for i in 0..30 {
+        point(&mut r, 60, 9 + i, true, 1);
+    }
+    point(&mut r, 60, 38, false, 40);
+    r.frames(200);
+    if let Ok(path) = std::env::var("DECK_SHOT") {
+        shot(&r, &path);
+    }
+    key(&mut r, 27, 30);
+    let out = until_prompt(&mut r, tx0, 3000).replace('\r', "");
+    assert!(out.contains("deck demo: 2 sent, 6 lines,"), "{out}");
+    assert!(!out.contains("Error"), "{out}");
+}
