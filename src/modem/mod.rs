@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 
+pub mod pipe;
 pub mod policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tcp;

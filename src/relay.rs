@@ -9,7 +9,9 @@
 //! `{"token": "...", "host": "...", "port": n}`. The relay answers with
 //! a text frame, `{"ok": true}` once the TCP connection is up, or
 //! `{"error": kind, "detail": "..."}` and closes. Kinds: `token`, `busy`,
-//! `denied`, `refused`, `failed`, `protocol`. After `ok`, binary frames
+//! `denied`, `refused`, `failed`, `protocol`. A hello with `"probe": true`
+//! in place of host and port only checks the token (`{"ok": true,
+//! "probe": true}`), for the page's Test button. After `ok`, binary frames
 //! carry the bytes; a close either side closes the other.
 //!
 //! The safety rules:
@@ -261,6 +263,13 @@ pub fn handle(stream: TcpStream, cfg: &Config, active: &AtomicUsize) -> Result<(
     let v: serde_json::Value = serde_json::from_str(&hello).map_err(|_| refuse(&mut ws, "protocol", "the hello isn't JSON"))?;
     let token = v["token"].as_str().unwrap_or("");
     if !same_token(token, &cfg.token) { return Err(refuse(&mut ws, "token", "wrong token")); }
+    if v["probe"].as_bool() == Some(true) {
+        // The page's "Test relay": the token is right; nothing is dialled.
+        let _ = ws.send(Message::text(r#"{"ok":true,"probe":true}"#));
+        let _ = ws.close(None);
+        let _ = ws.flush();
+        return Ok(());
+    }
     let host = v["host"].as_str().unwrap_or("").to_ascii_lowercase();
     let port = v["port"].as_u64().filter(|&p| (1..=65535).contains(&p)).map(|p| p as u16);
     let Some(port) = port.filter(|_| !host.is_empty()) else { return Err(refuse(&mut ws, "protocol", "the hello needs host and port")) };
@@ -423,6 +432,21 @@ mod tests {
         assert_eq!(hello(&mut ws, "", "127.0.0.1", echo)["error"], "token");
         std::thread::sleep(Duration::from_millis(100));
         assert!(seen.lock().unwrap().is_empty(), "no connection was made");
+    }
+
+    #[test]
+    fn a_probe_checks_the_token_and_dials_nothing() {
+        let (echo, seen) = echo_server();
+        let port = relay(local_cfg(echo));
+        let mut ws = open(port, None).unwrap();
+        ws.send(Message::text(serde_json::json!({"token": TOKEN, "probe": true}).to_string())).unwrap();
+        assert_eq!(ws.read().unwrap(), Message::text(r#"{"ok":true,"probe":true}"#));
+        let mut ws = open(port, None).unwrap();
+        ws.send(Message::text(serde_json::json!({"token": "nope", "probe": true}).to_string())).unwrap();
+        let Message::Text(t) = ws.read().unwrap() else { panic!() };
+        assert!(t.contains(r#""error":"token""#), "{t}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -1,0 +1,150 @@
+// The modem on the page (web/www/modem.js): the relay URL's rules, the
+// token's keeping, the messages, and calls through the real relay
+// (target/release/honeycrisp-relay, or $RELAY) to a localhost echo server.
+// Run: node --test web/tests/
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as M from "../www/modem.js";
+
+function memoryStorage() {
+  const m = new Map();
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), dump: () => Object.fromEntries(m) };
+}
+
+test("a relay is wss:// anywhere, or ws:// on this computer only", () => {
+  assert.equal(M.relayProblem("ws://127.0.0.1:6502"), null);
+  assert.equal(M.relayProblem("ws://localhost:6502"), null);
+  assert.equal(M.relayProblem("ws://[::1]:6502"), null);
+  assert.equal(M.relayProblem("wss://relay.example:443"), null);
+  assert.match(M.relayProblem("ws://192.168.1.2:6502"), /wss/);
+  assert.match(M.relayProblem("http://127.0.0.1:6502"), /wss/);
+  assert.match(M.relayProblem("ws://127.0.0.1:6502/?token=x"), /token/);
+  assert.match(M.relayProblem("nope"), /URL/);
+});
+
+test("the relay URL is saved; a bad saved one gives the default", () => {
+  const s = memoryStorage();
+  assert.equal(M.loadRelay(s), M.DEFAULT_RELAY);
+  M.saveRelay(" wss://r.example ", s);
+  assert.equal(M.loadRelay(s), "wss://r.example");
+  s.setItem(M.RELAY_STORE, "ws://10.0.0.1:1");
+  assert.equal(M.loadRelay(s), M.DEFAULT_RELAY);
+});
+
+test("the token is kept only when asked, and only under its own name", () => {
+  const s = memoryStorage();
+  const t = new M.Token(s);
+  t.set("abc", false);
+  assert.equal(t.value, "abc");
+  assert.deepEqual(s.dump(), {});
+  t.set("abc", true);
+  assert.deepEqual(s.dump(), { [M.TOKEN_STORE]: "abc" });
+  assert.equal(new M.Token(s).value, "abc");
+  t.forget();
+  assert.deepEqual(s.dump(), {});
+});
+
+test("an unreachable relay is told apart from a blocked one", () => {
+  assert.match(M.unreachable("ws://127.0.0.1:6502", null), /no relay at ws:\/\/127.0.0.1:6502/);
+  assert.match(M.unreachable("ws://127.0.0.1:6502", "granted"), /no relay/);
+  assert.match(M.unreachable("u", "denied"), /blocks this page/);
+  assert.match(M.unreachable("u", "prompt"), /permission/);
+  assert.match(M.refusal("token"), /token/);
+  assert.match(M.refusal("denied", "x isn't on this relay's allowlist"), /allowlist/);
+});
+
+// ---- Through the real relay ------------------------------------------------
+
+const root = new URL("../..", import.meta.url).pathname;
+const RELAY = process.env.RELAY ?? join(root, "target/release/honeycrisp-relay");
+const TOKEN = "f".repeat(64);
+
+async function echoServer() {
+  const seen = [];
+  const srv = createServer((c) => { seen.push("accepted"); c.on("data", (d) => c.write(d)); c.on("end", () => { seen.push("fin"); c.end(); }); c.on("error", () => {}); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  return { port: srv.address().port, seen, close: () => srv.close() };
+}
+
+async function startRelay(echoPort) {
+  const dir = mkdtempSync(join(tmpdir(), "hc-relay-"));
+  writeFileSync(join(dir, "token"), TOKEN);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn(RELAY, ["--bind", `127.0.0.1:${port}`, "--token-file", join(dir, "token"), "--private", `127.0.0.1:${echoPort}`], { stdio: ["ignore", "ignore", "pipe"] });
+  await new Promise((resolve, reject) => {
+    p.stderr.on("data", (d) => { if (String(d).includes("listening")) resolve(); });
+    p.on("exit", (c) => reject(new Error(`relay exited ${c}`)));
+  });
+  return { url: `ws://127.0.0.1:${port}`, stop: () => { p.kill(); rmSync(dir, { recursive: true, force: true }); } };
+}
+
+/** The core's side of the page, recorded: what the page told it. */
+function core(dials) {
+  const calls = [];
+  const out = new Map();
+  return {
+    calls, out,
+    modem_close: () => -1,
+    modem_dial: () => (dials.length ? JSON.stringify(dials.shift()) : ""),
+    modem_out: (id) => { const b = out.get(id) ?? new Uint8Array(); out.delete(id); return b; },
+    modem_connected: (id) => calls.push(["connected", id]),
+    modem_data: (id, b) => calls.push(["data", id, Buffer.from(b).toString()]),
+    modem_closed: (id) => calls.push(["closed", id]),
+    modem_failed: (id, refused, why) => calls.push(["failed", id, refused, why]),
+  };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(f, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (f()) return true; await sleep(10); }
+  return false;
+}
+
+test("calls through the real relay", { skip: !existsSync(RELAY) && `no relay binary at ${RELAY}: cargo build --release --bin honeycrisp-relay` }, async () => {
+  const echo = await echoServer();
+  const relay = await startRelay(echo.port);
+  try {
+    // A call: hello, ok, bytes both ways, hang-up.
+    let token = TOKEN;
+    const link = new M.ModemLink(() => relay.url, () => token, { permission: async () => null });
+    const emu = core([{ id: 1, scheme: "tcp", host: "127.0.0.1", port: echo.port, url: "" }]);
+    link.tick(() => emu);
+    assert.ok(await until(() => emu.calls.some((c) => c[0] === "connected")), JSON.stringify(emu.calls));
+    emu.out.set(1, new TextEncoder().encode("hello"));
+    link.tick(() => emu);
+    assert.ok(await until(() => emu.calls.some((c) => c[0] === "data" && c[2] === "hello")), JSON.stringify(emu.calls));
+    link.drop(1);
+    assert.ok(await until(() => echo.seen.includes("fin")), "the host sees the hang-up");
+
+    // A wrong token: a failure naming the token, and no dial made.
+    const before = echo.seen.filter((s) => s === "accepted").length;
+    token = "0".repeat(64);
+    const e2 = core([{ id: 2, scheme: "tcp", host: "127.0.0.1", port: echo.port, url: "" }]);
+    link.tick(() => e2);
+    assert.ok(await until(() => e2.calls.length > 0));
+    assert.equal(e2.calls[0][0], "failed");
+    assert.match(e2.calls[0][3], /token/);
+    assert.equal(echo.seen.filter((s) => s === "accepted").length, before);
+    for (const c of [...emu.calls, ...e2.calls]) assert.ok(!JSON.stringify(c).includes(TOKEN) && !JSON.stringify(c).includes(token), "the token never reaches the core");
+
+    // The Test button.
+    assert.equal(await link.probe(relay.url, TOKEN), null);
+    assert.match(await link.probe(relay.url, "nope"), /token/);
+  } finally {
+    relay.stop();
+    echo.close();
+  }
+  // Nothing listening: said so.
+  const link = new M.ModemLink(() => relay.url, () => TOKEN, { permission: async () => null });
+  const e3 = core([{ id: 3, scheme: "tcp", host: "127.0.0.1", port: 9, url: "" }]);
+  await sleep(100);
+  link.tick(() => e3);
+  assert.ok(await until(() => e3.calls.length > 0));
+  assert.match(e3.calls[0][3], /no relay at/);
+});

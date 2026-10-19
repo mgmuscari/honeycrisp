@@ -7,6 +7,7 @@ import * as store from "./store.js";
 import * as softkb from "./softkb.js";
 import { STEPS } from "./tutorial.js";
 import * as pythia from "./pythia.js";
+import * as modem from "./modem.js";
 import * as frame from "./frame.js";
 import * as blank from "./blank.js";
 import * as library from "./library.js";
@@ -309,6 +310,7 @@ async function powerOn() {
     // Pythia's card goes in at power on, so the guest sees it at boot.
     card = pythiaSetUp();
     if (card) emu.insert_pythia();
+    if (MODEM.on) emu.set_modem(true);
   } catch (e) {
     ac?.close();
     await ui.alertBox("The machine won't start", String(e));
@@ -341,6 +343,7 @@ async function powerOff() {
   audio?.close();
   audio = null;
   pythiaStop();
+  link.closeAll();
   emu.free();
   emu = null;
   held.clear();
@@ -379,6 +382,7 @@ function tick(t) {
     ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, 704 * 464 * 4), 704, 464), 0, 0);
   }
   if (card) pythiaTick();
+  if (MODEM.on) modemTick();
   stats.frames += n;
   stats.total += n;
   if (t - stats.since >= 1000) {
@@ -825,6 +829,66 @@ function faultEditor(f, where, change) {
 
 // The visitor's endpoint, model and parameters (no key: pythia.js keeps
 // that), this tab's runs, and the model calls in flight.
+// ---- The modem (modem.js): off at every visit; the relay URL is saved,
+// the token only if the visitor asks.
+const MODEM = { on: false, relay: modem.loadRelay() };
+const relayToken = new modem.Token();
+const link = new modem.ModemLink(() => MODEM.relay, () => relayToken.value);
+
+/** Once a frame: the modem's sockets, and its log lines to the info bar. */
+function modemTick() {
+  link.tick(() => emu);
+  for (const line of emu.modem_notes().split("\n")) if (line) note(line);
+}
+
+/** Modem on or off, the relay and its token, and a test of both. */
+async function modemSettings() {
+  const d = { on: MODEM.on, relay: MODEM.relay };
+  await ui.dialog((inner, done) => {
+    const url = textField("Relay", d.relay, { placeholder: modem.DEFAULT_RELAY });
+    const tok = textField("Token", "", { type: "password", autocomplete: "new-password", placeholder: relayToken.value ? "(kept)" : "from the launcher's Web relay" });
+    let remember = relayToken.remembered();
+    const status = ui.el("p", { class: "note" });
+    const problem = ui.el("p", { class: "note problem" });
+    const typed = () => tok.input.value.trim() || relayToken.value;
+    // A click, so the browser's local-network prompt has a reason to show.
+    const test = async () => {
+      ui.setText(status, "Testing...");
+      const why = await link.probe(url.input.value, typed());
+      ui.setText(status, why ? `Not working: ${why}.` : "The relay answers, and takes the token.");
+    };
+    const accept = () => {
+      const p = modem.relayProblem(url.input.value);
+      if (p) { ui.setText(problem, p); return; }
+      d.relay = url.input.value.trim();
+      if (tok.input.value.trim()) relayToken.set(tok.input.value, remember);
+      else if (relayToken.value) relayToken.set(relayToken.value, remember);
+      done(d);
+    };
+    inner.append(
+      ui.el("h2", {}, ui.t("Modem", "b")),
+      ui.check("Modem on the modem port (this visit only)", d.on, (on) => { d.on = on; }),
+      ui.el("p", { class: "note" }, ui.t("Programs on this machine, an agent's included, can then reach the internet. TCP goes through your relay; wss:// services directly.")),
+      url.row, tok.row,
+      ui.check("Remember the token on this device", remember, (on) => { remember = on; }),
+      ui.el("div", { class: "row" }, ui.button("Test Relay", test), ui.button("Forget Token", () => { relayToken.forget(); remember = false; tok.input.placeholder = "from the launcher's Web relay"; })),
+      status, problem,
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Save", accept, "default")),
+    );
+    return { cancelValue: null };
+  }).then((saved) => {
+    if (!saved) return;
+    MODEM.relay = saved.relay;
+    modem.saveRelay(saved.relay);
+    if (saved.on !== MODEM.on) {
+      MODEM.on = saved.on;
+      if (!MODEM.on) link.closeAll();
+      emu?.set_modem(MODEM.on);
+      note(MODEM.on ? "Modem on: ATDT host:port on the modem port." : "Modem off.");
+    }
+  });
+}
+
 const PY = pythia.loadSettings();
 const ring = new pythia.Keyring();
 const runs = new pythia.Runs();
@@ -1065,6 +1129,7 @@ async function action(act) {
     case "cycle-monitor": return setLook({ monitor: cycle(CAT.monitors, S.monitor) });
     case "cycle-age": return setLook({ age: cycle(CAT.ages, S.age) });
     case "prefs": return preferences();
+    case "modem": return modemSettings();
     case "tutorial": return tutorial();
     case "pythia-settings": return pythiaSettings();
     case "pythia-run": return pythiaRun();

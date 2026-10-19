@@ -129,6 +129,8 @@ pub struct Emulator {
     status: String,
     /// The model call the page took, until it reads the body.
     body: Option<String>,
+    /// The modem's page end, while the modem is on (`set_modem`).
+    modem: Option<honeycrisp::modem::pipe::PipeHost>,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -166,7 +168,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None,
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None,
         })
     }
 
@@ -199,6 +201,72 @@ impl Emulator {
     pub fn reset(&mut self) {
         self.agent_kill();
         self.m.reset();
+    }
+
+    // ---- The modem (docs/design/honeycrisp-modem.md, U4) ----------------
+    //
+    // The page does the I/O: it takes each dial, opens a WebSocket (to the
+    // user's relay, with the token added there, or to a wss:// service),
+    // and trades bytes by the dial's id. The token never enters here.
+
+    /// Switch the modem on the modem port on or off (host state only: the
+    /// guest can't). Off hangs up; the page closes its own sockets.
+    pub fn set_modem(&mut self, on: bool) {
+        if on == self.modem.is_some() { return; }
+        if on {
+            let (pipe, host) = honeycrisp::modem::pipe::pipe();
+            self.m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(pipe)));
+            self.modem = Some(host);
+        } else {
+            if let Some(m) = self.m.sys.modem.as_mut() { m.power_cycle("modem off"); }
+            self.m.sys.modem = None;
+            self.modem = None;
+        }
+    }
+
+    pub fn modem_on(&self) -> bool {
+        self.modem.is_some()
+    }
+
+    /// A dial for the page, as JSON {id, scheme: "tcp"|"tls"|"ws", host,
+    /// port, url}; "" when there's none.
+    pub fn modem_dial(&mut self) -> String {
+        let Some((id, t)) = self.modem.as_ref().and_then(|h| h.take_dial()) else { return String::new() };
+        let scheme = match t.scheme { honeycrisp::modem::Scheme::Tcp => "tcp", honeycrisp::modem::Scheme::Tls => "tls", honeycrisp::modem::Scheme::Ws => "ws" };
+        serde_json::json!({"id": id, "scheme": scheme, "host": t.host, "port": t.port, "url": t.url}).to_string()
+    }
+
+    /// A call the page should close, or -1.
+    pub fn modem_close(&mut self) -> f64 {
+        self.modem.as_ref().and_then(|h| h.take_close()).map_or(-1.0, |id| id as f64)
+    }
+
+    /// Bytes to send on call `id`.
+    pub fn modem_out(&mut self, id: f64) -> Vec<u8> {
+        self.modem.as_ref().map_or(Vec::new(), |h| h.take_out(id as u64))
+    }
+
+    pub fn modem_connected(&mut self, id: f64) {
+        if let Some(h) = &self.modem { h.connected(id as u64); }
+    }
+
+    pub fn modem_data(&mut self, id: f64, bytes: &[u8]) {
+        if let Some(h) = &self.modem { h.data(id as u64, bytes); }
+    }
+
+    pub fn modem_closed(&mut self, id: f64) {
+        if let Some(h) = &self.modem { h.closed(id as u64); }
+    }
+
+    /// The call failed: `refused` answers BUSY, else NO CARRIER, with
+    /// `detail` the reason ATI shows.
+    pub fn modem_failed(&mut self, id: f64, refused: bool, detail: &str) {
+        if let Some(h) = &self.modem { h.failed(id as u64, refused, detail); }
+    }
+
+    /// The modem's log lines since the last call, one a line.
+    pub fn modem_notes(&mut self) -> String {
+        self.m.sys.modem.as_mut().map_or(String::new(), |m| m.take_notes().join("\n"))
     }
 
     /// Control-Command-Option-Reset: the ROM's self-test.
@@ -590,6 +658,82 @@ mod tests {
 
     fn palimpsest() -> Emulator {
         Emulator::new(None, 1152, 0.0).unwrap()
+    }
+
+    // ---- The modem: the tests play the page and the guest ----------------
+
+    /// The guest's side: a byte to the modem port, then time for it to go.
+    fn guest_types(e: &mut Emulator, s: &str) {
+        for &b in s.as_bytes() {
+            e.m.sys.io_write(0xC03B, b);
+            e.run(1);
+        }
+    }
+
+    fn guest_reads(e: &mut Emulator) -> String {
+        // Until the line has been quiet for 10 frames (at most 10 s).
+        let (mut got, mut quiet) = (Vec::new(), 0);
+        for _ in 0..600 {
+            e.run(1);
+            let before = got.len();
+            while { e.m.sys.io_write(0xC039, 0); e.m.sys.io_read(0xC039) & 1 != 0 } { got.push(e.m.sys.io_read(0xC03B)); }
+            quiet = if got.len() == before { quiet + 1 } else { 0 };
+            if quiet == 10 { break; }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    #[test]
+    fn the_modem_is_off_until_the_page_turns_it_on() {
+        let mut e = palimpsest();
+        assert!(!e.modem_on() && e.m.sys.modem.is_none());
+        assert_eq!(e.modem_dial(), "");
+        e.set_modem(true);
+        assert!(e.modem_on() && e.m.sys.modem.is_some());
+        e.set_modem(false);
+        assert!(e.m.sys.modem.is_none());
+    }
+
+    #[test]
+    fn a_call_through_the_page() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        guest_types(&mut e, "ATDT example.test:23\r");
+        let d: serde_json::Value = serde_json::from_str(&e.modem_dial()).unwrap();
+        assert_eq!((d["scheme"].as_str(), d["host"].as_str(), d["port"].as_u64()), (Some("tcp"), Some("example.test"), Some(23)));
+        let id = d["id"].as_f64().unwrap();
+        e.modem_connected(id);
+        assert!(guest_reads(&mut e).starts_with("\r\nCONNECT"));
+        guest_types(&mut e, "hi");
+        assert_eq!(e.modem_out(id), b"hi");
+        e.modem_data(id, b"welcome");
+        assert_eq!(guest_reads(&mut e), "welcome");
+        e.modem_closed(id);
+        assert_eq!(guest_reads(&mut e), "\r\nNO CARRIER\r\n");
+        assert!(e.modem_notes().contains("example.test:23 ended (remote)"));
+    }
+
+    #[test]
+    fn a_failed_call_shows_its_reason_and_a_reset_closes_the_socket() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_types(&mut e, "ATDT example.test:23\r");
+        let id = serde_json::from_str::<serde_json::Value>(&e.modem_dial()).unwrap()["id"].as_f64().unwrap();
+        e.modem_failed(id, false, "the relay isn't running");
+        guest_reads(&mut e);
+        guest_types(&mut e, "ATI\r");
+        assert!(guest_reads(&mut e).contains("LAST: the relay isn't running"));
+        guest_types(&mut e, "ATDT example.test:23\r");
+        let id = serde_json::from_str::<serde_json::Value>(&e.modem_dial()).unwrap()["id"].as_f64().unwrap();
+        e.modem_connected(id);
+        e.run(2);
+        e.reset();
+        assert_eq!(e.modem_close(), id, "the page is told to close the socket");
     }
 
     // ---- Pythia (design pythia-web U6): the tests play the page ----------
