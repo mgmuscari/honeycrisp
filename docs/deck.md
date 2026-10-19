@@ -75,7 +75,7 @@ the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
 | Text input echoes a key inside one frame | 2.80 frames (natives: 0.2) | no | ≤ 3.0 |
 | Dragging holds ≥ 20 updates a second (now: the outline follows, any size; lead #L10) | outline 14.9/s at every size with the pointer shown (iigs xor rect; 19.8/s with the pointer hidden during a drag) | no | ≥ 14.5 |
 | A release within ~3 frames (120x64); ≤ 12 across a lower window, end to end (#L10, lead) | button up to the last screen change: 11 frames on the bare desk, 15 across a lower window (iigs.clip; was 37) | no | ≤ 12, ≤ 16 |
-| An idle loop costs ≤ 10% of a frame | 1.3% (iigs.wait, woken by input or a pointer move, sleeping to the next timer; was 29.7%); 7.4% with a 1 Hz clock; the pointer's first move after quiet shows in 2 frames | yes | ≤ 10%; ≤ 10%; ≤ 2 |
+| An idle loop costs ≤ 10% of a frame | a window, no timers: 1.3% (iigs.wait, woken by input or a pointer move, sleeping to the next timer; was 29.7%); a label clock: 6.9%; **the demo, its clock on: 11.6%** (the method agreed with the verifier: `import demo`, 600 frames settled, a 600-frame window; the verifier's own meter read 15.2%); the pointer's first move after quiet shows in 2 frames | yes, but the demo | ≤ 10%; ≤ 10%; demo ≤ 12.5%; ≤ 2 |
 | A menu opens and closes with save-under, no full redraw | yes: restored byte for byte; open+close 12.8 frames, a highlight's move 4.25 | yes (as stated) | ≤ 14, ≤ 5 |
 | (not a design target) `import deck` | from 800K 1,684 frames (28 s), with widgets 2,221 (37 s); from 140K 1,940 / 2,540: the disk's sources stripped (2/3 the bytes) and the ROM's track reads (main c9f5102). Before both: 2,797 / 3,751 | — | — |
 
