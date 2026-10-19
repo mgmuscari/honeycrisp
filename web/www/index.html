@@ -7,7 +7,7 @@
      model calls, which go to the endpoint the visitor names (HTTPS, or
      plain HTTP on this computer); its key goes only to the origin it was
      entered for (pythia.js). Links out are navigation, not connections. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; img-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; img-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Honeycrisp — schematic-accurate Apple IIgs</title>
 <meta name="description" content="Honeycrisp, the schematic-accurate Apple IIgs you can run and break in your browser">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">

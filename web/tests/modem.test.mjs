@@ -65,6 +65,26 @@ test("an unreachable relay is told apart from a blocked one", () => {
   assert.match(M.refusal("denied", "x isn't on this relay's allowlist"), /allowlist/);
 });
 
+/** A WebSocket the browser blocks (Chrome's local network access, waiting
+ *  on a prompt): error, and never close. */
+class Blocked {
+  constructor() { setTimeout(() => this.onerror?.({}), 5); }
+  send() {}
+  close() {}
+}
+
+test("a blocked relay fails the dial and the test with the permission's words, not a hang", async () => {
+  const link = new M.ModemLink(() => "ws://127.0.0.1:6502", () => "t", { WS: Blocked, permission: async () => "prompt" });
+  assert.match(await link.probe("ws://127.0.0.1:6502", "t"), /permission/);
+  const calls = [];
+  const emu = { modem_close: () => -1, modem_dial: (() => { let d = JSON.stringify({ id: 1, scheme: "tcp", host: "h", port: 1, url: "" }); return () => { const x = d; d = ""; return x; }; })(),
+    modem_out: () => new Uint8Array(), modem_failed: (id, refused, why) => calls.push([id, refused, why]) };
+  link.tick(() => emu);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(calls.length, 1, "failed once");
+  assert.match(calls[0][2], /permission/);
+});
+
 // ---- Through the real relay ------------------------------------------------
 
 const root = new URL("../..", import.meta.url).pathname;

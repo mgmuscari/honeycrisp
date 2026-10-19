@@ -122,10 +122,13 @@ test("a failed fetch says what to check, and no request means CORS or nothing li
 });
 
 test("the page allows connections to HTTPS and this computer, and scripts from itself only", () => {
+  // The modem (modem.js) adds WebSockets: wss: anywhere (a wss:// service,
+  // a remote relay), ws: to this computer only (the user's own relay).
   const html = readFileSync(new URL("../www/index.html", import.meta.url), "utf8");
   const csp = html.match(/Content-Security-Policy" content="([^"]+)"/)[1];
   const dir = Object.fromEntries(csp.split(";").map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k, v]));
-  assert.deepEqual(dir["connect-src"], ["'self'", "https:", "http://localhost:*", "http://127.0.0.1:*"]);
+  assert.deepEqual(dir["connect-src"], ["'self'", "https:", "wss:", "http://localhost:*", "http://127.0.0.1:*", "ws://localhost:*", "ws://127.0.0.1:*"]);
+  assert.ok(!dir["connect-src"].includes("ws:"), "plain ws: only to this computer");
   assert.deepEqual(dir["script-src"], ["'self'", "'wasm-unsafe-eval'"]);
   assert.ok(!csp.includes("[::1]"), "an invalid source, which Chrome ignores (mailbox #5)");
 });

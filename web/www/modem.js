@@ -153,11 +153,17 @@ export class ModemLink {
       if (r.ok) { s.ready = true; e.modem_connected(id, String(r.addr ?? "")); }
       else { fail(r.error === "refused", refusal(r.error, r.detail)); ws.close(); }
     };
-    ws.onclose = async () => {
+    // Before the relay answers, an error is enough: a browser blocking the
+    // page from this computer (Chrome's local network access, waiting on a
+    // prompt) fires error and may never fire close.
+    const lost = async () => {
       if (!this.sockets.has(id)) return;
       if (s.ready) { const e = live(); this.sockets.delete(id); e?.modem_closed(id); return; }
-      fail(false, direct ? `${url}: closed` : unreachable(url, await this.permission()));
+      const why = direct ? `${url}: closed` : unreachable(url, await this.permission());
+      if (this.sockets.get(id) === s) fail(false, why);
     };
+    ws.onerror = () => { if (!s.ready) lost(); };
+    ws.onclose = lost;
   }
 
   /** The Test Relay button: the token, checked by the relay, nothing
@@ -171,13 +177,17 @@ export class ModemLink {
       let answered = false;
       ws.onopen = () => ws.send(JSON.stringify({ token, probe: true }));
       ws.onmessage = (ev) => {
+        if (answered) return;
         answered = true;
         let r = {};
         try { r = JSON.parse(ev.data); } catch { /* not the relay */ }
         resolve(r.ok ? null : refusal(r.error, r.detail));
         ws.close();
       };
-      ws.onclose = async () => { if (!answered) resolve(unreachable(url, await this.permission())); };
+      // (error alone, with no close, when the browser blocks it: see dial)
+      const lost = async () => { if (answered) return; answered = true; resolve(unreachable(url, await this.permission())); };
+      ws.onerror = lost;
+      ws.onclose = lost;
     });
   }
 }

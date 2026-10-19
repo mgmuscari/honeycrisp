@@ -233,3 +233,50 @@ print(socket.AF_INET, socket.SOCK_STREAM)
     let got = r.exec("run()", 30_000).unwrap().text;
     assert_eq!(got, want, "the machine against CPython");
 }
+
+/// The shipped demo (examples/modem_demo/https.py) as it runs: on its own
+/// disk in drive 1, the library in drive 2, `import https`; here against a
+/// local HTTPS server (its host and port the test's copy only; the
+/// certificate pinned for localhost, as a machine's own setting would).
+#[test]
+fn the_https_demo_from_its_disk() {
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = ck.cert.der().clone();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+    let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert.clone()], key).unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { break };
+            let mut t = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg.clone()).unwrap(), s);
+            let mut req = Vec::new();
+            let mut b = [0u8; 512];
+            while !req.ends_with(b"\r\n\r\n") {
+                match t.read(&mut b) { Ok(0) | Err(_) => break, Ok(n) => req.extend_from_slice(&b[..n]) }
+            }
+            let body = "<html><head><title>Hello, IIgs</title></head><body>".to_string() + &"x".repeat(900) + "</body></html>";
+            assert_eq!(body.len(), 965);
+            let resp = format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nServer: test\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let _ = t.write_all(resp.as_bytes());
+            let _ = t.flush();
+            t.conn.send_close_notify();
+            let _ = t.flush();
+        }
+    });
+    let demo = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/modem_demo/https.py")).unwrap();
+    assert!(demo.contains("HOST = 'example.com'\nPORT = 443\n"));
+    let demo = demo.replace("HOST = 'example.com'\nPORT = 443\n", &format!("HOST = 'localhost'\nPORT = {port}\n"));
+    let disk = honeycrisp::prodos::build(&[honeycrisp::prodos::Node::File("https.py".into(), demo.into_bytes())], "NET", honeycrisp::prodos::BLOCKS_140K).unwrap();
+    let mut pins = Pins::default();
+    pins.add("localhost", cert);
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(0, &disk).unwrap();
+    r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
+    let t = Tls::new(Tcp::new(Policy::parse("127.0.0.1").unwrap()), Trust::new(pins));
+    r.m.sys.modem = Some(Modem::new(Box::new(t)));
+    let o = r.exec("import https", 40_000).unwrap().text;
+    assert_eq!(o, format!("Dialling localhost:{port} over TLS...\nHTTP/1.0 200 OK\n  Content-Type: text/html\n  Server: test\nTitle: Hello, IIgs\n965 bytes of page, verified TLS\n"));
+}
+
