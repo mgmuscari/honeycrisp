@@ -1216,6 +1216,16 @@ py_driver:
         .byte "def <drv>():",10
         .byte "\tdef send(op, data):",10
         .byte "\t\t<py>(9, op, data)",10
+        .byte "\tdef prompt(t):",10                   ; (a frame holds 2039 bytes: a
+        .byte "\t\tsend(1, t[:2039])",10              ; longer prompt goes in several,
+        .byte "\t\tfor i in range(2039, len(t), 2039):",10 ; which the card joins)
+        .byte "\t\t\tsend(1, t[i:i + 2039])",10
+        .byte "\tdef cerr(p):",10                      ; (the card's ERROR, named: its
+        .byte "\t\tc = ord(p[0])",10                  ; words are error::describe's)
+        .byte "\t\tif c == 5:",10
+        .byte "\t\t\treturn 'pythia: ' + p[1:]",10
+        .byte "\t\tw = ('bad CRC', 'op mismatch', 'unknown op', 'request too long', 'backend failed', 'no such proposal', 'agent busy', 'bad header version', 'latched', 'cancelled', 'malformed request')",10
+        .byte "\t\treturn 'pythia: card error ' + str(c) + (' (' + w[c - 1] + ')' if c > 0 and c <= len(w) else '')",10
         .byte "\tdef reply(seq, verdict, data, value=0):",10
         .byte "\t\tsend(4, chr(seq & 255) + chr(seq >> 8) + chr(verdict) + chr(value) + data)",10
         .byte "\tdef handle(f):",10
@@ -1277,7 +1287,7 @@ py_driver:
         .byte "\t\telif op == 129:",10
         .byte "\t\t\tprint(p, end='')",10
         .byte "\t\telif op == 131:",10
-        .byte "\t\t\tprint('pythia: card error', ord(p[0]))",10
+        .byte "\t\t\tprint(cerr(p))",10
         .byte "\tdef mode():",10
         .byte "\t\tif peek(0xC029) & 128:",10
         .byte "\t\t\treturn 'super hi-res'",10
@@ -1357,9 +1367,9 @@ py_driver:
         .byte "\t\t\t\t\tprint()",10
         .byte "\t\t\t\tdone()",10
         .byte "\t\t\t\treturn",10
-        .byte "\tdef ask(prompt):",10
+        .byte "\tdef ask(q):",10
         .byte "\t\t<py>(3)",10
-        .byte "\t\tsend(1, prompt)",10
+        .byte "\t\tprompt(q)",10
         .byte "\t\tsend(2, '')",10
         .byte "\t\ttext = ''",10
         .byte "\t\twhile True:",10
@@ -1374,7 +1384,7 @@ py_driver:
         .byte "\t\treturn text",10
         .byte "\tdef agent(goal):",10
         .byte "\t\t<py>(3)",10
-        .byte "\t\tsend(1, goal)",10
+        .byte "\t\tprompt(goal)",10
         .byte "\t\tsend(6, '')",10
         .byte "\t\twhile True:",10
         .byte "\t\t\tf = <py>(8)",10
@@ -1383,7 +1393,7 @@ py_driver:
         .byte "\t\t\t\tprint(f[3])",10
         .byte "\t\t\t\tbreak",10
         .byte "\t\t\tif f[1] == 131:",10
-        .byte "\t\t\t\tprint('pythia: card error', ord(f[3][0]))",10
+        .byte "\t\t\t\tprint(cerr(f[3]))",10
         .byte "\t\t\t\tbreak",10
         .byte "\t\t\thandle(f)",10
         .byte "\t\tdone()",10
