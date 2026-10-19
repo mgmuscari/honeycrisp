@@ -1,0 +1,133 @@
+# deck: a cyberdeck UI library on disk
+
+**Status:** DRAFT · **Weight:** design (a new public library API that
+agents build on; no ROM change) · **Test command:** the library's own
+CPython tests, the emulator pins (screen bytes and cycles), the global
+lints; gate.sh at part boundaries.
+
+## Situation
+
+Maddy, 2026-10-19: "for building the cyberdeck os, we should build the
+primitives from the outside as libraries to load from disk, and let the
+agent play legos with window manager bits, routines for buttons, inputs,
+etc." Her calls:
+- **Modes:** both 320 and 640, chosen at start.
+- **Input:** callbacks.
+- **Builder:** a team from this design.
+
+Why:
+- **The agent's window-manager run** (2026-10-19) spent most of its steps
+  on infrastructure: a font, writing files, drawing windows by hand.
+- **The interpreter is now the bottleneck** (the sprite demo: ~12,000
+  cycles of Python per ball against ~2,700 to draw it). Library code
+  written once, profiled, and pushed onto the natives beats code an agent
+  writes in 30-second slices.
+- **ROM is nearly full,** so this is a disk library: updated freely,
+  imported like any package.
+
+What exists to build on:
+- **iigs natives:** `shr`, `palette`, `scb`, `fill`, `rect`, `line`, `blit`,
+  `grab`, `copy`, `text_at` with fonts at any x and height, `font()`,
+  `sprite`/`draw` (compiled, `mask=`), `vbl`, `ticks`, `mouse`.
+- **Python:** `bytearray`, block `peek`/`poke`, `os.listdir`.
+- **Packages:** imported from disk folders (T6a). honeycrisp-disk builds
+  a ProDOS image from a folder, with PYNAMES.
+
+## Proposal
+
+### The package (libs/deck/, built into deck.po)
+
+| Module | What it gives |
+|---|---|
+| `deck.screen` | `start(mode=320, theme=…)`; colour *roles* (bg, fg, accent, dim, warn, ok) mapped per mode; dirty rectangles; clipping helpers |
+| `deck.theme` | named themes (neon, amber, ice); each fills the roles for 320 (16 colours) and 640 (a 4-colour palette per line band) |
+| `deck.font` | faces built from `iigs.font()` (bold, thin, a 12-row display face); `measure(s)` |
+| `deck.wm` | `Window(title, x, y, w, h)`, z-order, focus, drag by title, close box, raise; save-under via grab/blit; `copy` for drags |
+| `deck.widgets` | Label, Button, TextInput, ListView, Menu (dropdown with save-under), ProgressBar, Panel (layout box), Checkbox |
+| `deck.events` | the loop: mouse (`iigs.mouse`), keys (`$C000`), timers `every(ticks, f)` and `after(ticks, f)`, paced by `vbl`; dispatch to the focused window and widget |
+| `deck.cursor` | a compiled-sprite cursor with save-under, drawn last each frame |
+| `deck.app` | `run(root)`: the loop until Esc or `app.quit()`; an app is a few lines |
+
+**An app, as an agent would write it:**
+```python
+import deck
+from deck.widgets import Button, Label, TextInput
+w = deck.Window("UPLINK", 20, 20, 200, 100)
+log = w.add(Label("idle", 4, 4))
+w.add(TextInput(4, 20, 180, on_enter=lambda s: log.set("> " + s)))
+w.add(Button("PING", 4, 40, on_click=lambda: log.set("pong")))
+deck.run(w)
+```
+
+### Both modes
+
+Code names colour *roles*, never colour numbers:
+- **320:** a theme's roles map to entries of palette 0.
+- **640** (4 colours a line): each window band gets a palette, through
+  the SCBs, holding bg, fg, accent and dim. Colour beyond 4 a band comes
+  from per-line palettes.
+
+Widths come in *cells*, the font's width; geometry is in pixels. Layout
+helpers keep x byte-aligned (even in 320, ×4 in 640) wherever `blit`
+needs it.
+
+### Performance targets (measured in the emulator, not estimated)
+
+- A button press redraws only the button, inside one frame.
+- Text input echoes a key inside one frame.
+- Dragging a window holds ≥ 20 updates a second, at the window sizes the
+  demo uses.
+- An idle loop costs ≤ 10% of a frame (sleeps in `vbl`).
+- A menu opens and closes with save-under, and no full redraw.
+
+### How agents learn it
+
+- Every public name has a docstring; `help(deck.Button)` and `dir(deck)`
+  show the API.
+- **A short API card** (≤ 2 KB): a new section of the agent reference,
+  added to the prompt only when a disk holding `deck` is mounted (the
+  DISKS catalog shows it). The card says what each brick is for, with
+  the example above.
+- **The library disk:** the desktop launcher and the web page get a
+  "deck library" option, which mounts deck.po in drive 2.
+
+### How it's tested
+
+- **Logic, in CPython:** a fake `iigs` module (a byte-exact pixel model of
+  the SHR screen, already written for the text_at pins, reused) runs the
+  library's own tests (hit-testing, z-order, dirty rectangles, event
+  dispatch, layout) under CPython, quickly. The same tests run on the
+  machine through the oracle (Threadsnake against CPython).
+- **The machine:** Rust pins boot Palimpsest with deck.po, run scripted
+  input (mouse moves, clicks, keys through the ADB), and check screen
+  bytes and the cycle targets above.
+- **A demo,** examples/deck_demo: three windows (a log, a clock, a
+  form), dragging, a menu, typing. Maddy watches it.
+
+## Consequences
+
+- **A public API** that agents will lean on. Names are chosen once,
+  documented in docstrings, and changed only with a deviation-style note.
+- **No ROM change** is planned. If profiling shows a hot path that no
+  native covers, a native is proposed separately, with its measurement.
+- **Threadsnake's limits apply:** no floats; ints to 31 bits; one file
+  open for writing at a time. The library avoids floats entirely.
+  Anything it needs that Threadsnake lacks is reported as a finding, not
+  worked around silently.
+- **Disk:** deck.po fits a 140K disk, or an 800K one if the fonts grow.
+
+## Units
+
+1. **U1:** the fake-iigs CPython model and the test harness (CPython and
+   on the machine); the disk build (honeycrisp-disk from libs/deck).
+2. **U2:** `deck.screen` and `deck.theme`, both modes: roles, palettes,
+   dirty rectangles, clipping.
+3. **U3:** `deck.font`, `deck.wm` (windows, z-order, focus, drag,
+   save-under) and `deck.cursor`.
+4. **U4:** `deck.events` and `deck.app`: the loop, dispatch, timers, vbl
+   pacing.
+5. **U5:** `deck.widgets`: Label, Button, TextInput, Checkbox, ProgressBar,
+   Panel.
+6. **U6:** ListView and Menu, with save-under.
+7. **U7:** the API card for the reference; the launcher and web
+   library-disk option; the demo; the measured targets table.
