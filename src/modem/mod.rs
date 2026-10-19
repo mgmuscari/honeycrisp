@@ -13,6 +13,8 @@ pub mod pipe;
 pub mod policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tcp;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tls;
 
 use crate::scc::Channel;
 use crate::timing::TICKS_PER_SECOND;
@@ -36,6 +38,9 @@ pub struct Target {
     pub port: u16,
     /// The whole URL, for `Scheme::Ws`; empty otherwise.
     pub url: String,
+    /// Check the server's certificate (a TLS dial). `,0` after the
+    /// number turns it off for this call (CERT_NONE), and the log says so.
+    pub verify: bool,
 }
 
 impl Target {
@@ -45,12 +50,18 @@ impl Target {
     pub fn parse(s: &str) -> Option<Target> {
         let s: String = s.chars().filter(|&c| c != '"' && c != ' ').collect();
         let lower = s.to_ascii_lowercase();
+        if lower.starts_with("tls://") {
+            if let Some(rest) = s.strip_suffix(",0") {
+                let t = Target::parse(rest)?;
+                return Some(Target { verify: false, ..t });
+            }
+        }
         if lower.starts_with("wss://") || lower.starts_with("ws://") {
             let tls = lower.starts_with("wss://");
             let rest = &s[if tls { 6 } else { 5 }..];
             let auth = rest.split('/').next().unwrap_or("");
             let (host, port) = split_port(auth, if tls { 443 } else { 80 })?;
-            return Some(Target { scheme: Scheme::Ws, host, port, url: s });
+            return Some(Target { scheme: Scheme::Ws, host, port, url: s, verify: true });
         }
         let (scheme, rest, default) = if lower.starts_with("tls://") {
             (Scheme::Tls, &s[6..], 443)
@@ -60,14 +71,14 @@ impl Target {
             (Scheme::Tcp, &s[..], 23)
         };
         let (host, port) = split_port(rest, default)?;
-        Some(Target { scheme, host, port, url: String::new() })
+        Some(Target { scheme, host, port, url: String::new(), verify: true })
     }
 
     /// `host:port`, with the scheme when it isn't plain TCP.
     pub fn describe(&self) -> String {
         match self.scheme {
             Scheme::Tcp => format!("{}:{}", self.host, self.port),
-            Scheme::Tls => format!("tls://{}:{}", self.host, self.port),
+            Scheme::Tls => format!("tls://{}:{}{}", self.host, self.port, if self.verify { "" } else { ",0" }),
             Scheme::Ws => self.url.clone(),
         }
     }
@@ -112,6 +123,12 @@ pub trait Transport: Send {
     fn send(&mut self, b: &[u8]);
     fn poll(&mut self) -> Option<Event>;
     fn close(&mut self);
+    /// Upgrade the call in place to TLS with `host` (AT+TLS). It completes
+    /// as `Event::Connected` (secured) or `Event::Failed`. False: this
+    /// transport can't.
+    fn start_tls(&mut self, _host: &str, _verify: bool) -> bool {
+        false
+    }
 }
 
 /// Answers every dial and echoes what it's sent: the transport for tests
@@ -194,6 +211,8 @@ enum State {
     Command,
     /// Waiting for the transport, until the deadline (S7).
     Dialing { deadline: u64 },
+    /// AT+TLS: the call is being upgraded, until the deadline (S7).
+    Securing { deadline: u64 },
     /// Bytes pass through.
     Online,
 }
@@ -396,6 +415,13 @@ impl Modem {
                 self.result(Code::NoAnswer);
             }
         }
+        if let State::Securing { deadline } = self.state {
+            if now >= deadline {
+                self.reason = Some("TLS handshake timed out".into());
+                self.drop_call("TLS timeout");
+                self.result(Code::NoCarrier);
+            }
+        }
         if self.state == State::Online && self.esc == 3 && now.saturating_sub(self.last_tx) >= self.guard() {
             self.esc = 0;
             self.state = State::Command;
@@ -422,7 +448,7 @@ impl Modem {
     fn from_guest(&mut self, b: u8) {
         match self.state {
             State::Online => self.online_byte(b),
-            State::Dialing { .. } => {
+            State::Dialing { .. } | State::Securing { .. } => {
                 // Any key aborts a dial.
                 self.transport.close();
                 self.finish_dial("NO CARRIER: aborted");
@@ -540,6 +566,21 @@ impl Modem {
                     return Ok(None);
                 }
                 'A' => return Err(()), // answering: not in this version (dial-out only)
+                '+' => {
+                    // AT+TLS=host[,0]: upgrade this call in place (,0: no
+                    // certificate check). The rest of the line is its argument.
+                    let rest: String = body[i..].iter().collect();
+                    let arg = rest.strip_prefix("TLS=").or_else(|| rest.strip_prefix("tls=")).ok_or(())?;
+                    let arg: String = arg.chars().filter(|&c| c != '"' && c != ' ').collect();
+                    let (host, verify) = match arg.strip_suffix(",0") { Some(h) => (h.to_string(), false), None => (arg, true) };
+                    if host.is_empty() { return Err(()); }
+                    if !self.connected { return Ok(Some(Code::NoCarrier)); }
+                    if !self.transport.start_tls(&host, verify) { return Err(()); }
+                    if !verify { self.mark_cert_none(); }
+                    let wait = self.cfg.s[7].max(1) as u64 * TICKS_PER_SECOND;
+                    self.state = State::Securing { deadline: self.now + wait };
+                    return Ok(None);
+                }
                 'S' => {
                     let n = num(&mut i).ok_or(())? as usize;
                     if n >= self.cfg.s.len() { return Err(()); }
@@ -593,6 +634,7 @@ impl Modem {
         if self.connected { return Err(()); }
         let Some(target) = Target::parse(number) else { return Err(()) };
         self.log.push(Call { at: self.now, target: target.describe(), cert_none: false, result: String::new(), sent: 0, received: 0, ended: None });
+        if target.scheme == Scheme::Tls && !target.verify { self.mark_cert_none(); }
         if !self.armed {
             let why = format!("disarmed by the host ({})", self.disarmed_why);
             self.finish_dial(&format!("NO CARRIER: {why}"));
@@ -606,6 +648,15 @@ impl Modem {
         self.state = State::Dialing { deadline: self.now + wait };
         self.transport.dial(&target);
         Ok(())
+    }
+
+    /// This call doesn't check the certificate: the log says so.
+    fn mark_cert_none(&mut self) {
+        if let Some(call) = self.log.last_mut() {
+            call.cert_none = true;
+            let note = format!("modem: {}: certificate NOT checked (CERT_NONE, asked for by the guest)", call.target);
+            self.notes.push(note);
+        }
     }
 
     fn finish_dial(&mut self, result: &str) {
@@ -643,10 +694,32 @@ impl Modem {
                     }
                 }
             }
+            (Event::Connected, State::Securing { .. }) => {
+                self.state = State::Online;
+                self.esc = 0;
+                self.last_tx = self.now;
+                if let Some(call) = self.log.last_mut() {
+                    let note = format!("modem: {}: TLS up", call.target);
+                    self.notes.push(note);
+                }
+                self.connect_result();
+            }
+            (Event::Failed(f), State::Securing { .. }) => {
+                let why = match f { Failure::Refused => "refused".to_string(), Failure::Failed(w) => w };
+                self.reason = Some(why.clone());
+                self.drop_call(&format!("TLS: {why}"));
+                self.result(Code::NoCarrier);
+            }
             (Event::Data(d), _) if self.connected => {
                 if let Some(call) = self.log.last_mut() { call.received += d.len() as u64; }
                 let d = if self.cfg.telnet { self.filter_telnet(&d) } else { d };
                 if self.state == State::Online { self.out.extend(d); } else { self.held.extend(d); }
+            }
+            (Event::Closed, State::Securing { .. }) => {
+                self.reason = Some("closed during the TLS handshake".into());
+                self.end_call("remote");
+                self.state = State::Command;
+                self.result(Code::NoCarrier);
             }
             (Event::Closed, _) if self.connected => {
                 self.end_call("remote");
@@ -753,6 +826,9 @@ mod tests {
     #[derive(Default)]
     struct Script {
         on_dial: Vec<Event>,
+        /// What AT+TLS gets: None, the transport can't.
+        on_tls: Option<Vec<Event>>,
+        tls_asked: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
         events: VecDeque<Event>,
         dialled: std::sync::Arc<std::sync::Mutex<Vec<Target>>>,
         sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
@@ -767,6 +843,12 @@ mod tests {
         fn send(&mut self, b: &[u8]) { self.sent.lock().unwrap().extend_from_slice(b); }
         fn poll(&mut self) -> Option<Event> { self.events.pop_front() }
         fn close(&mut self) { self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        fn start_tls(&mut self, host: &str, verify: bool) -> bool {
+            let Some(ev) = self.on_tls.take() else { return false };
+            self.tls_asked.lock().unwrap().push((host.to_string(), verify));
+            self.events.extend(ev);
+            true
+        }
     }
 
     /// The modem on channel A, a guest that reads every byte, and the clock.
@@ -888,11 +970,84 @@ mod tests {
     }
 
     #[test]
+    fn tls_without_verification_is_per_call_and_logged() {
+        let t = Target::parse("tls://example.test:443,0").unwrap();
+        assert!(!t.verify && t.scheme == Scheme::Tls && t.port == 443);
+        assert_eq!(t.describe(), "tls://example.test:443,0");
+        assert!(Target::parse("tls://example.test").unwrap().verify);
+        assert!(Target::parse("example.test:23,0").is_none(), "only a TLS dial has a check to turn off");
+        let mut r = Rig::loopback();
+        r.send("ATE0\r");
+        r.send("ATDT tls://example.test,0\r");
+        assert!(r.m.log()[0].cert_none);
+        assert!(r.m.take_notes().iter().any(|n| n.contains("certificate NOT checked")));
+        r.m.hangup("host");
+        r.send("ATDT tls://example.test\r");
+        assert!(!r.m.log()[1].cert_none, "the next call checks again");
+    }
+
+    #[test]
+    fn upgrade_in_place() {
+        let t = Script { on_dial: vec![Event::Connected], on_tls: Some(vec![Event::Connected, Event::Data(b"secret".to_vec())]), ..Default::default() };
+        let asked = t.tls_asked.clone();
+        let mut r = Rig::new(Box::new(t));
+        r.set_dtr(true);
+        r.send("ATE0&D1\r");
+        r.send("ATDT example.test:443\r");
+        r.take();
+        r.set_dtr(false); // &D1: command mode, the call stays up
+        r.ms(10);
+        assert_eq!(r.take(), "\r\nOK\r\n");
+        r.set_dtr(true);
+        r.send("AT+TLS=example.test\r");
+        let got = r.take();
+        assert!(got.starts_with("\r\nCONNECT") && got.ends_with("secret"), "{got:?}");
+        assert_eq!(*asked.lock().unwrap(), [("example.test".to_string(), true)]);
+        assert!(r.m.take_notes().iter().any(|n| n.ends_with("TLS up")));
+    }
+
+    #[test]
+    fn a_failed_upgrade_hangs_up_with_its_reason() {
+        let t = Script { on_dial: vec![Event::Connected], on_tls: Some(vec![Event::Failed(Failure::Failed("certificate: UnknownIssuer".into()))]), ..Default::default() };
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0\r");
+        r.send("ATDT example.test:443\r");
+        r.ms(1100);
+        r.send("+++");
+        r.ms(1100);
+        r.take();
+        r.send("AT+TLS=example.test,0\r");
+        assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
+        assert!(!r.m.connected() && !r.dcd());
+        assert!(r.m.log()[0].cert_none, "CERT_NONE asked for on the upgrade is logged too");
+        r.send("ATI\r");
+        assert!(r.take().contains("LAST: certificate: UnknownIssuer"));
+    }
+
+    #[test]
+    fn upgrade_needs_a_call_and_a_transport_that_can() {
+        let mut r = Rig::loopback();
+        r.send("ATE0\r");
+        r.take();
+        r.send("AT+TLS=example.test\r");
+        assert_eq!(r.take(), "\r\nNO CARRIER\r\n", "no call");
+        r.send("ATDT example.test:23\r");
+        r.ms(1100);
+        r.send("+++");
+        r.ms(1100);
+        r.take();
+        r.send("AT+TLS=example.test\r");
+        assert_eq!(r.take(), "\r\nERROR\r\n", "the loopback can't");
+        r.send("AT+TLS=\r");
+        assert_eq!(r.take(), "\r\nERROR\r\n");
+    }
+
+    #[test]
     fn target_parsing() {
         let t = |s| Target::parse(s);
-        assert_eq!(t("bbs.example:6400"), Some(Target { scheme: Scheme::Tcp, host: "bbs.example".into(), port: 6400, url: String::new() }));
+        assert_eq!(t("bbs.example:6400"), Some(Target { scheme: Scheme::Tcp, host: "bbs.example".into(), port: 6400, url: String::new(), verify: true }));
         assert_eq!(t("\"bbs.example\"").unwrap().port, 23, "telnet by default");
-        assert_eq!(t("tls://example.test").unwrap(), Target { scheme: Scheme::Tls, host: "example.test".into(), port: 443, url: String::new() });
+        assert_eq!(t("tls://example.test").unwrap(), Target { scheme: Scheme::Tls, host: "example.test".into(), port: 443, url: String::new(), verify: true });
         assert_eq!(t("TLS://Example.test:8443").unwrap().host, "Example.test");
         let w = t("wss://echo.example/ws?x=1").unwrap();
         assert_eq!((w.scheme, w.host.as_str(), w.port), (Scheme::Ws, "echo.example", 443));

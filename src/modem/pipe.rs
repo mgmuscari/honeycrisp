@@ -116,7 +116,7 @@ mod tests {
     use crate::modem::Scheme;
 
     fn t(port: u16) -> Target {
-        Target { scheme: Scheme::Tcp, host: "example.test".into(), port, url: String::new() }
+        Target { scheme: Scheme::Tcp, host: "example.test".into(), port, url: String::new(), verify: true }
     }
 
     #[test]

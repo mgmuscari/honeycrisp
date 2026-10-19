@@ -50,6 +50,10 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     --modem), comma-separated ip[/prefix][:port], e.g.
                     192.168.1.20:6400. Loopback, LAN, link-local and
                     100.64/10 are refused unless listed
+  --modem-pin H=PEM for tls:// calls to host H, trust exactly this certificate
+                    (a self-signed server); repeatable (implies --modem).
+                    ATDT tls://host:port does TLS here, checked against the
+                    usual roots; tls://host:port,0 doesn't check (logged)
   --pythia          plug the Pythia AI card into slot 4
   --agent GOAL      boot ROM 01 to Applesoft and let the agent pursue GOAL
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
@@ -142,6 +146,7 @@ struct Args {
     /// A modem on the modem port, and the private places it may dial.
     modem: bool,
     modem_allow: honeycrisp::modem::policy::Policy,
+    modem_pins: honeycrisp::modem::tls::Pins,
 }
 
 /// The training log's directory: `--agent-log` wins over PYTHIA_LOG_DIR; a
@@ -184,7 +189,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_allow: Default::default() };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_allow: Default::default(), modem_pins: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -204,6 +209,10 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             },
             "--joystick" => a.joystick = true,
             "--modem" => a.modem = true,
+            "--modem-pin" => {
+                a.modem_pins.add_arg(&val()?).map_err(|e| format!("--modem-pin: {e}"))?;
+                a.modem = true;
+            }
             "--modem-allow" => {
                 a.modem_allow = honeycrisp::modem::policy::Policy::parse(&val()?).map_err(|e| format!("--modem-allow: {e}"))?;
                 a.modem = true;
@@ -300,7 +309,8 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         let allowed: Vec<String> = args.modem_allow.allow.iter().map(|a| format!("{a:?}")).collect();
         eprintln!("modem: on the modem port, dial-out only{}", if allowed.is_empty() { String::new() } else { format!("; private destinations allowed: {}", allowed.len()) });
         let tcp = honeycrisp::modem::tcp::Tcp::new(args.modem_allow.clone());
-        m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tcp)));
+        let tls = honeycrisp::modem::tls::Tls::new(tcp, honeycrisp::modem::tls::Trust::new(args.modem_pins.clone()));
+        m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tls)));
     }
     if args.pythia && args.agent.is_none() && !args.agent_debug {
         m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));
@@ -1274,6 +1284,7 @@ mod tests {
         assert!(allow.modem, "an allow list implies the modem");
         assert_eq!(allow.modem_allow.allow.len(), 2);
         assert!(p(&["--modem-allow", "bbs.local:23"]).is_err(), "names aren't allow entries: addresses are");
+        assert!(p(&["--modem-pin", "bbs.example=/nonexistent.pem"]).is_err());
     }
 
     #[test]

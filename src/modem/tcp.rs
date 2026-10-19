@@ -182,7 +182,7 @@ mod tests {
     }
 
     fn local(port: u16) -> Target {
-        Target { scheme: Scheme::Tcp, host: "127.0.0.1".into(), port, url: String::new() }
+        Target { scheme: Scheme::Tcp, host: "127.0.0.1".into(), port, url: String::new(), verify: true }
     }
 
     fn allow(port: u16) -> Policy {
