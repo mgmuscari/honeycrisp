@@ -22,16 +22,22 @@
 ; reader of the keyboard's line, never shares it), as a reset does
 ; (ig_vreset). With capture off nothing is read: $C000 is the program's.
 ;
-; Not KEYIN's type-ahead queue ($03B0, Pythia's keys): its 16 bytes have
-; no room for a mouse edge or the modifiers, and KEYIN and vm_poll own
-; its head. The state is bank $03's (defs.s ev_on .. ev_b, before gll).
+; The keys typed ahead in KEYIN's queue ($03B0: the Pythia agent's) are
+; taken too, so an agent can type into a program's fields; the queue is
+; only a source (its 16 bytes have no room for a mouse edge or the
+; modifiers). show3200(frames=0) waits for a key it finds itself: while
+; capturing, the keyboard's and the queue's are events()' first, so stop
+; the capture (or give frames) around it. The state is bank $03's (defs.s ev_on .. ev_b, before gll).
 ; Bank $FD, runtime (rom.rs the_compile_never_polls); $FE keeps the THUNK.
 ; =====================================================================
 
         LONG ev_events_l, ev_events
 
-; A frame's key (ig_fwork's): while capturing, a key on the strobe but
-; Ctrl-C is queued and the strobe cleared. Its
+; A frame's keys (ig_fwork's): while capturing, a key on the strobe (the
+; strobe cleared), then every key in KEYIN's type-ahead queue (the
+; Pythia agent's typing: mods 0), up to a Ctrl-C, which is left (in the
+; latch, or at the queue's head) for vm_poll; and none of the queue's
+; once a session's card says KILLED (vm_poll drops them: #72, #77). Its
 ; callers' contract (ig_frame's): it never raises, allocates nothing,
 ; touches no direct page, and reads and writes only through long
 ; addresses, so any DBR.
@@ -41,10 +47,10 @@ ev_poll_l:
         beq @x
         M8
         lda f:kbd               ; (one byte: $C001 is a soft switch's neighbour)
-        bpl @x8
+        bpl @q8
         and #$7F
         cmp #3                  ; Ctrl-C: vm_poll's
-        beq @x8
+        beq @q8
         xba
         lda f:$00C025           ; (one byte: $C026 is the ADB micro's data)
         sta f:kbdstrb
@@ -58,7 +64,39 @@ ev_poll_l:
         txy                     ; X: the code, Y: the modifiers
         tax
         lda #EV_KEY
-        bra ev_push
+        jsr ev_push
+        bra @q
+@q8:    M16
+@q:     lda f:py_live           ; KILLED: the queue is vm_poll's to drop
+        beq @qk
+        M8
+        lda f:PY_STATUS         ; (one byte, as vm_poll's)
+        M16
+        lsr a
+        bcs @x
+@qk:    M8
+        lda f:kqhead
+        cmp f:kqtail
+        beq @x8                 ; empty
+        M16
+        and #$00FF
+        tax
+        lda f:kqbuf,x
+        and #$007F
+        cmp #3
+        beq @x
+        pha
+        txa                     ; taken
+        inc a
+        and #$000F
+        M8
+        sta f:kqhead
+        M16
+        plx
+        ldy #$0000
+        lda #EV_KEY
+        jsr ev_push
+        bra @qk
 @x8:    M16
 @x:     rtl
 
@@ -80,13 +118,12 @@ ev_btn_l:
         lda f:ig_my
         tay
         pla
-        bra ev_push
+        jsr ev_push
 @x:     rtl
 
 ; Queue the event A (its kind), X, Y; the ring full, it's dropped and
 ; counted (to $7FFF).
-; Entry A16 I16; exit A16 I16, by rtl (ev_poll_l's and ev_btn_l's). A,
-; X clobbered.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
 ev_push:
         pha
         lda f:ev_n
@@ -98,7 +135,7 @@ ev_push:
         bcs @x
         inc a
         sta f:ev_drop
-@x:     rtl
+@x:     rts
 @room:  inc a
         sta f:ev_n
         phx
@@ -114,7 +151,7 @@ ev_push:
         sta f:ev_b,x
         pla
         sta f:ev_k,x
-        rtl
+        rts
 
 ; ig_untrack's (>>>): capture off.
 ; Entry A16 I16; exit A16 I16. A clobbered.

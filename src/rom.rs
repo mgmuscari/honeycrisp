@@ -3990,6 +3990,15 @@ pea0:   php
             if k == 8 { r.m.sys.adb.key_up(); }
         });
         assert!(o.contains("KeyboardInterrupt"), "{o}");
+        // show3200(frames=0) while capturing: the key is events()', so it
+        // waits on (docs/threadsnake-deviations.md); Ctrl-C ends it
+        let prog = "import iigs\np = bytearray(32000)\nq = bytearray(6400)\niigs.events(True)\nprint('go')\n\
+            iigs.show3200(p, q)\nprint('back')\n";
+        let o = ev_run(&mut r, prog, 300, &mut |r, k| {
+            if k == 20 { r.m.sys.adb.key_down(b'x'); r.m.sys.adb.key_up(); }
+            if k == 90 { r.m.sys.adb.key_down(3); r.m.sys.adb.key_up(); }
+        });
+        assert!(!o.contains("back") && o.contains("KeyboardInterrupt"), "{o}");
         // at >>>: capture is off, a key typed goes to the line
         r.exec("iigs.events(True)", 600).unwrap();
         r.m.sys.adb.key_down(b'7');
@@ -4014,6 +4023,50 @@ pea0:   php
         });
         let want: Vec<String> = (0..32).map(|i| format!("('key', {}, 0)", b'A' + i % 26)).collect();
         assert_eq!(o, format!("[{}, ('dropped', 8)]\n[]\n", want.join(", ")));
+    }
+
+    /// Keys typed ahead are captured too: KEYIN's queue ($03B0, which
+    /// Repl::press and the type-ahead tests write directly) gives a burst
+    /// of 20 (more than its 15) whole and in order, mods 0, among the
+    /// keyboard's; a Ctrl-C there still interrupts. And the app's agent
+    /// keys for a running program (pythia_host::feed_keyboard, the ADB
+    /// latch, --agent-keyboard) arrive whole, each answered as taken.
+    /// (pythia_host::enqueue_key is the Applesoft demo hook's queue, $0380:
+    /// not Threadsnake's.)
+    #[test]
+    fn iigs_events_take_the_agents_typed_keys() {
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        let prog = format!("{EV_SLOW}iigs.events(True)\ngot = []\nprint('go')\n\
+            t = iigs.ticks()\nwhile iigs.ticks() - t < 80:\n    slow()\n    got.extend(iigs.events())\n\
+            print(''.join([chr(e[1]) for e in got if e[0] == 'key']), set([e[2] for e in got]))\n");
+        let room = |r: &crate::threadsnake::Repl| {
+            let f = &r.m.sys.mem.fast;
+            (f[KEYQ_TAIL as usize] as u16 + 1) % KEYQ_LEN != f[KEYQ_HEAD as usize] as u16
+        };
+        let text = b"hello, deck fields!!";
+        let mut sent = 0;
+        let o = ev_run(&mut r, &prog, 400, &mut |r, k| {
+            if k == 3 { r.m.sys.adb.key_down(b'<'); r.m.sys.adb.key_up(); }
+            if (5..40).contains(&k) {
+                while sent < text.len() && room(r) {
+                    r.press(text[sent]);
+                    sent += 1;
+                }
+            }
+            if k == 50 { r.m.sys.adb.key_down(b'>'); r.m.sys.adb.key_up(); }
+        });
+        assert_eq!(o, "<hello, deck fields!!> {0}\n");
+        // the app's agent keys, paced on the latch
+        r.m.agent_keys = Some(b"type me".iter().enumerate().map(|(i, &c)| (i as u16, c)).collect());
+        let o = ev_run(&mut r, &prog, 400, &mut |r, _| crate::pythia_host::feed_keyboard(&mut r.m, 4));
+        assert_eq!(o, "type me {0}\n");
+        assert!(r.m.agent_keys.as_ref().unwrap().is_empty() && r.m.agent_key_inflight.is_none(), "each taken");
+        r.m.agent_keys = None;
+        let prog = format!("{EV_SLOW}iigs.events(True)\nprint('go')\nwhile True:\n    slow()\n");
+        let o = ev_run(&mut r, &prog, 300, &mut |r, k| {
+            if k == 10 { for c in [b'a', 3, b'b'] { r.press(c); } }
+        });
+        assert!(o.contains("KeyboardInterrupt"), "{o}");
     }
 
     /// With capture off (never on, or switched off) $C000 is the
