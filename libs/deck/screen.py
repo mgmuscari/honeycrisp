@@ -38,6 +38,7 @@ MAX_DIRTY = 8
 _layers = []
 _dirty = []
 _repainting = [False]
+_direct = [False]
 # The pointer (deck.cursor's): [shown, x0, y0, w, h, x, y], and its hide.
 _cur = [False, 0, 0, 0, 0, 0, 0]
 _hide = [None]
@@ -206,6 +207,34 @@ def covers(layer):
     return [l.rect for l in _layers[i:]]
 
 
+def free(layer, r):
+    """Whether layer may write rectangle r's bytes directly (by copy):
+    nothing above it meets r. The pointer, if over r, is taken off."""
+    _cursor_off(r)
+    return not _over(layer, r)
+
+
+def begin(layer, r):
+    """Start drawing layer's rectangle r (a widget's redraw): its covers
+    and the pointer are checked once here, not at each draw. True if
+    nothing above meets r: then until end() each draw goes straight to
+    its native (each draw must stay within r)."""
+    cu = _cur
+    if cu[0] and cu[1] < r[0] + r[2] and r[0] < cu[1] + cu[3] and cu[2] < r[1] + r[3] and r[1] < cu[2] + cu[4]:
+        _hide[0]()
+    if _layers and _layers[-1] is layer:
+        _direct[0] = True
+        return True
+    d = not _over(layer, r)
+    _direct[0] = d
+    return d
+
+
+def end():
+    """End begin()'s drawing."""
+    _direct[0] = False
+
+
 def begin_repaint():
     """From here to end_repaint, covered draws are clipped, not skipped."""
     _repainting[0] = True
@@ -273,6 +302,9 @@ def fill(x, y, w, h, c, layer=None):
     desktop's) under the drawing rule."""
     if w <= 0 or h <= 0:
         return
+    if _direct[0]:
+        _fill(x, y, x + w - 1, y + h - 1, c)
+        return
     cu = _cur
     if cu[0] and cu[1] < x + w and x < cu[1] + cu[3] and cu[2] < y + h and y < cu[2] + cu[4]:
         _hide[0]()
@@ -316,6 +348,8 @@ def text_size(s, font=None):
 def text(x, y, s, fg, bg=None, font=None, layer=None):
     """Draw s at (x, y) in fg on bg (None: see-through), in font (None:
     the built-in), as layer's under the drawing rule; x after s."""
+    if _direct[0]:
+        return _text_at(x, y, s, fg, bg, font)
     if '\n' in s:
         w, h = text_size(s, font)
     else:
@@ -337,4 +371,7 @@ def text(x, y, s, fg, bg=None, font=None, layer=None):
 def blit(x, y, w, h, data, key=None, layer=None):
     """blit data's w x h pixels at (x, y) (x and w whole bytes), as
     layer's under the drawing rule."""
+    if _direct[0]:
+        _blit(x, y, w, h, data, key)
+        return
     _clipped(layer, (x, y, w, h), lambda: _blit(x, y, w, h, data, key))

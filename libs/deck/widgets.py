@@ -12,9 +12,13 @@ Keys reach the focused widget (Tab moves the focus, a click gives it).
 
 Label(text, x, y), Button(label, x, y, on_click), TextInput(x, y, w,
 text, on_enter, on_change), Checkbox(label, x, y, checked, on_change),
-ProgressBar(x, y, w, value, max), Panel(x, y, w, h, title).
+ProgressBar(x, y, w, value, max), Panel(x, y, w, h, title),
+ListView(x, y, w, rows, items, on_select), Menu(items, on_pick) (opened
+with open(x, y) anywhere), MenuButton(label, x, y, items, on_pick).
 """
-from deck import screen, wm
+from iigs import copy as iigs_copy, grab as iigs_grab, blit as iigs_blit
+
+from deck import screen, wm, events
 
 IX = wm.INSET_X
 IY = wm.INSET_Y
@@ -163,8 +167,10 @@ def _face(b, face, ink):
     y = r[1] + IY + b.y
     w = b.w
     lab = b.label
+    screen.begin(win, (x, y, w, 12))
     screen.fill(x + 1, y + 1, w - 2, 10, face, win)
     screen.text(x + ((w - (len(lab) << 3)) >> 1), y + 2, lab, ink, None, None, win)
+    screen.end()
 
 
 class TextInput(Widget):
@@ -262,9 +268,11 @@ class TextInput(Widget):
                 y = r[1] + IY + self.y + 1
                 fg = screen.FG
                 bg = screen.BG
+                screen.begin(win, (x, y, 16, 8))
                 screen.text(x, y, ch, fg, bg, None, win)
                 if self.focused:
                     screen.text(x + 8, y, ' ', bg, fg, None, win)
+                screen.end()
                 return True
             self.text = t[:k] + ch + t[k:]
             self.caret = k + 1
@@ -408,3 +416,261 @@ class Panel(Widget):
         screen.frame(x, y + t, self.w, self.h - t, screen.DIM, win)
         if self.title:
             screen.text(x + 6, y, ' ' + self.title + ' ', screen.FG, screen.BG, None, win)
+
+
+ROW = 9  # a list's or menu's row: 8 rows of text and 1 of space
+UP = 11
+DOWN = 10
+ESC = 27
+
+
+class ListView(Widget):
+    """A list of strings, `rows` of them shown, one selected (accent).
+    A click selects (and on_select(i, item) on its release over it);
+    the up and down arrows move the selection, scrolling (by copy, a row
+    at a time), Return calls on_select. x and w are kept to 4 pixels (a
+    whole byte in both modes, for copy)."""
+    focusable = True
+
+    def __init__(self, x, y, w, rows, items=(), on_select=None):
+        Widget.__init__(self, x & ~3, y, (w + 3) & ~3, rows * ROW + 3)
+        self.rows = rows
+        self.items = list(items)
+        self.on_select = on_select
+        self.top = 0
+        self.selected = 0 if self.items else -1
+
+    def set_items(self, items):
+        """Show items instead (the first selected)."""
+        self.items = list(items)
+        self.top = 0
+        self.selected = 0 if self.items else -1
+        self.redraw()
+
+    def paint(self):
+        win = self.win
+        x, y = self.at()
+        screen.frame(x, y, self.w, self.h, screen.DIM, win)
+        screen.fill(x + 1, y + 1, self.w - 2, self.h - 2, screen.BG, win)
+        for r in range(self.rows):
+            self._row(x, y, self.top + r)
+
+    def _row(self, x, y, i):
+        """Draw item i's row (if it is in view)."""
+        r = i - self.top
+        if r < 0 or r >= self.rows:
+            return
+        n = (self.w - 4) >> 3
+        s = self.items[i] if 0 <= i < len(self.items) else ''
+        s = s[:n] + ' ' * (n - len(s[:n]))
+        if i == self.selected:
+            fg, bg = screen.BG, screen.ACCENT
+        else:
+            fg, bg = screen.FG, screen.BG
+        screen.text(x + 2, y + 2 + r * ROW, s, fg, bg, None, self.win)
+
+    def select(self, i):
+        """Select item i (clamped), scrolling it into view."""
+        n = len(self.items)
+        if n == 0:
+            return
+        i = 0 if i < 0 else n - 1 if i >= n else i
+        old = self.selected
+        if i == old:
+            return
+        self.selected = i
+        win = self.win
+        if win is None or not win.shown:
+            return
+        x, y = self.at()
+        top = self.top
+        rows = self.rows
+        if i < top:
+            nt = i
+        elif i >= top + rows:
+            nt = i - rows + 1
+        else:
+            self._row(x, y, old)
+            self._row(x, y, i)
+            return
+        self.top = nt
+        d = nt - top
+        body = (x, y + 2, self.w, rows * ROW)
+        if (d == 1 or d == -1) and screen.free(win, body):
+            # one row: move the others by copy, draw the old and new rows
+            if d == 1:
+                iigs_copy(x, y + 2 + ROW, x + self.w - 1, y + 1 + rows * ROW, 0, -ROW)
+            else:
+                iigs_copy(x, y + 2, x + self.w - 1, y + 1 + (rows - 1) * ROW, 0, ROW)
+            self._row(x, y, old)
+            self._row(x, y, i)
+        else:
+            for r in range(rows):
+                self._row(x, y, nt + r)
+
+    def on_down(self, x, y):
+        r = (y - 2) // ROW
+        if 0 <= r < self.rows:
+            self.select(self.top + r)
+
+    def on_up(self, x, y, inside):
+        if inside and self.on_select is not None and self.selected >= 0:
+            self.on_select(self.selected, self.items[self.selected])
+
+    def on_key(self, code, mods):
+        if code == DOWN:
+            self.select(self.selected + 1)
+        elif code == UP:
+            self.select(self.selected - 1)
+        elif code == RETURN:
+            if self.on_select is not None and self.selected >= 0:
+                self.on_select(self.selected, self.items[self.selected])
+        else:
+            return False
+        return True
+
+
+class Menu(screen.Layer):
+    """A pop-up list of choices: open(x, y) shows it on top of
+    everything, saving what it covers, and takes the mouse and keys
+    until it closes. on_pick(i, item) is called for the item released
+    over (or chosen with the arrows and Return); a press outside, or
+    Esc, closes it with nothing picked. Closing puts back what it
+    covered (repainting there, if something under it changed)."""
+
+    def __init__(self, items, on_pick=None):
+        self.items = list(items)
+        self.on_pick = on_pick
+        w = 8 * max([len(s) for s in self.items] + [1]) + 8
+        screen.Layer.__init__(self, (0, 0, w, ROW * len(self.items) + 3))
+        self.shown = False
+        self.hot = -1
+        self.saved = None
+
+    def open(self, x, y):
+        """Show the menu with its top left at (x, y) (kept on the
+        screen), on top, taking the input."""
+        if self.shown:
+            self.close()
+        w, h = self.rect[2], self.rect[3]
+        x = x if x + w <= screen.W else screen.W - w
+        y = y if y + h <= screen.H else screen.H - h
+        self.place((0 if x < 0 else x, 0 if y < 0 else y, w, h))
+        r = self.rect
+        screen._cursor_off(r)
+        self.saved = iigs_grab(r[0], r[1], r[2], r[3])
+        screen.push(self)
+        self.shown = True
+        self.hot = -1
+        self.paint()
+        events.grab(self)
+
+    def close(self):
+        """Take the menu off, putting back what it covered."""
+        if not self.shown:
+            return
+        r = self.rect
+        screen.pull(self)
+        self.shown = False
+        if events._grab[0] is self:
+            events.release()
+        screen._cursor_off(r)
+        iigs_blit(r[0], r[1], r[2], r[3], self.saved)
+        self.saved = None
+        for l in screen.layers():
+            if l.stale and screen.inter(l.rect, r) is not None:
+                wm.expose(r)
+                break
+
+    def paint(self, within=None):
+        r = self.rect
+        screen.begin(self, r)
+        screen.frame(r[0], r[1], r[2], r[3], screen.DIM, self)
+        screen.fill(r[0] + 1, r[1] + 1, r[2] - 2, 1, screen.BG, self)
+        for i in range(len(self.items)):
+            self._row(i)
+        screen.end()
+
+    def _row(self, i):
+        # a row: its background (the item's 9 rows, the inside's width),
+        # then its text
+        r = self.rect
+        y = r[1] + 2 + i * ROW
+        if i == self.hot:
+            fg = screen.BG
+            screen.fill(r[0] + 1, y, r[2] - 2, ROW, screen.ACCENT, self)
+        else:
+            fg = screen.FG
+            screen.fill(r[0] + 1, y, r[2] - 2, ROW, screen.BG, self)
+        screen.text(r[0] + 2, y, self.items[i], fg, None, None, self)
+
+    def item_at(self, x, y):
+        """The item index at screen (x, y), or -1."""
+        r = self.rect
+        if not (r[0] <= x < r[0] + r[2]):
+            return -1
+        i = (y - r[1] - 2) // ROW
+        return i if 0 <= i < len(self.items) and y >= r[1] + 2 else -1
+
+    def _hot(self, i):
+        if i != self.hot:
+            old = self.hot
+            self.hot = i
+            screen.begin(self, self.rect)
+            if old >= 0:
+                self._row(old)
+            if i >= 0:
+                self._row(i)
+            screen.end()
+
+    def _pick(self, i):
+        self.close()
+        if self.on_pick is not None:
+            self.on_pick(i, self.items[i])
+
+    def on_down(self, x, y):
+        if not screen.contains(self.rect, x, y):
+            self.close()
+        else:
+            self._hot(self.item_at(x, y))
+
+    def on_move(self, x, y):
+        self._hot(self.item_at(x, y))
+
+    def on_up(self, x, y):
+        i = self.item_at(x, y)
+        if i >= 0:
+            self._pick(i)
+
+    def on_key(self, code, mods):
+        n = len(self.items)
+        if code == DOWN:
+            self._hot(0 if self.hot < 0 else (self.hot + 1) % n)
+        elif code == UP:
+            self._hot(n - 1 if self.hot <= 0 else self.hot - 1)
+        elif code == RETURN:
+            if self.hot >= 0:
+                self._pick(self.hot)
+        elif code == ESC:
+            self.close()
+        return True
+
+
+class MenuButton(Button):
+    """A button that opens a Menu of items under itself; on_pick(i, item)
+    as Menu's."""
+
+    def __init__(self, label, x, y, items, on_pick=None, w=None):
+        Button.__init__(self, label, x, y, None, w)
+        self.menu = Menu(items, on_pick)
+
+    def on_down(self, x, y):
+        bx, by = self.at()
+        self.menu.open(bx, by + self.h)
+
+    def on_key(self, code, mods):
+        if code == SPACE or code == RETURN or code == DOWN:
+            bx, by = self.at()
+            self.menu.open(bx, by + self.h)
+            return True
+        return False

@@ -511,12 +511,17 @@ fn deck_profile() {
     let mut flat: std::collections::HashMap<String, u64> = Default::default();
     let mut last: Option<(u32, u64)> = None;
     let mut total = 0;
+    // DECK_PROFILE_COUNT=SYM: also count the times SYM's first
+    // instruction runs (vm_next: bytecodes dispatched)
+    let count_at = std::env::var("DECK_PROFILE_COUNT").ok().map(|n| rom_sym(&n));
+    let mut hits = 0u64;
     let o = r.exec_hook(&format!("exec({body:?})"), 12_000, honeycrisp::threadsnake::EVERY, &mut |m| {
         let t = m.sys.ticks;
+        if count_at == Some((m.cpu.pbr as u32) << 16 | m.cpu.pc as u32) { hits += 1; }
         if let Some((pc, t0)) = last { *flat.entry(name(pc)).or_default() += t - t0; total += t - t0; }
         last = Some(((m.cpu.pbr as u32) << 16 | m.cpu.pc as u32, t));
     }).unwrap();
-    eprintln!("{}total {:.2} frames", o.text, total as f64 / TICKS_A_FRAME as f64);
+    eprintln!("{}total {:.2} frames; {hits} hits", o.text, total as f64 / TICKS_A_FRAME as f64);
     let mut v: Vec<_> = flat.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
     for (k, t) in v.iter().take(std::env::var("DECK_PROFILE_N").ok().and_then(|n| n.parse().ok()).unwrap_or(30)) { eprintln!("{:8.3} f {:5.1}% {k}", *t as f64 / TICKS_A_FRAME as f64, 100.0 * *t as f64 / total as f64); }
@@ -583,4 +588,27 @@ fn deck_u5_press_and_echo_inside_a_frame() {
     let (press, _, echo) = press_click_echo();
     assert!(press <= 1.0, "a press: {press:.2} frames");
     assert!(echo <= 1.0, "an echo: {echo:.2} frames");
+}
+
+/// U6: ListView and Menu (with save-under), through the calls the loop
+/// makes, the screen compared with the machine's.
+#[test]
+fn deck_u6_list_and_menu() {
+    let bad = run_cases(|n| n.starts_with("menu_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// The design's menu target: it opens and closes with save-under and no
+/// full redraw (menu_list pins the screen restored byte for byte); the
+/// cost of each, measured, and a highlight's move.
+#[test]
+fn deck_u6_menu_costs() {
+    let app = "import deck\nfrom deck.widgets import Menu\ndeck.start(320)\nw = deck.Window('W', 10, 10, 200, 120)\nm = Menu(['Open', 'Save as', 'Close', 'Quit'])\n";
+    let open = frames_each(app, "m.open(40, 40)\nm.close()", 10);
+    let hot = frames_each(&format!("{app}m.open(40, 40)\n"), "m.on_move(44, 43)\nm.on_move(44, 52)", 10) / 2.0;
+    eprintln!("a menu's open and close {open:.2} frames; a highlight's move {hot:.2}");
+    // measured 2026-10-18: 12.9 and 4.25 (two rows): Python, mostly
+    // attribute access (mailbox #17 (deck-impl)); pinned against creep
+    assert!(open <= 14.0, "open and close: {open:.2} frames");
+    assert!(hot <= 5.0, "a highlight's move: {hot:.2} frames");
 }

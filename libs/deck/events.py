@@ -15,7 +15,8 @@ Dispatch:
 - a key goes to the focused window's focused child (on_key(code, mods),
   True if taken), then to the handlers of on_key(f), last first; Tab
   moves the focus; Esc, if nothing took it, ends deck.run();
-- a modal grab (a menu) gets every press first: grab(obj) / release().
+- a modal grab (a menu) gets every press, move and key first:
+  grab(obj) / release().
 
 Timers: every(n, f) and after(n, f) call f after n frames (ticks);
 cancel() stops one. A late timer fires once, then keeps its period from
@@ -228,6 +229,9 @@ def _move(x, y):
 
 
 def _key(code, mods):
+    g = _grab[0]
+    if g is not None and hasattr(g, 'on_key') and g.on_key(code, mods):
+        return
     w = wm.focused()
     if w is not None:
         if code == TAB:

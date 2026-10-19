@@ -120,6 +120,11 @@ class Window(screen.Layer):
         stale, until the window is exposed)."""
         if not self.shown:
             return
+        r = self.rect
+        if screen.begin(self, (r[0] + INSET_X + child.x, r[1] + INSET_Y + child.y, child.w, child.h)):
+            child.paint()
+            screen.end()
+            return
         was = self.stale
         self.stale = False
         child.paint()
