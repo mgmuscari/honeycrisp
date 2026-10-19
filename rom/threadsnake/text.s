@@ -47,6 +47,14 @@
         LONG tx_text_l, tx_text
         LONG tx_font_l, tx_font
         LONG gb_grab_l, gb_grab
+        LONG cl_clip_l, cl_clip         ; (iigs.clip, deck #11: the clip's code
+        LONG cl_reset_l, cl_reset       ; and its state are here; iigs.s,
+        LONG cl_bset_l, cl_bset         ; blit.s and sprite.s read the state)
+        LONG cl_cset_l, cl_cset
+        LONG cl_save_l, cl_save
+        LONG cl_fix_l, cl_fix
+        LONG cl_box_l, cl_box
+        LONG cl_in_l, cl_in
 
 ; ---- state ($03:2340-$23FF: after blit.s's, before fill's fe_tab) ------
 tx_av      = $032340        ; text_at's fg, bg and font cells (3 x 4)
@@ -55,7 +63,7 @@ tx_x0      = tx_xl + 4      ; x, 16 bits saturated: each line's start
 tx_y0      = tx_x0 + 2      ; y, 16 bits saturated
 tx_h       = tx_y0 + 2      ; a glyph's rows
 tx_m6      = tx_h + 2       ; 0: 320, 1: 640 (line y's mode)
-tx_wd      = tx_m6 + 2      ; the line's pixels, 320 or 640
+tx_wd      = tx_m6 + 2      ; the clip's right + 1 in the line's mode
 tx_op      = tx_wd + 2      ; nonzero: opaque (bg given)
 tx_fast    = tx_op + 2      ; nonzero: runs of whole cells (h <= 32)
 tx_sh      = tx_fast + 2    ; the bits the pen is into its first byte
@@ -81,7 +89,37 @@ tx_un      = gb_hi + 2      ; nonzero: whole bytes and 8 rows (the unrolled runs
 tx_sc      = tx_un + 2      ; the pixels the pen is into its first byte
 tx_hs      = tx_sc + 2      ; 160 * h: a cell's rows, in bytes
 TX_END     = tx_hs + 2
-        .assert BL_END <= tx_av && TX_END <= fe_tab, "text_at's state, after blit's and before fill's ends"
+        .assert BL_END <= tx_av && TX_END <= cl_x0, "text_at's state, after blit's and before the clip's"
+; the clip (iigs.clip): as given, intersected with the screen, then per
+; mode (a pair of words: 320's, 640's) as the natives use it
+cl_x0      = TX_END         ; its left, in pixels (either mode)
+cl_y0      = cl_x0 + 2      ; its top
+cl_ye      = cl_y0 + 2      ; its bottom + 1 (0: empty)
+cl_on      = cl_ye + 2      ; nonzero: not the whole screen; | CL_XOR: rect's
+CL_XOR     = $8000          ; xor= pending (modules.s xr_args, till its draw:
+                            ; xr_rect, ts_clear_native and cl_put clear it)
+cl_xe      = cl_on + 2      ; per mode: its right + 1 (0: empty)
+cl_b0      = cl_xe + 4      ; its first byte column,
+cl_b1      = cl_b0 + 4      ; and past its last
+cl_w0      = cl_b1 + 4      ; its first whole byte,
+cl_w1      = cl_w0 + 4      ; and past its last
+cl_el      = cl_w1 + 4      ; the bits of byte cl_b0 inside it (0: all)
+cl_er      = cl_el + 4      ; and of byte cl_b1 - 1
+cl_ml      = cl_er + 4      ; a drawing's (cl_eset): its first column's
+cl_mr      = cl_ml + 2      ; bits inside the clip, and its last's (0: all)
+cl_eo      = cl_mr + 2      ; its last column, from its first
+cl_bm      = cl_eo + 2      ; nonzero: either edge cuts a byte
+cl_at      = cl_bm + 2      ; cl_save: the row's first column ($E1),
+cl_sl      = cl_at + 2      ; and its edge bytes as they were
+cl_sr      = cl_sl + 2
+CL_END     = cl_sr + 2
+; rect in a clip (xr_rect)
+xr_k       = CL_END         ; the bytes between a row's ends: bits kept
+xr_c3      = xr_k + 2       ; the colour's byte, 320's
+xr_c6      = xr_c3 + 2      ; and 640's
+XR_END     = xr_c6 + 2
+        .assert XR_END <= fe_tab, "the clip's state and rect's, before fill's ends"
+CL_E1      = $E10000        ; (super hi-res's bank: IG_PIX's)
 TX_TICK    = 100            ; units of work between samples (a unit is
                             ; ~60 cycles to the slow side: a sample every
                             ; ~6,000, well under a blank's 9,900)
@@ -338,7 +376,8 @@ tx_sat: lda m0+2
         lda #$8000
 @y:     rts
 
-; tx_m6, tx_wd: line A's mode (A signed, clamped to the screen).
+; tx_m6, tx_wd: line A's mode (A signed, clamped to the screen), and the
+; clip's right + 1 in it.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 tx_mode:
         bpl @y0
@@ -352,11 +391,11 @@ tx_mode:
         beq @m3
         lda #1
         sta f:tx_m6
-        lda #640
+        lda f:cl_xe+2           ; (the clip's right + 1: iigs.clip)
         sta f:tx_wd
         rts
 @m3:    sta f:tx_m6
-        lda #320
+        lda f:cl_xe
         sta f:tx_wd
         rts
 
@@ -548,6 +587,8 @@ tx_draw:
         beq @one
         lda tx_px
         bmi @one
+        cmp f:cl_x0             ; (left of the clip: byte-wise)
+        bcc @one
         lda f:tx_wd             ; (the cells wholly on: (width - x) / 8)
         sec
         sbc tx_px
@@ -629,31 +670,33 @@ tx_nl:  lda f:tx_x0
 @add:   clc
         adc f:tx_h
         sta tx_py
-; The line at tx_py: tx_vis, tx_full, its rows on the screen (tx_r0 ..
-; tx_r1 - 1) and their first bytes (tx_rb, tx_rb0).
+; The line at tx_py: tx_vis, tx_full, its rows in the clip (tx_r0 ..
+; tx_r1 - 1; iigs.clip's rows, the screen's at most) and their first
+; bytes (tx_rb, tx_rb0).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 tx_line:
         lda #0
         sta f:tx_vis
         sta f:tx_full
         sta f:tx_r0
-        lda tx_py               ; below the bottom (signed): none
+        lda tx_py               ; below the clip's bottom (signed): none
         bmi @top
-        cmp #200
+        cmp f:cl_ye
         bcc @top
         rts
-@top:   clc                     ; y + h <= 0: none
-        adc f:tx_h
+@top:   clc                     ; y + h - 1 above its top: none (y + h
+        adc f:tx_h              ; can't pass 32767: y < 200 here)
         dec a
+        cmp f:cl_y0
         bmi @x
         lda #1
         sta f:tx_vis
-        lda tx_py               ; r0 = max(0, -y)
-        bpl @r0
-        eor #$FFFF
-        inc a
+        lda f:cl_y0             ; r0 = max(0, top - y) (y > top - h:
+        sec                     ; no overflow)
+        sbc tx_py
+        bmi @r0
         sta f:tx_r0
-@r0:    lda #200                ; r1 = min(h, 200 - y)
+@r0:    lda f:cl_ye             ; r1 = min(h, bottom + 1 - y)
         sec
         sbc tx_py
         cmp f:tx_h
@@ -1330,7 +1373,8 @@ tx_e6:  .word $0000, $000C, $0030, $003C, $00C0, $00CC, $00F0, $00FC
 
 ; The cell at the pen, its rows tx_r0 .. tx_r1 - 1 (those on the screen),
 ; a byte at a time: each row's mask shifted into the cell's bytes, the
-; bytes off the screen's sides left out.
+; bytes outside the clip's columns left out, and of a byte its edge cuts
+; only the pixels inside it changed (cl_save, cl_fix).
 ; Entry A16 I16, DBR = $FD; exit A16 I16. A, X, Y clobbered.
 tx_slow:
         lda f:tx_m6             ; the pen's byte column, signed (floor)
@@ -1343,19 +1387,39 @@ tx_slow:
         cmp #$8000
         ror a
 @m3:    sta f:tx_bx
-        bmi @neg                ; tx_jlo = max(0, -bx)
-        lda #0
-        bra @lo
-@neg:   eor #$FFFF
-        inc a
-@lo:    sta tx_jlo
-        lda #160                ; tx_jhi = min(nb, 160 - bx)
+        txa                     ; X: the mode's place in the clip's
+        asl a
+        tax
+        lda f:cl_b0,x           ; tx_jlo = max(0, the clip's first - bx)
         sec
+        sbc f:tx_bx
+        bpl @lo
+        lda #0
+@lo:    sta tx_jlo
+        lda f:cl_b1,x           ; tx_jhi = min(nb, its past-last - bx)
+        sec                     ; (the pen is left of its right: > 0)
         sbc f:tx_bx
         cmp f:tx_nb
         bcc @hi
         lda f:tx_nb
 @hi:    sta tx_jhi
+        lda #0                  ; the cell's edges in the clip's (cl_eset):
+        sta f:cl_bm             ; none unless it has columns
+        txa
+        inc a
+        inc a
+        tay
+        lda tx_jhi
+        sec
+        sbc tx_jlo
+        beq @ne
+        bmi @ne
+        tax
+        lda f:tx_bx
+        clc
+        adc tx_jlo
+        jsr cl_eset
+@ne:
         lda f:tx_rb0
         sta tx_row
         lda #$00E1              ; (its bank: tx_xe shares the word)
@@ -1388,7 +1452,15 @@ tx_slow:
         stz mp+2
 @k:     stz mp+4
         jsr tx_shift
-        lda f:tx_bx             ; Y: the first byte's column, X its place
+        lda f:cl_bm             ; a byte the clip's edge cuts: kept (cl_save)
+        beq @ns
+        lda tx_row
+        clc
+        adc f:tx_bx
+        adc tx_jlo
+        tax
+        jsr cl_save
+@ns:    lda f:tx_bx             ; Y: the first byte's column, X its place
         clc                     ; in the cell
         adc tx_jlo
         tay
@@ -1420,6 +1492,9 @@ tx_slow:
         cpx tx_jhi
         bne @ob
 @nx8:   M16
+        lda f:cl_bm             ; (what of the edge bytes is outside, back)
+        beq @nx
+        jsr cl_fix
 @nx:    lda tx_row              ; the next row
         clc
         adc #160
@@ -1711,6 +1786,398 @@ gb_work:
         bcc @x
         jmp tx_tick
 @x:     rts
+
+; ---- clip() -------------------------------------------------------------
+
+; iigs.clip (deck MAILBOX #11, #L9): a rectangle every drawing native
+; honours as it honours the screen's edge. clip(x0, y0, x1, y1) sets it
+; (inclusive corners, any ints, saturated as a coordinate is, intersected
+; with the screen); clip() and clip(None) set the whole screen. Each
+; returns the clip before it, (x0, y0, x1, y1): the whole screen is (0,
+; 0, 639, 199) (a 320 line's own 320 within it), an empty clip (0, 0, -1,
+; -1). Its x is in the pixels of the mode a drawing packs in: each line's
+; for plot, line, rect, fill and clear (clear fills the clip); line y's
+; for blit, draw and text_at, line y0's for copy, as their x is. copy and
+; blit keep their whole-byte rule; the clip may be at any x, and a byte
+; its edge cuts keeps the pixels outside it (cl_save, cl_fix). copy's clip
+; is where it writes, never where it reads; grab and pixel read the screen
+; whatever the clip. Only super hi-res: HGR's natives never look at it.
+; A reset (ts_init: ig_vreset) and iigs's import (modules.s: a new run's
+; sys.modules imports it afresh) set the whole screen.
+
+; clip(x0, y0, x1, y1), clip(), clip(None).
+; Entry A16 I16 (bi_args, bi_argc), DBR = $FD; exit A16 I16, r0 the clip
+; before (a tuple).
+cl_clip:
+        lda bi_argc
+        beq @all
+        cmp #4
+        beq @four
+        cmp #1
+        bne @n
+        lda [bi_args]           ; clip(None)
+        cmp #C_NONE
+        bne @n
+        ldy #2
+        lda [bi_args],y
+        beq @all
+@n:     ldx #4
+        ldy #4
+        jsl bi_nargs_l
+@four:  ldy #0                  ; the corners into ig_v, every one checked
+@a:     phy                     ; before the clip changes
+        jsr tx_arg
+        jsr tx_int
+        jsr tx_sat
+        ply
+        pha
+        tya
+        lsr a
+        tax
+        pla
+        sta f:ig_v,x
+        iny
+        iny
+        iny
+        iny
+        cpy #16
+        bne @a
+        bra @set
+@all:   jsr cl_whole
+@set:   lda #4                  ; the clip before: a tuple of 4 ints
+        jsl tp_new_l
+        ldy #8
+        lda f:cl_x0
+        jsr cl_int
+        lda f:cl_y0
+        jsr cl_int
+        lda f:cl_xe+2
+        dec a
+        jsr cl_int
+        lda f:cl_ye
+        dec a
+        jsr cl_int
+        lda p0
+        sta r0
+        lda p0+2
+        sta r0+2
+        jmp cl_put
+
+; The int A (signed) into the tuple p0 at Y, Y on past it.
+; Entry A16 I16; exit A16 I16. A clobbered.
+cl_int: pha
+        asl a                   ; (n << 1 | 1: the high word the sign's)
+        ora #$0001
+        sta [p0],y
+        iny
+        iny
+        pla
+        and #$8000
+        beq @p
+        lda #$FFFF
+@p:     sta [p0],y
+        iny
+        iny
+        rts
+
+; ig_v = the whole screen's corners.
+; Entry A16 I16; exit A16 I16. A clobbered.
+cl_whole:
+        lda #$0000
+        sta f:ig_v
+        sta f:ig_v+2
+        lda #639
+        sta f:ig_v+4
+        lda #199
+        sta f:ig_v+6
+        rts
+
+; The clip: the whole screen (ig_v clobbered).
+; Entry A16 I16; exit A16 I16. A clobbered.
+cl_reset:
+        jsr cl_whole
+; The clip from ig_v's corners (x0, y0, x1, y1, signed), intersected with
+; the screen, and the state the natives read (see cl_x0).
+; Entry A16 I16; exit A16 I16. A clobbered (X, Y and the direct page kept:
+; iigs's import calls it).
+cl_put:
+        phx
+        phy
+        lda f:ig_v              ; x0, y0: 0 at least
+        bpl @x0
+        lda #$0000
+@x0:    sta f:cl_x0
+        lda f:ig_v+2
+        bpl @y0
+        lda #$0000
+@y0:    sta f:cl_y0
+        lda f:ig_v+4            ; x1 + 1: 640 at most
+        bmi @x1
+        cmp #640
+        bcc @x1
+        lda #639
+@x1:    inc a
+        sta f:cl_xe+2
+        lda f:ig_v+6            ; y1 + 1: 200 at most
+        bmi @y1
+        cmp #200
+        bcc @y1
+        lda #199
+@y1:    inc a
+        sta f:cl_ye
+        lda f:cl_xe+2           ; empty when x1 < x0 or y1 < y0
+        dec a
+        bmi @e
+        cmp f:cl_x0
+        bcc @e
+        lda f:cl_ye
+        dec a
+        bmi @e
+        cmp f:cl_y0
+        bcs @ne
+@e:     lda #$0000
+        sta f:cl_x0
+        sta f:cl_y0
+        sta f:cl_xe+2
+        sta f:cl_ye
+@ne:    lda f:cl_xe+2           ; 320's right + 1: 320 at most
+        cmp #320
+        bcc @r3
+        lda #320
+@r3:    sta f:cl_xe
+        lda f:cl_x0             ; cl_on: anything but the whole screen
+        ora f:cl_y0
+        bne @on
+        lda f:cl_xe+2
+        eor #640
+        bne @on
+        lda f:cl_ye
+        eor #200
+@on:    sta f:cl_on
+        ldx #2                  ; each mode's (X: 0 320's, 2 640's), with
+@m:     txa                     ; cl_sl a byte's pixels - 1 (1, 3) and
+        inc a                   ; cl_sr X * 2 (the masks' rows)
+        sta f:cl_sl
+        txa
+        asl a
+        sta f:cl_sr
+        lda f:cl_x0             ; the first byte, and the first whole one
+        jsr cl_sh
+        sta f:cl_b0,x
+        lda f:cl_x0
+        clc
+        adc f:cl_sl
+        jsr cl_sh
+        sta f:cl_w0,x
+        lda f:cl_xe,x           ; past the last, and past the last whole one
+        clc
+        adc f:cl_sl
+        jsr cl_sh
+        sta f:cl_b1,x
+        lda f:cl_xe,x
+        jsr cl_sh
+        sta f:cl_w1,x
+        lda f:cl_x0             ; the first byte's bits inside, if not all
+        and f:cl_sl
+        clc
+        adc f:cl_sr
+        tay
+        lda cl_elt,y
+        and #$00FF
+        sta f:cl_el,x
+        lda f:cl_xe,x           ; and the last's
+        and f:cl_sl
+        clc
+        adc f:cl_sr
+        tay
+        lda cl_ert,y
+        and #$00FF
+        sta f:cl_er,x
+        dex
+        dex
+        bpl @m
+        ply
+        plx
+        rts
+
+; A >> 1 (X 0: 320's bytes), >> 2 (X 2: 640's).
+; Entry A16 I16; exit A16 I16.
+cl_sh:  lsr a
+        cpx #0
+        beq @x
+        lsr a
+@x:     rts
+
+; A byte's bits from pixel p to its last (cl_elt) and before pixel p
+; (cl_ert), by p + 4 * the mode (0 320, 1 640); 0 for p = 0: the whole
+; byte, no edge.
+cl_elt: .byte 0, $0F, 0, 0, 0, $3F, $0F, $03
+cl_ert: .byte 0, $F0, 0, 0, 0, $C0, $F0, $FC
+
+; A drawing's edges: its columns from A, X of them (X > 0), in the mode
+; whose shift * 2 is Y (2 320's, 4 640's), against the clip's: cl_ml the
+; bits of its first column inside the clip when the clip's left edge cuts
+; that byte, else 0; cl_mr the same of its last (cl_eo on) and the clip's
+; right edge. One column cut by both: cl_ml their bits, cl_mr 0. cl_bm:
+; nonzero when either is. (The columns are within the clip's: blit,
+; copy and text_at clip them first.)
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_eset:
+        sta f:cl_sl             ; (the first column, a while)
+        txa
+        dec a
+        sta f:cl_eo
+        tyx
+        lda #$0000
+        sta f:cl_ml
+        sta f:cl_mr
+        lda f:cl_sl
+        cmp f:cl_b0-2,x
+        bne @r
+        lda f:cl_el-2,x
+        sta f:cl_ml
+@r:     lda f:cl_sl             ; past the last: first + eo + 1
+        sec
+        adc f:cl_eo
+        cmp f:cl_b1-2,x
+        bne @one
+        lda f:cl_er-2,x
+        sta f:cl_mr
+@one:   lda f:cl_eo             ; one column cut on both sides: one mask
+        bne @bm
+        lda f:cl_mr
+        beq @bm
+        lda f:cl_ml
+        bne @both
+        lda #$00FF
+@both:  and f:cl_mr
+        sta f:cl_ml
+        lda #$0000
+        sta f:cl_mr
+@bm:    lda f:cl_ml
+        ora f:cl_mr
+        sta f:cl_bm
+        rts
+
+; blit's edges (cl_blit): its columns from A, bl_cols of them, in
+; bl_sh's mode.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_bset:
+        pha
+        lda f:bl_sh
+        asl a
+        tay
+        lda f:bl_cols
+        tax
+        pla
+        jmp cl_eset
+
+; copy's (blit.s sc_copy): where it writes, columns t0 + t2 on, m0 of
+; them, in m1's mode (the shift).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_cset:
+        lda m1
+        asl a
+        tay
+        ldx m0
+        lda t0
+        clc
+        adc t2
+        jmp cl_eset
+
+; A row's edge bytes kept, before the row is drawn: X the row's first
+; column (its offset in $E1), cl_ml's byte there and cl_mr's at cl_eo on.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cl_save:
+        txa
+        sta f:cl_at
+        lda f:cl_ml
+        beq @r
+        lda f:CL_E1,x
+        sta f:cl_sl
+@r:     lda f:cl_mr
+        beq @x
+        txa
+        clc
+        adc f:cl_eo
+        tax
+        lda f:CL_E1,x
+        sta f:cl_sr
+@x:     rts
+
+; ...and after it: each edge byte's pixels outside the clip as they were
+; (the byte's bits outside cl_ml from cl_sl; cl_mr's, cl_sr's).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cl_fix:
+        lda f:cl_at
+        tax
+        lda f:cl_ml
+        beq @r
+        M8
+        lda f:CL_E1,x
+        eor f:cl_sl
+        and f:cl_ml
+        eor f:cl_sl
+        sta f:CL_E1,x
+        M16
+@r:     lda f:cl_mr
+        beq @x
+        txa
+        clc
+        adc f:cl_eo
+        tax
+        M8
+        lda f:CL_E1,x
+        eor f:cl_sr
+        and f:cl_mr
+        eor f:cl_sr
+        sta f:CL_E1,x
+        M16
+@x:     rts
+
+; Carry clear when (t1, t1+2) (iigs.s ig_x, ig_y: defined after this
+; file) is in the clip, in line y's mode: iigs.s ig_put's test, with a
+; clip set (the screen's follows it).
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+cl_in:  lda t1+2
+        cmp f:cl_ye
+        bcs @no
+        cmp f:cl_y0
+        bcc @no
+        tax
+        lda f:CL_E1+$9D00,x     ; (its SCB: the mode's place, X)
+        ldx #0
+        bit #$0080
+        beq @m
+        ldx #2
+@m:     lda t1
+        cmp f:cl_xe,x
+        bcs @no
+        cmp f:cl_x0
+        bcc @no
+        clc
+        rts
+@no:    sec
+        rts
+
+; clear(c) with a clip set (iigs.s ig_clear): ig_v = the clip's corners,
+; then c, as fill's arguments.
+; Entry A16 I16; exit A16 I16. A clobbered.
+cl_box:
+        lda f:ig_v
+        sta f:ig_v+8
+        lda f:cl_x0
+        sta f:ig_v
+        lda f:cl_y0
+        sta f:ig_v+2
+        lda f:cl_xe+2
+        dec a
+        sta f:ig_v+4
+        lda f:cl_ye
+        dec a
+        sta f:ig_v+6
+        rts
+
 
 ; ---- messages ------------------------------------------------------------
 ed_txs:     .byte "TypeError: text_at's s must be a str or bytearray, not ",2,0

@@ -1,32 +1,33 @@
 REFERENCE: THREADSNAKE AND PALIMPSEST (what this machine is; trust it over what you know of CPython)
 
-Threadsnake is a subset of Python 3 that runs on the IIgs itself, compiled to bytecode in ROM. CPython 3.13 is
+Threadsnake is a subset of Python 3 running on the IIgs itself, compiled to bytecode in ROM. CPython 3.13 is
 its oracle: what it has behaves as CPython's, except where noted here. import reads NAME.py from slot 6's
 disk (sys, math, string, iigs, os: built in); open() reads, writes ('w') and appends ('a'). A relative path is from
 '/': the 5.25" disk's root, else the first 3.5" disk's; with no disk, a write is OSError [Errno 19].
-A 5.25" open('w') and close cost about 15 s together: build the text first and write it in one call, or save(name, text).
+A 5.25" open('w') plus close costs ~15 s: write the whole text in one call, or save(name, text).
 os.listdir('/') lists a disk; a saved program NAME.py runs by `import NAME` (then call its entry function).
-iigs, the machine's own (not CPython's): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
+iigs (the machine's own): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
 clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
 iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
-iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
+iigs.rect(...) (outline; xor=True: twice undoes), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
 (x, y), clipped; key's colour shows through. iigs.sprite(w, h, data, key=None, mask=None) compiles
 those (mask: nonzero shows); iigs.draw(s, x, y): 3x+ faster. iigs.copy(x0, y0, x1, y1, dx, dy) moves
-that box by (dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames
+that box by (dx, dy); iigs.vbl() waits for vertical blank; iigs.ticks() counts frames
 the VM sees (a builtin over a frame loses some; vbl() pacing is exact).
 iigs.text_at(x, y, s, fg=15, bg=None, font=None): 8x8 text, bg None see-through; returns x after s.
 font: 95 glyphs ' '..'~' of h bytes (bit 7 left), as iigs.font(). iigs.grab(x, y, w, h): the box's
 bytes for blit (save-under).
+iigs.clip(x0, y0, x1, y1): draw only in that box; no args: all; returns the old.
 Animate: redraw only what moves (a blit with a black margin erases its last place). Colour techniques:
 per-line palettes: scb(y, v) bits 0-3 pick one of 16 palettes for line y, so 256 colours on screen;
-palette cycling: rotate entries with one poke to $E19E00 + 32n (16 $0RGB words) to animate, no redraw.
-iigs.show3200(pixels, palettes, frames=0): 3200 colours, 32000 bytes of 320 pixels, 6400 of palettes (16 a line); uses $01:6000-$A00F as scratch.
+palette cycling: rotate entries at $E19E00 + 32n (16 $0RGB words) to animate, no redraw.
+iigs.show3200(pixels, palettes, frames=0): 3200 colours, 32000 bytes of 320 pixels, 6400 of palettes (16 a line); scratch $01:6000-$A00F.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
-iigs.mouse() is (x, y, down) in the SHR mode's pixels. iigs.events(on=None): True queues input each frame
+iigs.mouse(): (x, y, down) in SHR pixels. iigs.events(on=None): True queues input each frame
 (>>> stops; False too); no argument returns and empties it: ('down'|'up', x, y), ('key', code, mods), ('dropped', n).
 iigs.wait(frames) sleeps until an event or frames pass: True if events wait (an idle loop).
-Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one till it ends (60 frames/s).
+Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) blocks till done (60 frames/s).
 Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
 unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,
 triangle, or iigs.wavetable(name, samples): 256 ints 1-255); iigs.stop(v=None),
