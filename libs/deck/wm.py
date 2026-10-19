@@ -12,7 +12,13 @@ under deck.screen's drawing rule. A drag moves the window's bytes with
 iigs.copy and repaints only the strips it uncovers.
 """
 import iigs
-from iigs import copy as _copy, fill as _fill, grab as _grab, blit as _blit
+from iigs import copy as _copy, fill as _fill, grab as _grab, blit as _blit, rect as _rect, vbl as _vbl, text_at as _text_at
+
+# The ROM's clip and xor rect (main 89317cf): with them the outline is an
+# xor rect drawn twice, and an exposure is clipped natively.
+_NATIVE = hasattr(iigs, 'clip')
+SYNC = True        # a drag's outline moves just after vbl() (no tearing)
+_clip = iigs.clip if _NATIVE else None
 
 from deck import screen
 
@@ -155,6 +161,27 @@ class Window(screen.Layer):
         """The border, title bar and (content) the empty content area,
         where they meet within, if given."""
         x, y, w, h = self.rect
+        lay = screen._layers
+        if screen._nclip[0] or within is None and lay and lay[-1] is self:
+            # Nothing covers it (it is on top, or wm.expose holds the
+            # native clip): its natives straight, no per-part checks
+            # (each Python line costs ~1% of a frame; measured, this path
+            # is several frames cheaper for a 180 x 120 window).
+            screen._cursor_off(self.rect)
+            edge = screen.ACCENT if lay[-1] is self else screen.DIM
+            r1 = x + w - 1
+            _rect(x, y, r1, y + h - 1, edge)
+            _fill(x + 1, y + 1, r1 - 1, y + TITLE_H - 1, edge)
+            _fill(x + 1, y + TITLE_H, r1 - 1, y + TITLE_H, edge)
+            if content:
+                _fill(x + 1, y + TITLE_H + 1, r1 - 1, y + h - 2, screen.BG)
+            bg = screen.BG
+            if self.closable:
+                _rect(x + 3, y + 2, x + 9, y + 8, bg)
+            room = (w - 16) >> 3
+            if room > 0:
+                _text_at(x + 14, y + 1, self.title[:room], bg, None, None)
+            return
         top = screen.layers()
         focused = top and top[-1] is self
         edge = screen.ACCENT if focused else screen.DIM
@@ -171,6 +198,9 @@ class Window(screen.Layer):
         # of an exposure's).
         lay = screen._layers
         above = lay[lay.index(self) + 1:] if self in lay else []
+        if screen._nclip[0]:
+            # (the native clip limits every fill to the exposed box)
+            within = None
         for r, c in parts:
             px, py, pw, ph = r
             if within is not None:
@@ -297,7 +327,24 @@ def desktop():
 
 def expose(r):
     """Repaint rectangle r: the desk, then each layer meeting r, bottom to
-    top, each clipped by those above it."""
+    top. With iigs.clip: the clip set to r and each draw straight to its
+    native (painter's order: the layers above paint over the ones below,
+    all inside r); else each clipped in Python by those above it."""
+    if _NATIVE:
+        x, y, w, h = r
+        old = _clip(x, y, x + w - 1, y + h - 1)
+        screen._cursor_off(r)
+        screen._direct[0] = True
+        screen._nclip[0] = True
+        _fill(x, y, x + w - 1, y + h - 1, screen.DESK)
+        for l in screen._layers:
+            lr = l.rect
+            if lr[0] < x + w and x < lr[0] + lr[2] and lr[1] < y + h and y < lr[1] + lr[3]:
+                l.paint(r)
+        screen._nclip[0] = False
+        screen._direct[0] = False
+        _clip(*old)
+        return
     screen.begin_repaint()
     screen.fill(r[0], r[1], r[2], r[3], screen.DESK)
     for l in screen.layers():
@@ -359,6 +406,10 @@ def drag_to(x, y):
     elif ny < 0:
         ny = 0
     if nx != d[6] or ny != d[7]:
+        # erase and redraw together, as the beam leaves the screen, so no
+        # frame shows the outline half moved (the lead's flicker point)
+        if SYNC and _NATIVE:
+            _vbl()
         erase_outline()
         d[6] = nx
         d[7] = ny
@@ -376,7 +427,8 @@ def drag_end():
 
 
 def draw_outline():
-    """Draw the drag's outline (its four edges' bytes saved first)."""
+    """Draw the drag's outline: an xor rect (drawn again, it is gone),
+    or, without the ROM's xor, four fills with their bytes saved."""
     d = _drag[0]
     if d is None or _ol[0] is not None:
         return
@@ -384,6 +436,11 @@ def draw_outline():
     y = d[7]
     w = d[8]
     h = d[9]
+    if _NATIVE:
+        screen._cursor_off((x, y, w, h))
+        _rect(x, y, x + w - 1, y + h - 1, screen.FG, True)
+        _ol[0] = (x, y, w, h)
+        return
     b = screen.PPB
     screen._cursor_off((x, y, w, h))
     _ol[0] = (x, y, w, h, _grab(x, y, w, 1), _grab(x, y + h - 1, w, 1),
@@ -401,8 +458,12 @@ def erase_outline():
     if o is None:
         return
     x, y, w, h = o[0], o[1], o[2], o[3]
-    b = screen.PPB
     screen._cursor_off((x, y, w, h))
+    if _NATIVE:
+        _rect(x, y, x + w - 1, y + h - 1, screen.FG, True)
+        _ol[0] = None
+        return
+    b = screen.PPB
     _blit(x, y, w, 1, o[4])
     _blit(x, y + h - 1, w, 1, o[5])
     _blit(x, y + 1, b, h - 2, o[6])

@@ -39,6 +39,7 @@ _layers = []
 _dirty = []
 _repainting = [False]
 _direct = [False]
+_nclip = [False]   # wm.expose holds the native clip: draw straight
 # The pointer (deck.cursor's): [shown, x0, y0, w, h, x, y], and its hide.
 _cur = [False, 0, 0, 0, 0, 0, 0]
 _hide = [None]
@@ -219,6 +220,8 @@ def begin(layer, r):
     and the pointer are checked once here, not at each draw. True if
     nothing above meets r: then until end() each draw goes straight to
     its native (each draw must stay within r)."""
+    if _nclip[0]:
+        return True    # (inside wm.expose: the native clip holds)
     cu = _cur
     if cu[0] and cu[1] < r[0] + r[2] and r[0] < cu[1] + cu[3] and cu[2] < r[1] + r[3] and r[1] < cu[2] + cu[4]:
         _hide[0]()
@@ -232,7 +235,8 @@ def begin(layer, r):
 
 def end():
     """End begin()'s drawing."""
-    _direct[0] = False
+    if not _nclip[0]:
+        _direct[0] = False
 
 
 def begin_repaint():

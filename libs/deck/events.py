@@ -43,6 +43,7 @@ _sleep = iigs.wait if _wait[0] else None
 _idle = [0]        # frames since anything happened
 IDLE_AFTER = 30    # frames of quiet before the loop sleeps longer
 IDLE_WAIT = 4      # then it sleeps this many frames at a time
+DRAG_POINTER = True  # the pointer shown during a window's drag
 _btn = [False]
 _last = [-1, -1]
 _press = [None]        # the child pressed, or ('close', window)
@@ -328,7 +329,7 @@ def _work(m, evs):
             _fire(now)
     # the pointer last: shown again if a move or a draw under it took it
     # off (deck.screen hides it for a draw it overlaps)
-    if not screen._cur[0] and _running[0] and _sprites:
+    if not screen._cur[0] and _running[0] and _sprites and (DRAG_POINTER or wm._drag[0] is None):
         cursor.show(_last[0], _last[1])
 
 

@@ -383,13 +383,20 @@ fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
     assert!(share <= 0.10, "idle loop {:.1}% of a frame", 100.0 * share);
 }
 
+thread_local! {
+    /// drag_rate's last release, end to end, in frames.
+    static END_TO_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A deck app whose window `w` (W x H) is dragged by its title through
 /// the ADB for 120 frames, the pointer moving (dx, dy) a frame: the
-/// outline's moves a second, counted by the app in ticks, and the frames
-/// the release took (the window's one move).
+/// outline's moves a second, counted by the app in ticks, and the
+/// release end to end: from the button's up to the screen's last change.
 fn drag_rate(w: i32, h: i32, dx: i32, dy: i32, lower: bool) -> (f64, u64) {
+    let tweak = std::env::var("DECK_DRAG_TWEAK").unwrap_or_default().replace(';', "\n");
     let src = format!("import deck, iigs
-from deck import wm
+from deck import wm, events
+{tweak}
 deck.start(320)
 {}w = deck.Window('DRAG', 20, 20, {w}, {h})
 n = [0, 0, 0]
@@ -431,7 +438,20 @@ print(n[0], n[2] - n[1], rel[0])
         y += dy;
         point(&mut r, x, y, true, 1);
     }
-    point(&mut r, x, y, false, 10);
+    // the release, end to end (the verifier's meter, #13): from the
+    // button's up to the screen's last change (SHR bytes hashed a frame)
+    r.m.mouse_to(honeycrisp::video::BORDER_X as i32 + 2 * x, honeycrisp::video::BORDER_Y as i32 + y, false);
+    let shr = |r: &Repl| r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+    let mut prev = shr(&r);
+    let mut last_change = 0;
+    for f in 1..=60 {
+        r.frames(1);
+        let now = shr(&r);
+        if now != prev { last_change = f; }
+        prev = now;
+    }
+    eprintln!("the release, button up to the last change: {last_change} frames");
+    END_TO_END.with(|e| e.set(last_change));
     key(&mut r, 27, 30);
     let out = until_prompt(&mut r, tx0, 600).replace('\r', "");
     let last = out.lines().filter(|l| !l.is_empty() && *l != "ready" && !l.starts_with(">>>")).last().unwrap_or("").to_string();
@@ -439,33 +459,41 @@ print(n[0], n[2] - n[1], rel[0])
     assert_eq!(v.len(), 3, "{out}");
     assert!(v[0] >= 10, "the outline hardly moved: {out}");
     let rate = (v[0] - 1) as f64 * 60.0 / v[1] as f64;
-    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: the outline {} moves in {} frames: {rate:.1} a second; the release {} frames", if lower { " across a lower window" } else { "" }, v[0], v[1], v[2]);
-    (rate, v[2])
+    let e2e = END_TO_END.with(|e| e.get());
+    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: the outline {} moves in {} frames: {rate:.1} a second; the release {} frames in the app, {e2e} end to end", if lower { " across a lower window" } else { "" }, v[0], v[1], v[2]);
+    (rate, e2e)
 }
 
-/// The outline drag as it stands (lead #L10), pinned against creeping
-/// back: a 120 x 64 window over the bare desk, dragged through the ADB.
-/// Measured 2026-10-18 with save-under edges: the outline 9.1 a second,
-/// the release 5 frames (mailbox #14 (deck-impl)).
+/// The outline drag as it stands (lead #L10), with iigs.clip and the xor
+/// rect (main 89317cf), pinned against creeping back. Measured
+/// 2026-10-19 through the ADB, 320: the outline 14.9 a second at any
+/// size (the pointer shown: its hide and show are ~0.9 frames a step;
+/// hidden, 19.8); the release, button up to the screen's last change, 9
+/// frames at 120 x 64 on the bare desk, 15 across a lower window (was
+/// 37 before the native clip).
 #[test]
 fn deck_drag_rate_is_pinned() {
     let (rate, release) = drag_rate(120, 64, 2, 1, false);
-    assert!(rate >= 8.5, "{rate:.1} a second");
-    assert!(release <= 6, "the release took {release} frames");
+    assert!(rate >= 14.5, "{rate:.1} a second");
+    assert!(release <= 10, "the release: {release} frames");
+    let (rate, release) = drag_rate(120, 64, 2, 1, true);
+    assert!(rate >= 14.5, "across a window: {rate:.1} a second");
+    assert!(release <= 16, "the release across a window: {release} frames");
 }
 
-/// #L10's targets: the outline follows at 20 a second or more, any size;
-/// a 120 x 64 release within 3 frames. Not met with save-under edges (a
-/// 1-byte column costs a grab row and a blit row per pixel row, and the
-/// pointer's hide and show ~0.9 frames a step); needs a native XOR
-/// outline (mailbox #13, #14 (deck-impl)).
+/// #L10's targets: the outline follows at 20 a second or more; a release
+/// across a lower window within 12 frames, end to end. Not met (14.9 and
+/// 15): the pointer's hide and show each step (19.8 a second with it
+/// hidden during a drag: a product call, asked), and the release's copy,
+/// desk fill and the lower window's chrome natives at its full size
+/// (mailbox #21 (deck-impl)).
 #[test]
-#[ignore = "needs a native XOR outline (mailbox #13, #14 (deck-impl))"]
+#[ignore = "the pointer's cost during a drag; the release's natives (mailbox #21 (deck-impl))"]
 fn deck_drag_holds_20_updates_a_second() {
-    let (rate, release) = drag_rate(120, 64, 2, 1, false);
-    assert!(rate >= 20.0 && release <= 3, "120x64: {rate:.1} a second, release {release} frames");
-    let (rate, _) = drag_rate(300, 180, 2, 1, false);
-    assert!(rate >= 20.0, "300x180: {rate:.1} a second");
+    let (rate, _) = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 20.0, "120x64: {rate:.1} a second");
+    let (rate, release) = drag_rate(120, 64, 2, 1, true);
+    assert!(rate >= 20.0 && release <= 12, "across a window: {rate:.1} a second, release {release} frames");
 }
 
 /// A probe (not a pin): the drag rate at several window sizes.
@@ -753,4 +781,14 @@ fn deck_a_second_import_is_instant_at_the_prompt() {
     let n = m;
     eprintln!("a second import under run(): {n} frames");
     assert!(n <= 240, "under run(): {n} frames");
+}
+
+/// A probe for development (not a pin): DECK_RUN=FILE runs FILE on the
+/// machine with deck's disk and prints what it printed.
+#[test]
+#[ignore]
+fn deck_run() {
+    let Ok(f) = std::env::var("DECK_RUN") else { return };
+    let (out, _) = machine(&std::fs::read_to_string(f).unwrap(), &deck_disk(), 20_000).unwrap();
+    eprintln!("{out}");
 }
