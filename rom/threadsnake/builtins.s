@@ -62,6 +62,7 @@ bi_table:
         .word bi_show3200 & $FFFF       ; (graphics U9: show3200.s)
         .word bi_listdir & $FFFF        ; (os.listdir: modules.s)
         .word bi_text_at & $FFFF, bi_font & $FFFF, bi_grab & $FFFF ; (text.s)
+        .word bi_clip & $FFFF           ; (iigs.clip: text.s)
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -101,6 +102,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 1                 ; <show3200> (frames=)
         .byte 0                 ; <listdir>
         .byte 1, 0, 0           ; <text_at> (fg=, bg=, font=), <font>, <grab>
+        .byte 0                 ; <clip>
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -1131,6 +1133,7 @@ is_types:
         .byte 0                 ; <show3200>
         .byte 0                 ; <listdir>
         .byte 0, 0, 0           ; <text_at>, <font>, <grab>
+        .byte 0                 ; <clip>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

@@ -3108,6 +3108,7 @@ bi_compmod:
         lda f:ig_mon
         ora #IGM_MOUSE
         sta f:ig_mon
+        jsl cl_reset_l          ; (and no clip: a new run imports it afresh)
         lda #3
 @bin:   asl a                   ; a built-in's: its number (<bisrc>), its
         tax                     ; source in $FF compiled as the driver's
@@ -3263,6 +3264,7 @@ ig_textmode:
         THUNK bi_text_at, tx_text_l     ; (text.s)
         THUNK bi_font, tx_font_l
         THUNK bi_grab, gb_grab_l
+        THUNK bi_clip, cl_clip_l        ; (iigs.clip: text.s)
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l

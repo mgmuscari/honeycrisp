@@ -18,6 +18,8 @@ the VM sees (a builtin over a frame loses some; vbl() pacing is exact).
 iigs.text_at(x, y, s, fg=15, bg=None, font=None): 8x8 text, bg None see-through; returns x after s.
 font: 95 glyphs ' '..'~' of h bytes (bit 7 left), as iigs.font(). iigs.grab(x, y, w, h): the box's
 bytes for blit (save-under).
+iigs.clip(x0, y0, x1, y1): drawing after it changes only that box (corners inclusive); with no arguments
+the whole screen; each returns the clip before, a tuple to pass back.
 Animate: redraw only what moves (a blit with a black margin erases its last place). Colour techniques:
 per-line palettes: scb(y, v) bits 0-3 pick one of 16 palettes for line y, so 256 colours on screen;
 palette cycling: rotate entries with one poke to $E19E00 + 32n (16 $0RGB words) to animate, no redraw.

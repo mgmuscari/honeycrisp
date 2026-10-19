@@ -100,6 +100,7 @@ bm_iigs:
         .byte "text_at = <text_at>",10
         .byte "font = <font>",10
         .byte "grab = <grab>",10
+        .byte "clip = <clip>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
@@ -1373,6 +1374,7 @@ ig_vreset:
         sta f:ig_my
         sta f:ig_mb
         sta f:ig_mdx
+        jsl cl_reset_l          ; (and no clip: iigs.clip)
         rts
 
 ; Every report waiting, into the pointer.
@@ -2608,7 +2610,9 @@ ig_scb:
         rts
 
 ; clear(c): ig_v = c (0-15). Carry set, nothing written, when c > 3 and
-; a line is in 640; else each line filled with c in its own mode.
+; a line is in 640 (any line: the clip doesn't change what's refused);
+; else each line filled with c in its own mode, or with a clip set, the
+; clip filled, as fill's.
 ; Entry A16 I16; exit A16 I16. A, X, Y, m1, mp clobbered.
 ig_clear:
         lda f:ig_v
@@ -2623,8 +2627,12 @@ ig_clear:
 @n:     inx
         cpx #200
         bne @chk
-@fits:
-        lda f:ig_v              ; m1: 320's byte pair, m1+2 640's
+@fits:  lda f:cl_on             ; a clip: fill it (iigs.clip)
+        beq @all
+        jsl cl_box_l
+        jsr ig_args4
+        jmp ig_fgo
+@all:   lda f:ig_v              ; m1: 320's byte pair, m1+2 640's
         and #$0003
         tax
         lda ig_x640,x
@@ -2741,9 +2749,17 @@ ig_ccheck:
 @bad:   sec
         rts
 
-; Plot (ig_x, ig_y) in ig_cc (ig_prep's forms), if it is on the screen.
+; Plot (ig_x, ig_y) in ig_cc (ig_prep's forms), if it is in the clip
+; (iigs.clip: text.s cl_in, when one is set) and on the screen (ig_puts:
+; ig_bres's own, with none set).
 ; Entry A16 I16; exit A16 I16. A, X, Y, ig_row clobbered.
 ig_put:
+        lda f:cl_on
+        beq ig_puts
+        jsl cl_in_l
+        bcc ig_puts
+        rts
+ig_puts:
         lda ig_y
         cmp #200
         bcs @x                  ; (a negative y too)
@@ -2896,13 +2912,16 @@ ig_pixel:
 ; the same steps). Carry set: refused (ig_ccheck), nothing drawn.
 ; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
 ig_line:
-        lda #$0000              ; (SHR's dots)
-        sta f:ig_hg
+        lda f:cl_on             ; (SHR's dots: 2 in a clip, iigs.clip)
+        beq @h
+        lda #2
+@h:     sta f:ig_hg
         jsr ig_args4            ; (ig_x, ig_y, ig_x1, ig_y1; the colour; the lines)
         jsr ig_ccheck
         bcc ig_bres
         rts
-; From ig_x, ig_y to ig_x1, ig_y1 in ig_cc: SHR's points, or HGR's (ig_hg).
+; From ig_x, ig_y to ig_x1, ig_y1 in ig_cc: SHR's points, or HGR's (ig_hg:
+; 0 SHR's, 1 HGR's, 2 SHR's in a clip).
 ig_bres:
         ldx #$0001              ; dx = |x1 - x0|, sx
         lda ig_x1
@@ -2936,11 +2955,9 @@ ig_bres:
         lda #31
         sta f:ig_tk
         jsr ig_dtick
-@dot:   lda f:ig_hg              ; (HGR's line: its own dots, U4)
-        bne @hdot
-        jsr ig_put
-        bra @at
-@hdot:  jsr ig_hput
+@dot:   lda f:ig_hg              ; (HGR's line: its own dots, U4; 2: SHR's
+        bne @odd                ; in a clip; both after the loop)
+        jsr ig_puts
 @at:    lda ig_x
         cmp ig_x1
         bne @more
@@ -2978,6 +2995,12 @@ ig_bres:
         adc ig_sy
         sta ig_y
         bra @step
+@odd:   cmp #2
+        bne @hg
+        jsr ig_put
+        bra @at
+@hg:    jsr ig_hput
+        bra @at
 @done:
         clc
         rts
@@ -3034,17 +3057,19 @@ fe_tab     = $032400            ; (graphics' region, after blit.s's state)
 ig_fill:
         jsr ig_args4
         jsr ig_ccheck
-        bcc @go
+        bcc ig_fgo
         rts
-@go:
+ig_fgo:                         ; (clear's, with a clip: checked already)
         jsr ig_order
         lda ig_x                ; (the span's own ends: mp is the colour)
         sta ig_dx
         lda ig_x1
         sta ig_sx
-        lda ig_y
-        bpl @y0
-        lda #$0000
+        lda ig_y                ; (from the clip's top: iigs.clip)
+        bmi @y00
+        cmp f:cl_y0
+        bcs @y0
+@y00:   lda f:cl_y0
 @y0:    sta ig_y
         lda ig_dx               ; ig_dy: a row's work, 2 + its width on
         bpl @d0                 ; the screen (0 .. 639) / 64 (ig_tk's
@@ -3090,7 +3115,7 @@ ig_fill:
         lda f:ig_tk             ; (ig_x1: the tick's countdown, here)
         sta ig_x1
 @row:   lda ig_y
-        cmp #200
+        cmp f:cl_ye
         bcs @fin
         cmp ig_y1
         beq @one
@@ -3212,15 +3237,19 @@ FE_OK      = 14
 ig_fshape:
         phx
         cpx #$0000              ; ig_e2: pixels a byte - 1; Y: the last
-        bne @k640               ; pixel; ig_err: the colour's byte
+        bne @k640               ; pixel (the clip's); ig_err: the colour's byte
         lda #1
         sta ig_e2
-        ldy #319
+        lda f:cl_xe
+        dec a
+        tay
         lda mp+6
         bra @k
 @k640:  lda #3
         sta ig_e2
-        ldy #639
+        lda f:cl_xe+2
+        dec a
+        tay
         lda mp+7
 @k:     and #$00FF
         sta ig_err
@@ -3232,9 +3261,11 @@ ig_fshape:
         bmi @l
         lda ig_sx
 @l:     sta t0+2
-        lda ig_dx               ; t0 = first = max(dx, 0)
-        bpl @f
-        lda #$0000
+        lda ig_dx               ; t0 = first = max(dx, the clip's left)
+        bmi @f0
+        cmp f:cl_x0
+        bcs @f
+@f0:    lda f:cl_x0
 @f:     sta t0
         lda #$FFFF              ; nothing yet
         sta f:fe_tab,x
@@ -3352,15 +3383,19 @@ ig_fkv: pha
         rts
 
 ; rect(x0, y0, x1, y1, c): the outline, corners inclusive, clipped.
-; Carry set: refused, nothing drawn.
+; Carry set: refused, nothing drawn. With a clip set, text.s's (xr_rect).
 ; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
 ig_rect:
         jsr ig_args4
         jsr ig_ccheck
         bcc @go
         rts
-@go:
-        jsr ig_order
+@go:    lda f:cl_on             ; (a clip set: text.s's rect, iigs.clip)
+        beq @own
+        jsl xr_rect_l
+        clc
+        rts
+@own:   jsr ig_order
         lda ig_x
         sta ig_dx
         lda ig_x1
@@ -3383,10 +3418,10 @@ ig_rect:
         bpl @done
         lda ig_dx
         sta ig_x
-        jsr ig_put
+        jsr ig_puts
         lda ig_sx
         sta ig_x
-        jsr ig_put
+        jsr ig_puts
         bra @side
 @done:
         clc
@@ -3394,7 +3429,8 @@ ig_rect:
 
 ; The span ig_dx .. ig_sx (ig_dx <= ig_sx) of line ig_y in ig_cc,
 ; clipped to the line's mode: its ragged ends a pixel at a time, the
-; bytes between at once (ig_bytes). Nothing off the screen.
+; bytes between at once (ig_bytes). Nothing off the screen. (rect's own,
+; with no clip set: with one, text.s xr_rect draws rect.)
 ; Entry A16 I16; exit A16 I16. A, X, Y, ig_x, ig_x1, ig_sy, ig_e2, ig_fw,
 ; ig_row clobbered.
 ig_span:
@@ -3430,7 +3466,7 @@ ig_span:
         lda ig_x                ; 320: an odd first pixel alone,
         lsr a
         bcc @e
-        jsr ig_put
+        jsr ig_puts
         inc ig_x
         lda ig_x
         cmp ig_x1
@@ -3443,7 +3479,7 @@ ig_span:
         pha
         lda ig_x1
         sta ig_x
-        jsr ig_put
+        jsr ig_puts
         pla
         sta ig_x
         dec ig_x1
@@ -3457,7 +3493,7 @@ ig_span:
 @l640:  lda ig_x                ; 640: pixels to a byte's first,
         bit #$0003
         beq @f4
-        jsr ig_put
+        jsr ig_puts
         inc ig_x
         lda ig_x
         cmp ig_x1
@@ -3472,7 +3508,7 @@ ig_span:
         pha
         lda ig_x1
         sta ig_x
-        jsr ig_put
+        jsr ig_puts
         pla
         sta ig_x
         dec ig_x1
