@@ -981,3 +981,48 @@ fn deck_the_stripped_library_behaves_as_the_source() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
+
+/// The drag outline doesn't flicker, judged on the picture: over 120
+/// frames of motion through the ADB, the frames the machine shows with
+/// the outline missing. The pointer is off (its arrow is in the outline's
+/// colour); the window's chrome has none of it, so the outline is the
+/// only FG-coloured thing on the screen: a frame with fewer than half the
+/// FG pixels of the motion's typical (median) frame is a frame without
+/// it. Returns (frames without it, motion frames).
+fn outline_gaps(w: i32, h: i32) -> (u64, u64) {
+    let src = format!("import deck\ndeck.start(320, 'neon', pointer=False)\nw = deck.Window('DRAG', 20, 20, {w}, {h})\ndeck.after(1, lambda: print('ready'))\ndeck.run()\n");
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains("ready") { break; }
+        r.frames(1);
+    }
+    point(&mut r, 60, 24, false, 60);
+    point(&mut r, 60, 24, true, 10);
+    let fg = honeycrisp::video::rgb12(0x0FD);
+    let (mut x, mut y) = (60, 24);
+    let mut counts = Vec::new();
+    for _ in 0..120 {
+        x += 2;
+        y += 1;
+        point(&mut r, x, y, true, 1);
+        counts.push(r.m.sys.fb.iter().filter(|&&p| p == fg).count());
+    }
+    point(&mut r, x, y, false, 20);
+    key(&mut r, 27, 30);
+    let mut sorted = counts.clone();
+    sorted.sort();
+    let typical = sorted[sorted.len() / 2];
+    assert!(typical > 0, "no outline seen at all");
+    let gaps = counts.iter().filter(|&&c| c * 2 < typical).count() as u64;
+    eprintln!("outline {w}x{h}: {gaps} of 120 motion frames shown without it (FG pixels a frame, median {typical})");
+    (gaps, 120)
+}
+
+#[test]
+fn deck_the_drag_outline_doesnt_flicker() {
+    for (w, h) in [(120, 64), (200, 100)] {
+        let (gaps, frames) = outline_gaps(w, h);
+        assert!(gaps <= 3, "{w}x{h}: {gaps} of {frames} frames shown without the outline");
+    }
+}
