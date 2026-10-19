@@ -1,5 +1,4 @@
 # U3: dragging left and up or down at once (copy with dx < 0 and dy != 0).
-# expected-fail: the ROM's copy moves it a byte short; fixed on fix/iigs-copy-left-diagonal (4b0443c), not yet merged
 from deck import screen, wm
 screen.start(320, 'neon')
 wm.desktop()

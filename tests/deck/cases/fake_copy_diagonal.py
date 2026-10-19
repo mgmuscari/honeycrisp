@@ -1,6 +1,5 @@
 # U1 (lead #L3): copy moves a box left and up or down at once by exactly
 # (dx, dy), as it does right and up or down.
-# expected-fail: the ROM moves it a byte short; fixed on fix/iigs-copy-left-diagonal (4b0443c), not yet merged
 import iigs
 iigs.shr(320)
 poke(0xE12000, bytearray(range(7, 167)) * 200)
