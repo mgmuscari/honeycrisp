@@ -102,6 +102,16 @@ spans, so over such work ticks() runs slow. A loop paced by `iigs.vbl()`
 is counted exactly. A VBL-interrupt counter would close the gap; it is
 not built.
 
+## iigs.events() owns the keyboard while it captures
+
+`iigs.events(True)` (no CPython counterpart) takes every key once a
+frame: the keyboard's ($C000, its strobe cleared) and the keys typed
+ahead in KEYIN's queue (an agent's, with modifiers 0). Ctrl-C is never
+taken. So while capturing, a program peeking $C000 sees no key, and
+`iigs.show3200(..., frames=0)`, which waits "until a key", waits on:
+events() has the key. Stop the capture around it (`iigs.events(False)`)
+or give it frames. `>>>` ends the capture.
+
 ## Sets of strs, tuples and frozensets iterate in another order
 
 Ints hash as CPython's (`hash(n) == n`, `hash(-1) == -2`), so a set of ints
