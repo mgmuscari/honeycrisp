@@ -949,7 +949,7 @@ mod tests {
             // dn_binret's: __contains__'s answer, the != made from __eq__'s
             ("truth", "NOPL result truth", &["op_return"]),
             // zip(strict=), splitlines()
-            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines", "bi_shr", "bi_play"]),
+            ("truth", "NOPL argument truth", &["bxv_zip", "sxv_splitlines", "bi_shr", "bi_play", "bi_events"]),
             ("item", "FRK_GETI", &["op_subscr"]),
             ("item", "FRK_SETI", &["op_store_subscr"]),
             ("item", "FRK_DELI", &["op_delete_subscr"]),
@@ -4085,6 +4085,19 @@ pea0:   php
         assert_eq!(o, "[] None None\n");
         let o = r.exec("iigs.events(1, 2)", 600).unwrap().text;
         assert!(o.ends_with("TypeError: events expected at most 1 argument, got 2\n"), "{o}");
+        // on's truth is Python's for what native code can judge (an int,
+        // a str, a list, a plain instance: true); an instance whose class
+        // has __bool__ or __len__ is the dispatch table's NOPL argument
+        // truth, the loud SystemError (docs/threadsnake-deviations.md)
+        assert_eq!(r.exec("class P: pass", 600).unwrap().text, "");
+        assert_eq!(r.exec("class B: __bool__ = lambda self: False", 600).unwrap().text, "");
+        let on = sym("ev_on");
+        for (arg, want) in [("1", "1\n"), ("''", "0\n"), ("[0]", "1\n"), ("P()", "1\n")] {
+            let line = format!("iigs.events({arg}); print(peek({on}))");
+            assert_eq!(r.exec(&line, 600).unwrap().text, want, "{line}");
+        }
+        let o = r.exec("iigs.events(B())", 600).unwrap().text;
+        assert_eq!(o, "SystemError: a Python frame is needed outside a restartable operation\n");
     }
 
     /// T6b U7: examples/paint.py on the emulator: Pythia's mouse_to drags
