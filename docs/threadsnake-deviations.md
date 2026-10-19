@@ -811,7 +811,9 @@ under one of these lines. CPython calls the dunder in every case.
 - (NOPL hash) A dict's view in a set operator (`d.keys() & s`,
   `d.items() | s`, `d.keys() == s` ...) with an instance whose class has
   `__hash__`, `type(name, bases, ns)` whose `ns` holds one where a name's
-  hash meets it (`__module__`'s, say), and `isdisjoint()`/`issuperset()` given an iterator of
+  hash meets it (`__module__`'s, say), a class body whose namespace holds
+  one (`locals()[obj] = ...`: the namespace is copied into the class, as
+  CPython's `type.__new__` copies it), and `isdisjoint()`/`issuperset()` given an iterator of
   them (they may stop part-way, so the call can't be taken again): the
   SystemError. Every other way a dict or set
   takes such a key runs its `__hash__` and `__eq__` as CPython's (U14).
