@@ -56,3 +56,17 @@ fn check_of_a_missing_file_says_so() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("x.po"));
 }
+
+/// `honeycrisp-disk --deck OUT.po` (deck, mailbox #26): the app's own
+/// deck disk (honeycrisp::deck::image: 800K, volume DECK, the sources
+/// stripped), for scripts/pack-disk.sh to pack for the web library.
+#[test]
+fn deck_writes_the_apps_deck_disk() {
+    let dir = scratch("deck");
+    let img = dir.join("deck.po");
+    let out = tool().arg("--deck").arg(&img).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(&img).unwrap(), honeycrisp::deck::image().unwrap());
+    let out = tool().arg("--check").arg(&img).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}

@@ -12,7 +12,7 @@ Insert on "deck" (it needs Honeycrisp 0.2.7 or later). In the desktop
 launcher: tick "Deck library in drive 2".
 
 **2. Be patient once.** `import deck` reads about 60 KB from the
-emulated disk at the real machine's speed: expect **about 47 seconds**
+emulated disk at the real machine's speed: expect **about 43 seconds**
 (about a minute with the widgets; measured) before the first window appears. It's the
 disk, not a hang. After that, `import deck` again at `>>>` is instant;
 a program you start with `run()` brings it in again in about 3 seconds.
@@ -77,7 +77,7 @@ the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
 | A release within ~3 frames (120x64); ≤ 12 across a lower window, end to end (#L10, lead) | button up to the last screen change: 11 frames on the bare desk, 15 across a lower window (iigs.clip; was 37) | no | ≤ 12, ≤ 16 |
 | An idle loop costs ≤ 10% of a frame | 1.3% (iigs.wait, woken by input or a pointer move, sleeping to the next timer; was 29.7%); 7.4% with a 1 Hz clock; the pointer's first move after quiet shows in 2 frames | yes | ≤ 10%; ≤ 10%; ≤ 2 |
 | A menu opens and closes with save-under, no full redraw | yes: restored byte for byte; open+close 12.8 frames, a highlight's move 4.25 | yes (as stated) | ≤ 14, ≤ 5 |
-| (not a design target) `import deck` | 2,797 frames (47 s) from 800K; with widgets 3,751 (62 s); from 140K 3,806 / 5,119 | — | — |
+| (not a design target) `import deck` | the disk's sources stripped (2/3 the bytes): 2,571 frames (43 s) from 800K, with widgets 3,436 (57 s); unstripped 2,797 / 3,751. A file's open is ~100 frames (warm), 7 files | — | — |
 
 **Why the misses, measured.** A Threadsnake bytecode costs ~370-440
 cycles (a frame is ~47,700: ~120 bytecodes). An instance attribute costs
@@ -94,5 +94,10 @@ one cover check per redraw), and what remains is the VM's.
   89317cf): what remains is the pointer's hide and show each step (a
   product call: hide it during a drag for 19.8/s) and the release's
   natives at the lower window's full size;
-- import time: the disk reader (~1.2 KB a second; ~0.4 s a 512-byte
-  block) or the bytecode cache (lead's call; mailbox #12 (deck-impl)).
+- import time: the disk's copy is stripped (src/deck.rs strip: comments,
+  docstrings past their first line, indentation; 66% the bytes, 8-13%
+  faster: mailbox #26 (deck-impl)); what's left is the ROM's: ~100
+  frames to open each file, the reader's ~1.2 KB a second, compiling.
+
+**The web library's disk** is the app's own: `honeycrisp-disk --deck
+deck.po`, then `scripts/pack-disk.sh --800k deck.po deck VERSION`.

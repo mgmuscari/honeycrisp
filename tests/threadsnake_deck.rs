@@ -3,7 +3,7 @@
 //! Every `tests/deck/cases/NAME.py` runs twice: on CPython, with the fake
 //! `iigs` (tests/deck/fake/iigs.py, a byte-exact model of the SHR screen)
 //! and `libs/` on its path; and on the machine, with deck's disk (built
-//! from `libs/`, as `honeycrisp-disk libs deck.po` builds it) in slot 6
+//! as the app builds it, the sources stripped: honeycrisp::deck) in slot 6
 //! and the case in the program buffer. Their printed output must match,
 //! and so must their screens: the pixels, the SCBs and the palettes, byte
 //! for byte (when the case imported iigs). So the fake is checked against the machine by every case,
@@ -35,10 +35,11 @@ fn python() -> Option<PathBuf> {
     (out.status.success() && !exe.is_empty()).then(|| PathBuf::from(exe))
 }
 
-/// deck's disk: `libs/` as a 140K ProDOS volume named DECK.
+/// deck's disk as the app builds it (honeycrisp::deck::nodes: the sources
+/// stripped), as a 140K ProDOS volume named DECK: every machine case so
+/// runs the stripped library against CPython's commented one.
 fn deck_disk() -> Vec<u8> {
-    let nodes = honeycrisp::prodos::read_folder(&repo().join("libs")).unwrap();
-    honeycrisp::prodos::build(&nodes, "DECK", honeycrisp::prodos::BLOCKS_140K).unwrap()
+    honeycrisp::prodos::build(&honeycrisp::deck::nodes(), "DECK", honeycrisp::prodos::BLOCKS_140K).unwrap()
 }
 
 /// The screen as the fake dumps it: bank $E1's $2000-$9FFF.
@@ -47,9 +48,14 @@ type Screen = Vec<u8>;
 /// CPython on `case`: its output (and its error's last line), and the
 /// screen it left.
 fn cpython(py: &Path, case: &Path) -> (String, Screen, bool) {
+    cpython_with(py, case, &repo().join("libs"))
+}
+
+/// cpython, with deck from `libs` (a folder holding deck/).
+fn cpython_with(py: &Path, case: &Path, libs: &Path) -> (String, Screen, bool) {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dump = std::env::temp_dir().join(format!("deck-screen-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let path = format!("{}:{}", repo().join("tests/deck/fake").display(), repo().join("libs").display());
+    let path = format!("{}:{}", repo().join("tests/deck/fake").display(), libs.display());
     let out = Command::new(py)
         .args(["-B", "-s"])
         .arg(case)
@@ -170,8 +176,7 @@ const TICKS_A_FRAME: u64 = 238_944;
 fn cost_of(setup: &str, body: &str) -> (u64, u64) {
     let mut r = Repl::boot().unwrap();
     if std::env::var("DECK_800K").is_ok() {
-        let nodes = honeycrisp::prodos::read_folder(&repo().join("libs")).unwrap();
-        r.insert_disk(&honeycrisp::prodos::build(&nodes, "DECK", honeycrisp::prodos::BLOCKS_800K).unwrap()).unwrap();
+        r.insert_disk(&honeycrisp::deck::image().unwrap()).unwrap();
     } else {
         r.insert_disk(&deck_disk()).unwrap();
     }
@@ -940,4 +945,39 @@ fn deck_the_pointers_first_move_after_quiet_shows_at_once() {
     }
     eprintln!("the pointer's first move after quiet: {times:?} frames");
     assert!(times.iter().all(|&n| (1..=2).contains(&n)), "{times:?}");
+}
+
+/// The disk's stripped sources (honeycrisp::deck::strip) behave as the
+/// commented ones: every case on CPython with each, the same output and
+/// the same screen.
+#[test]
+fn deck_the_stripped_library_behaves_as_the_source() {
+    let Some(py) = python() else {
+        honeycrisp::machine::gate_missing("python3 on PATH");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("deck-stripped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("deck")).unwrap();
+    let mut before = 0;
+    let mut after = 0;
+    for (n, s) in honeycrisp::deck::FILES {
+        let t = if n.ends_with(".py") { honeycrisp::deck::strip(s) } else { s.to_string() };
+        if n.ends_with(".py") { before += s.len(); after += t.len(); }
+        std::fs::write(dir.join("deck").join(n), t).unwrap();
+    }
+    eprintln!("deck's sources: {before} bytes, stripped {after} ({}%)", 100 * after / before);
+    let mut bad = Vec::new();
+    for case in cases() {
+        let name = case.file_name().unwrap().to_string_lossy().into_owned();
+        let (want, wscreen, ok) = cpython(&py, &case);
+        let (got, gscreen, ok2) = cpython_with(&py, &case, &dir);
+        if ok != ok2 || got != want {
+            bad.push(format!("{name}: the source printed\n{want}the stripped\n{got}"));
+        } else if let Some(d) = (!wscreen.is_empty()).then(|| screen_difference(&wscreen, &gscreen)).flatten() {
+            bad.push(format!("{name}: {d}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
 }
