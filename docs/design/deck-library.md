@@ -105,8 +105,12 @@ needs it.
   after the context-budget work merges). The card says what each brick
   is for, with the example above.
 - **The library disk:** the desktop launcher gets a "deck library"
-  option, which mounts deck.po in drive 2; the web page's is the Disk
-  Library's Insert for the `deck` entry (no bundled copy).
+  option, which mounts deck.po in drive 2: an 800K image, so the 3.5"
+  drive 2 (Threadsnake never reads slot 6 drive 2; a 3.5" volume joins
+  sys.path as '/DECK', and reads faster). The app embeds libs/deck
+  (src/deck.rs) and builds it at launch, so it always matches. The web
+  page's is the Disk Library's Insert for the `deck` entry (no bundled
+  copy).
 
 ### How it's tested
 
@@ -131,7 +135,8 @@ needs it.
   open for writing at a time. The library avoids floats entirely.
   Anything it needs that Threadsnake lacks is reported as a finding, not
   worked around silently.
-- **Disk:** deck.po fits a 140K disk, or an 800K one if the fonts grow.
+- **Disk:** deck.po is an 800K disk (the 3.5" drive; see above); the
+  library fits a 140K one too (the tests build that).
 
 ## Units
 

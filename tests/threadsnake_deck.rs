@@ -105,7 +105,7 @@ fn cases() -> Vec<PathBuf> {
 /// Run the cases whose names pass `pick`; the failures, described.
 fn run_cases(pick: impl Fn(&str) -> bool) -> Vec<String> {
     let Some(py) = python() else {
-        eprintln!("skipping: no python3");
+        honeycrisp::machine::gate_missing("python3 on PATH");
         return Vec::new();
     };
     let disk = deck_disk();
@@ -631,7 +631,10 @@ fn deck_u7_the_card_is_small_and_its_example_runs() {
         src.push('\n');
     }
     src.push_str("deck.after(2, deck.quit)\ndeck.run(text=False)\nprint('ran', len(w.children))\n");
-    let Some(py) = python() else { return };
+    let Some(py) = python() else {
+        honeycrisp::machine::gate_missing("python3 on PATH");
+        return;
+    };
     let path = std::env::temp_dir().join(format!("deck-card-{}.py", std::process::id()));
     std::fs::write(&path, &src).unwrap();
     let (want, wscreen, ok) = cpython(&py, &path);
@@ -639,4 +642,19 @@ fn deck_u7_the_card_is_small_and_its_example_runs() {
     let (got, gscreen) = machine(&src, &deck_disk(), DEFAULT_FRAMES).unwrap();
     assert_eq!(got, want, "the machine");
     assert_eq!(screen_difference(&wscreen, &gscreen), None);
+}
+
+/// U7: the app's own deck disk (honeycrisp::deck::image, 800K) in 3.5"
+/// drive 2, a user's 5.25" disk the root: `import deck` finds it through
+/// sys.path's '/DECK', and its card reads.
+#[test]
+fn deck_u7_the_apps_disk_imports_from_3_5_drive_2() {
+    let user = honeycrisp::prodos::build(&[honeycrisp::prodos::Node::File("mine.py".into(), b"X = 1\n".to_vec())], "MINE", honeycrisp::prodos::BLOCKS_140K).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(0, &user).unwrap();
+    r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
+    let o = r.exec("import mine, deck, sys; print(mine.X, deck.VERSION, sys.path)", 12_000).unwrap();
+    assert_eq!(o.text, "1 0.1 ['/', '/DECK']\n");
+    let o = r.exec("f = open('/DECK/deck/CARD.txt'); print(f.read(5)); f.close()", 3_000).unwrap();
+    assert_eq!(o.text, "DECK:\n");
 }
