@@ -16,6 +16,9 @@ export const OPENROUTER = { url: "https://openrouter.ai/api/v1", model: "deepsee
 export function defaultSettings() {
   return {
     preset: "openrouter", endpoint: OPENROUTER.url, model: OPENROUTER.model, reasoning: "", maxSteps: 80, user: "",
+    // The agent's context size in tokens: every part of its prompt gets a
+    // share of it (src/slot/pythia/budget.rs).
+    contextTokens: 32000,
     params: {
       temperature: { on: false, value: "0.7" }, top_p: { on: false, value: "0.9" },
       max_tokens: { on: true, value: "16000" }, seed: { on: false, value: "0" },
@@ -36,10 +39,11 @@ export function savable(s) {
   return out;
 }
 
-/** The settings' format: 2 from 0.2.4, 3 from 0.2.5. Before it, a value equal to that
- *  version's default (40 steps, 4000 tokens) was the default, not a choice,
- *  and moves to today's. */
-const SETTINGS_VERSION = 3;
+/** The settings' format: 2 from 0.2.4, 3 from 0.2.5, 4 with contextTokens
+ *  (a format before it loads the default, 32000). Before 2, a value equal to
+ *  that version's default (40 steps, 4000 tokens) was the default, not a
+ *  choice, and moves to today's. */
+const SETTINGS_VERSION = 4;
 /** OpenRouter's default model before 3 (Maddy moved it to -1017). */
 const OLD_MODEL = "deepseek/deepseek-v4.1-flash";
 
@@ -48,6 +52,7 @@ export function loadSettings(storage = globalThis.localStorage) {
     const raw = JSON.parse(storage.getItem(SETTINGS_STORE)) ?? {};
     const s = savable(raw);
     if ((raw.v ?? 1) < 3 && s.model === OLD_MODEL) s.model = OPENROUTER.model;
+    if ((raw.v ?? 1) < 4) s.contextTokens = defaultSettings().contextTokens;
     if ((raw.v ?? 1) < 2 && Object.keys(raw).length) {
       if (Number(s.maxSteps) === 40) s.maxSteps = defaultSettings().maxSteps;
       if (s.params.max_tokens.value === "4000") s.params.max_tokens.value = defaultSettings().params.max_tokens.value;
@@ -65,6 +70,7 @@ export function saveSettings(s, storage = globalThis.localStorage) {
 export function coreConfig(s) {
   const p = (k) => (s.params[k].on ? String(s.params[k].value).trim() : "");
   return JSON.stringify({ model: s.model.trim(), reasoning: s.reasoning, user: s.user.trim(), max_steps: Number(s.maxSteps) || 80,
+    context_tokens: Number(s.contextTokens) || 32000,
     temperature: p("temperature"), top_p: p("top_p"), max_tokens: p("max_tokens"), seed: p("seed") });
 }
 

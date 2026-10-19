@@ -51,11 +51,13 @@ pub struct Settings {
     pub vision: bool,
     /// Sessions are conversations: done hands back (Maddy, 2026-10-18).
     pub conversation: bool,
+    /// The agent's context size in tokens (`budget`).
+    pub context_tokens: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: super::machine::DEFAULT_STEPS, user: String::new(), target: Target::Palimpsest, vision: true, conversation: false }
+        Settings { model: String::new(), params: Params::default(), reasoning: String::new(), max_steps: super::machine::DEFAULT_STEPS, user: String::new(), target: Target::Palimpsest, vision: true, conversation: false, context_tokens: super::budget::DEFAULT_TOKENS }
     }
 }
 
@@ -492,8 +494,8 @@ impl Env for WebEnv {
         self.call(body, |_, _| {}).await
     }
 
-    async fn summarize(&mut self, goal: &str, old: &str) -> Result<String, String> {
-        let body = summary_body(&self.settings.model, &self.settings.params, goal, old);
+    async fn summarize(&mut self, goal: &str, old: &str, chars: usize) -> Result<String, String> {
+        let body = summary_body(&self.settings.model, &self.settings.params, goal, old, chars);
         let (content, _) = self.call(body, |_, _| {}).await?;
         summary_of(&content)
     }
@@ -582,7 +584,8 @@ async fn agent(link: Link, settings: Settings, job: Job) {
     link.with(|s| { s.results.clear(); s.end = None; });
     let cfg = Config {
         goal: job.prompt, context: job.context, max_steps: settings.max_steps, max_tokens: settings.params.max_tokens,
-        line_mode: settings.target != Target::Palimpsest, user: settings.user.clone(), conversation: settings.conversation, ..Config::default()
+        line_mode: settings.target != Target::Palimpsest, user: settings.user.clone(), conversation: settings.conversation,
+        context_tokens: settings.context_tokens, ..Config::default()
     };
     let (target, vision) = (settings.target, settings.vision);
     let mut env = env_for(link.clone(), settings, job.generation);
@@ -902,6 +905,7 @@ in <module>, line 5"), "{p}");
     #[test]
     fn a_run_takes_80_steps_unless_told_otherwise() {
         assert_eq!(Settings::default().max_steps, 80);
+        assert_eq!(Settings::default().context_tokens, 32_000);
         assert_eq!(super::super::machine::DEFAULT_STEPS, 80, "the desktop's --agent-steps too");
     }
 

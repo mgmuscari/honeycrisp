@@ -132,6 +132,19 @@ pub struct Emulator {
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
 const BOOT_FRAMES_PER_TICK: u32 = 32;
 
+/// A run's settings from the page's config (`agent_start`).
+fn settings_from(target: Target, c: &serde_json::Value) -> Result<Settings, String> {
+    let text = |k: &str| c[k].as_str().unwrap_or("").to_string();
+    let params = Params::parse(&text("temperature"), &text("top_p"), &text("max_tokens"), &text("seed"))?;
+    Ok(Settings {
+        model: text("model"), params, reasoning: text("reasoning"), user: text("user"),
+        max_steps: c["max_steps"].as_u64().unwrap_or(honeycrisp::slot::pythia::machine::DEFAULT_STEPS as u64).clamp(1, 5000) as usize, target, vision: true,
+        // A session is a conversation (Maddy, 2026-10-18): done hands back.
+        conversation: c["conversation"].as_bool().unwrap_or(true),
+        context_tokens: c["context_tokens"].as_u64().unwrap_or(honeycrisp::slot::pythia::budget::DEFAULT_TOKENS as u64).clamp(1_000, 10_000_000) as usize,
+    })
+}
+
 /// The slot the Pythia card goes in, as on the desktop.
 const PYTHIA_SLOT: u8 = 4;
 
@@ -313,7 +326,7 @@ impl Emulator {
 
     /// Start the agent on `target` ("palimpsest" or "applesoft") toward
     /// `goal`. `config` is JSON: model, reasoning, user (strings),
-    /// max_steps (a number), and temperature, top_p, max_tokens and seed as
+    /// max_steps and context_tokens (numbers), and temperature, top_p, max_tokens and seed as
     /// text, "" for the provider's default.
     pub fn agent_start(&mut self, target: &str, goal: &str, config: &str) -> Result<(), String> {
         if self.pythia.is_none() { return Err("No Pythia card: it goes in at power on.".into()); }
@@ -325,14 +338,7 @@ impl Emulator {
             t => return Err(format!("no target {t:?}")),
         };
         let c: serde_json::Value = serde_json::from_str(config).map_err(|e| format!("settings: {e}"))?;
-        let text = |k: &str| c[k].as_str().unwrap_or("").to_string();
-        let params = Params::parse(&text("temperature"), &text("top_p"), &text("max_tokens"), &text("seed"))?;
-        let settings = Settings {
-            model: text("model"), params, reasoning: text("reasoning"), user: text("user"),
-            max_steps: c["max_steps"].as_u64().unwrap_or(honeycrisp::slot::pythia::machine::DEFAULT_STEPS as u64).clamp(1, 5000) as usize, target, vision: true,
-            // A session is a conversation (Maddy, 2026-10-18): done hands back.
-            conversation: c["conversation"].as_bool().unwrap_or(true),
-        };
+        let settings = settings_from(target, &c)?;
         if settings.model.trim().is_empty() { return Err("No model: name one in Pythia Settings.".into()); }
         self.pythia.as_mut().expect("checked").configure(settings);
         // A KILL leaves the card dead until a reset, as F12 on the desktop.
@@ -587,6 +593,14 @@ mod tests {
     // ---- Pythia (design pythia-web U6): the tests play the page ----------
 
     const CONFIG: &str = r#"{"model":"m","temperature":"0.3","top_p":"","max_tokens":"4000","seed":"","reasoning":"","max_steps":10,"user":""}"#;
+
+    #[test]
+    fn the_agents_context_size_comes_from_the_page_32000_by_default() {
+        let c = |json: &str| settings_from(Target::Palimpsest, &serde_json::from_str(json).unwrap()).unwrap();
+        assert_eq!(c(CONFIG).context_tokens, 32_000, "a page from before the setting");
+        assert_eq!(c(&CONFIG.replace(r#""user":"""#, r#""user":"","context_tokens":100000"#)).context_tokens, 100_000);
+        assert_eq!(c(CONFIG).max_steps, 10);
+    }
 
     fn reply(d: &str, input: &[&str]) -> String {
         serde_json::json!({ "thought": "t", "do": d, "input": input }).to_string()
