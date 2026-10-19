@@ -1897,3 +1897,115 @@ fn a_dropped_writer_is_closed_under_torture() {
     assert_eq!(file_on(&img, "a.txt").unwrap(), ("x".repeat(600) + "\r").as_bytes());
     assert_eq!(file_on(&img, "b.txt").unwrap(), b"y\r");
 }
+
+/// Track reads (mailbox #12, the deck's `import deck` at 57 s): a 12.8 KB
+/// file read whole, on each drive, after a first small read (the volume
+/// table, the cold recal). Each read is its own disk session (spin-up
+/// included), as each import is. The frames of the first read and of
+/// the same read again, and of a one-line file's read (its spin-up and
+/// lookups the same: the difference is the transfer).
+fn read_12k8(three: bool) -> (u64, u64, u64) {
+    let text: String = (0..12_800).map(|i| if i % 64 == 63 { '\n' } else { (b'a' + (i % 26) as u8) as char }).collect();
+    let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "TRK", three);
+    let mut r = with_disks(&[(0, &img)]);
+    say(&mut r, "print(open('small.txt').read(), end='')", 4000);
+    let (_, frames) = say(&mut r, "t = open('big.txt').read()", 6000);
+    let check = "print(len(t), t == ''.join(chr(97 + i % 26) if i % 64 != 63 else chr(10) for i in range(12800)))";
+    assert_eq!(say(&mut r, check, 6000).0, "12800 True\n");
+    let again = say(&mut r, "t = open('big.txt').read()", 6000).1;
+    assert_eq!(say(&mut r, check, 6000).0, "12800 True\n");
+    let small = say(&mut r, "t = open('small.txt').read()", 6000).1;
+    assert_eq!(say(&mut r, "print(t, end='')", 600).0, "small\n");
+    assert!(!r.m.sys.iwm.motor_on() && !r.m.sys.iwm.drives35[0].motor_on(), "the motors off");
+    assert_eq!(r.disks_unchanged(), Ok(()));
+    (frames, again, small)
+}
+
+/// The same 12.8 KB read's cycles by ROM routine (the nearest symbol
+/// below the PC; bank 0's $D000-$FFFF as $FF's), on each drive: where a
+/// read's time goes. A measuring aid, not a pin:
+/// `cargo test --release --test threadsnake_oracle profile_a_12_8 -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn profile_a_12_8_kb_read() {
+    use honeycrisp::threadsnake::EVERY;
+    for three in [false, true] {
+        let text: String = (0..12_800).map(|i| if i % 64 == 63 { '\n' } else { (b'a' + (i % 26) as u8) as char }).collect();
+        let img = vol(&[file("big.txt", &text), file("small.txt", "small\n")], "TRK", three);
+        let mut r = with_disks(&[(0, &img)]);
+        say(&mut r, "print(open('small.txt').read(), end='')", 4000);
+        let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+        let mut syms: Vec<(u32, String)> = img.symbols.iter().filter(|&(ref k, &v)| v >= 0xFC_0000 && !k.contains('@') && k.chars().next().unwrap().is_lowercase()).map(|(k, &v)| (v, k.clone())).collect();
+        syms.sort();
+        let name = |pc: u32| -> String {
+            let pc = if pc >> 16 == 0 && pc >= 0xD000 { 0xFF_0000 | pc } else { pc };
+            match syms.binary_search_by_key(&pc, |s| s.0) { Ok(i) => syms[i].1.clone(), Err(0) => format!("{pc:06X}"), Err(i) => syms[i - 1].1.clone() }
+        };
+        let mut b: std::collections::HashMap<String, u64> = Default::default();
+        let mut last = r.m.cpu.cycles;
+        let mut prev = String::new();
+        let o = r.exec_hook("t = open('big.txt').read()", 6000, EVERY, &mut |m| {
+            let c = m.cpu.cycles;
+            *b.entry(prev.clone()).or_default() += c - last;
+            last = c;
+            let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+            prev = name(pc);
+        }).unwrap();
+        let mut v: Vec<_> = b.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("three={three} frames={} {:?}", o.frames, &v[..25.min(v.len())]);
+    }
+}
+
+/// Track reads: the 12.8 KB transfer (its read less a one-line file's)
+/// at least 5 times faster than before on each drive, and the whole
+/// statement pinned where it came out. Before (main ff3ab62): 5.25" 538
+/// frames, the one-line read 103, so a transfer of 435; 3.5" 344, 54, 290.
+#[test]
+#[ignore = "trackread: RED until the track buffer lands"]
+fn a_12_8_kb_read_transfers_five_times_faster_on_both_drives() {
+    let (f5, a5, s5) = read_12k8(false);
+    let (f3, a3, s3) = read_12k8(true);
+    eprintln!("12.8 KB: 5.25\" {f5} frames (again {a5}, one line {s5}); 3.5\" {f3} (again {a3}, one line {s3})");
+    assert!((f5 - s5) * 5 <= 435, "5.25\": {f5} - {s5}");
+    assert!((f3 - s3) * 5 <= 290, "3.5\": {f3} - {s3}");
+}
+
+/// Universal newlines through pd_newlines (trackread: it scans for the
+/// first CR, then converts from there): CR LF and a lone CR become LF, an
+/// LF alone stays, a CR as the last byte, a CR LF split across a block
+/// boundary (511, 512), and a first CR deep in a file after a long run
+/// with none; on each drive, and a file with no CR at all unchanged.
+#[test]
+fn universal_newlines_hold_across_blocks_and_from_the_first_cr() {
+    let mut deep = vec![b'x'; 1500];
+    deep[511] = b'\r';
+    deep[512] = b'\n';
+    deep[1200] = b'\r';
+    deep[1300] = b'\r';
+    deep[1301] = b'\r';
+    deep[1302] = b'\n';
+    deep[1499] = b'\r';
+    let want = |b: &[u8]| -> String {
+        let s = String::from_utf8(b.to_vec()).unwrap();
+        s.replace("\r\n", "\n").replace('\r', "\n")
+    };
+    // (the text less its LFs, as Python: a literal, or 'x' * n for deep's)
+    let rest = |w: &str| -> String {
+        let r = w.replace('\n', "");
+        if r.bytes().all(|b| b == b'x') { format!("'x' * {}", r.len()) } else { format!("{r:?}") }
+    };
+    let files: Vec<(&str, Vec<u8>)> = vec![("a.txt", b"a\r\nb\rc\n\rd\r".to_vec()), ("deep.txt", deep), ("lf.txt", b"one\ntwo\n".to_vec())];
+    for three in [false, true] {
+        let nodes: Vec<_> = files.iter().map(|(n, b)| honeycrisp::prodos::Node::File(n.to_string(), b.clone())).collect();
+        let img = vol(&nodes, "NL", three);
+        let mut r = with_disks(&[(0, &img)]);
+        for (n, b) in &files {
+            let w = want(b);
+            let nl: Vec<usize> = w.char_indices().filter(|c| c.1 == '\n').map(|c| c.0).collect();
+            let out = say(&mut r, &format!("t = open('{n}').read(); print(len(t), t.count(chr(13)), [i for i, c in enumerate(t) if c == chr(10)], t.replace(chr(10), '') == {})", rest(&w)), 6000).0;
+            assert_eq!(out, format!("{} 0 {:?} True\n", w.len(), nl), "{n}, 3.5\": {three}");
+        }
+        assert_eq!(r.disks_unchanged(), Ok(()));
+    }
+}

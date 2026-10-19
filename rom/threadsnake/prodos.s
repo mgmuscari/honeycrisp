@@ -919,7 +919,9 @@ pd_read:
         bra @done
 @sap:   lda f:pd_ekey           ; its index block, kept
         jsr pd_block
-        bcs @err
+        bcc @sapc
+        brl @err
+@sapc:
         ldx #$01FE
 @ix:    lda f:PD_BUF_L,x
         sta f:pd_index,x
@@ -950,7 +952,8 @@ pd_read:
         bpl @z
         bra @cp
 @rd:    jsr pd_block
-        bcs @err
+        bcc @cp
+        brl @err
 @cp:    jsr pd_copy
         lda f:pd_ix
         inc a
@@ -965,33 +968,47 @@ pd_read:
         lda p0+2
         cmp #^pd_map
         beq @x
-@nl:    jsr pd_newlines
+@nl:    jsl BR_PDOFF            ; (the read is over: the 5.25" motor off
+                                ; first, so the pass runs fast, not at the
+                                ; motor-detect's 1 MHz; trackread)
+        jsr pd_newlines
 @x:     sec
         rts
 @err:   clc
         rts
 
 ; PD_BUF's first min(pd_left, 512) bytes to [p0] + pd_put; both moved on.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+; A word at a time; an odd last byte alone (nothing past it is written).
+; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
 pd_copy:
         lda f:pd_left
         cmp #512
         bcc @n
         lda #512
 @n:     pha                     ; 1,s: how many
+        lsr a
+        sta t3                  ; (the words)
         lda f:pd_put
         tay
         ldx #$0000
-@c:     txa
-        cmp 1,s
-        bcs @end
+        lda t3
+        beq @odd
+@w:     lda f:PD_BUF_L,x
+        sta [p0],y
+        inx
+        inx
+        iny
+        iny
+        dec t3
+        bne @w
+@odd:   lda 1,s
+        lsr a
+        bcc @end
         lda f:PD_BUF_L,x
         M8
         sta [p0],y
         M16
-        inx
         iny
-        bra @c
 @end:   tya
         sta f:pd_put
         lda f:pd_left
@@ -1002,11 +1019,26 @@ pd_copy:
         rts
 
 ; [p0], pd_left bytes: CR LF and a lone CR become LF; pd_left = the new
-; length.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+; length. A scan for the first CR first (none: nothing moves, the usual
+; case); from there, the conversion.
+; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
 pd_newlines:
-        ldx #$0000              ; X reads, Y writes
+        lda f:pd_left
+        sta t3
         ldy #$0000
+        M8
+@s:     cpy t3
+        bcs @none
+        lda [p0],y
+        iny
+        cmp #13
+        bne @s
+        M16
+        dey                     ; (the CR: X reads, Y writes, from it)
+        tyx
+        bra @l
+@none:  M16
+        rts
 @l:     txa
         cmp f:pd_left
         bcs @end
