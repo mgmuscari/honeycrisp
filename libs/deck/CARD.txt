@@ -1,0 +1,21 @@
+DECK: a UI library on this disk (import deck): windows, buttons, inputs and menus on super hi-res, driven by callbacks.
+  import deck
+  from deck.widgets import Button, Label, TextInput
+  deck.start(320, 'neon')     # or 640; themes: neon amber ice
+  w = deck.Window('UPLINK', 20, 20, 200, 100)
+  log = w.add(Label('idle', 4, 4))
+  w.add(TextInput(4, 20, 180, on_enter=lambda s: log.set('> ' + s)))
+  w.add(Button('PING', 4, 40, on_click=lambda: log.set('pong')))
+  deck.every(60, f)           # f() every 60 frames (a second); deck.after(n, f) once
+  deck.run()                  # until Esc, or deck.quit(); then the text screen
+Bricks, from deck.widgets (x, y: pixels in the window's content):
+  Label(text, x, y) .set(t)    Button(label, x, y, on_click)
+  TextInput(x, y, w, text, on_enter, on_change)    Checkbox(label, x, y, checked, on_change)
+  ProgressBar(x, y, w, value, max) .set(v)    Panel(x, y, w, h, title) .add(widget)
+  ListView(x, y, w, rows, items, on_select(i, s))
+  Menu(items, on_pick(i, s)) .open(x, y)    MenuButton(label, x, y, items, on_pick)
+Windows: deck.Window(title, x, y, w, h, on_close) .add(w) .close() .set_focus(w). Click raises; drag the title bar (an outline follows); the box at its left closes.
+Colours are roles, never numbers: deck.screen.FG BG ACCENT DIM WARN OK DESK.
+Keys: deck.on_key(f): f(code, mods) returns True if it took the key. Tab moves the focus.
+Cost: a Python line is ~1% of a frame here. Widgets redraw only what changed; keep timer work small.
+More: help(deck.widgets.Button), dir(deck.widgets).

@@ -612,3 +612,31 @@ fn deck_u6_menu_costs() {
     assert!(open <= 14.0, "open and close: {open:.2} frames");
     assert!(hot <= 5.0, "a highlight's move: {hot:.2} frames");
 }
+
+/// U7 (lead #L2): the API card ships on the disk as deck/CARD.txt, at
+/// most 2 KB, and its example runs as written (on CPython with the fake,
+/// and on the machine, screens compared), with `f` a function and a
+/// quit after two frames.
+#[test]
+fn deck_u7_the_card_is_small_and_its_example_runs() {
+    let card = std::fs::read_to_string(repo().join("libs/deck/CARD.txt")).unwrap();
+    assert!(card.len() <= 2048, "the card is {} bytes", card.len());
+    assert!(card.is_ascii(), "the card is ASCII (the machine's character set)");
+    let lines: Vec<&str> = card.lines().collect();
+    let a = lines.iter().position(|l| l.trim() == "import deck").expect("the example's import deck");
+    let b = lines.iter().position(|l| l.trim().starts_with("deck.run()")).expect("the example's deck.run()");
+    let mut src = String::from("def f():\n    pass\n");
+    for l in &lines[a..b] {
+        src.push_str(l.trim());
+        src.push('\n');
+    }
+    src.push_str("deck.after(2, deck.quit)\ndeck.run(text=False)\nprint('ran', len(w.children))\n");
+    let Some(py) = python() else { return };
+    let path = std::env::temp_dir().join(format!("deck-card-{}.py", std::process::id()));
+    std::fs::write(&path, &src).unwrap();
+    let (want, wscreen, ok) = cpython(&py, &path);
+    assert!(ok && want == "ran 3\n", "CPython: {want}\n{src}");
+    let (got, gscreen) = machine(&src, &deck_disk(), DEFAULT_FRAMES).unwrap();
+    assert_eq!(got, want, "the machine");
+    assert_eq!(screen_difference(&wscreen, &gscreen), None);
+}
