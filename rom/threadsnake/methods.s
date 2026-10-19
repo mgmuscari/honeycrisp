@@ -104,6 +104,9 @@ J_VOL      = 82
 J_V        = 83             ; iigs.play's (U6b)
 J_LOOP     = 84
 J_MASK     = 85             ; iigs.sprite's (graphics U8)
+J_FG       = 86             ; iigs.text_at's (text.s: in this order)
+J_BG       = 87
+J_FONT     = 88
 J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
                             ; name, which mt_find and mu_name map to it
 ; type rows

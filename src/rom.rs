@@ -58,6 +58,7 @@ rom_files!(
     "threadsnake/helptext.s",
     "threadsnake/bytearray.s",
     "threadsnake/show3200.s",
+    "threadsnake/text.s",
     // bank $FF, below Palimpsest
     "threadsnake/prodos.s",
     "threadsnake/iigs.s",
@@ -261,7 +262,7 @@ mod tests {
         let objs = include_str!("../rom/threadsnake/objects.s");
         let mut lines = objs.lines().skip_while(|l| !l.starts_with("mt_names:"));
         let first = lines.next().expect("mt_names");
-        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop", "mask"];
+        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop", "mask", "fg", "bg", "font"];
         let want: std::collections::BTreeSet<String> = std::iter::once(first).chain(lines.take_while(|l| l.starts_with(char::is_whitespace)))
             .map(|l| l.split(';').next().unwrap())
             .flat_map(|l| l.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>())
@@ -742,6 +743,7 @@ mod tests {
         let runtime: &[(&str, &str)] = &[
             ("bytearray.s", "a program's bytearrays (graphics U2): $FE's dispatch calls it; its moves tick the frame clock"),
             ("show3200.s", "iigs.show3200 (graphics U9): a native that runs for frames, polling for Ctrl-C and its key"),
+            ("text.s", "iigs.text_at, font and grab (2026-10-19): natives that tick the frame clock"),
         ];
         let exempt: std::collections::HashSet<&str> = FILES.iter()
             .filter(|(n, _)| runtime.iter().any(|(r, _)| n.strip_prefix("threadsnake/") == Some(*r)))
@@ -2182,6 +2184,361 @@ mod tests {
         }
     }
 
+    // ---- iigs.text_at, iigs.font, iigs.grab (Maddy, 2026-10-19: the
+    // primitives an agent's window manager needs) ----------------------
+
+    /// The built-in font: src/font.txt's 5x7 glyphs (the emulator's own
+    /// text font), ' ' to '~', each in columns 1-5 and rows 0-6 of an 8x8
+    /// cell, a byte a row, bit 7 the leftmost pixel.
+    fn font8() -> Vec<u8> {
+        let f = crate::video::Font::load();
+        (0x20u8..0x7F).flat_map(|c| (0..8).map(|r| f.row(c, r) << 1).collect::<Vec<_>>()).collect()
+    }
+
+    /// text_at's model, a pixel at a time: s's glyphs (font: h = len / 95
+    /// rows a glyph, ' '..'~'; any other character is ' ') from (x, y),
+    /// packed as line y's mode (clamped to the screen, as blit's), fg where
+    /// a glyph's bit is 1 and bg (or nothing) where it's 0, clipped at every
+    /// edge; a newline goes down h lines, back to x. Returns x after the
+    /// last character.
+    #[allow(clippy::too_many_arguments)]
+    fn text_model(pix: &mut [u8], scb: &[u8], x: i32, y: i32, s: &[u8], fg: u8, bg: Option<u8>, font: &[u8]) -> i32 {
+        let h = (font.len() / 95) as i32;
+        let m640 = scb[y.clamp(0, 199) as usize] & 0x80 != 0;
+        let put = |pix: &mut [u8], x: i32, y: i32, c: u8| {
+            if !(0..200).contains(&y) { return; }
+            let row = y as usize * 160;
+            if m640 {
+                if !(0..640).contains(&x) { return; }
+                let (b, sh) = (row + x as usize / 4, 6 - 2 * (x as usize & 3));
+                pix[b] = pix[b] & !(3 << sh) | (c & 3) << sh;
+            } else {
+                if !(0..320).contains(&x) { return; }
+                let b = row + x as usize / 2;
+                pix[b] = if x & 1 == 0 { pix[b] & 0x0F | c << 4 } else { pix[b] & 0xF0 | c };
+            }
+        };
+        let (mut px, mut py) = (x, y);
+        for &c in s {
+            if c == b'\n' {
+                (px, py) = (x, py + h);
+                continue;
+            }
+            let g = if (0x20..0x7F).contains(&c) { (c - 0x20) as usize } else { 0 };
+            for r in 0..h {
+                let bits = font[g * h as usize + r as usize];
+                for i in 0..8 {
+                    if bits & (0x80 >> i) != 0 {
+                        put(pix, px + i, py + r, fg);
+                    } else if let Some(b) = bg {
+                        put(pix, px + i, py + r, b);
+                    }
+                }
+            }
+            px += 8;
+        }
+        px
+    }
+
+    /// A Python literal of the bytes s (a str of them).
+    fn py_str(s: &[u8]) -> String {
+        let mut o = String::from("'");
+        for &c in s {
+            match c {
+                b'\\' => o += "\\\\",
+                b'\'' => o += "\\'",
+                0x20..=0x7E => o.push(c as char),
+                _ => o += &format!("\\x{c:02x}"),
+            }
+        }
+        o + "'"
+    }
+
+    /// The SHR pixels and SCBs.
+    fn shr_now(r: &crate::threadsnake::Repl) -> (Vec<u8>, Vec<u8>) {
+        (r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec(), r.m.sys.mem.slow[0x1_9D00..0x1_9DC8].to_vec())
+    }
+
+    /// Fill the SHR pixels with a pattern whose every byte along a line
+    /// differs (so a transparent cell shows what was there).
+    const SHR_PATTERN: &str = "poke(0xE12000, bytearray(range(7, 167)) * 200)";
+
+    /// Run one text_at call (its arguments after x, y, s as written in
+    /// `rest`) over the pattern and check the screen and the result,
+    /// byte for byte, against text_model.
+    #[allow(clippy::too_many_arguments)]
+    fn text_case(r: &mut crate::threadsnake::Repl, x: i32, y: i32, s: &[u8], rest: &str, fg: u8, bg: Option<u8>, font: &[u8], budget: u64) {
+        assert_eq!(r.exec(SHR_PATTERN, budget).unwrap().text, "");
+        let (mut want, scb) = shr_now(r);
+        let ret = text_model(&mut want, &scb, x, y, s, fg, bg, font);
+        let call = format!("print(iigs.text_at({x}, {y}, {}{rest}))", py_str(s));
+        let o = r.exec(&call, budget).unwrap().text;
+        assert_eq!(o, format!("{ret}\n"), "{call}");
+        let (got, _) = shr_now(r);
+        if let Some(i) = (0..32000).find(|&i| got[i] != want[i]) {
+            panic!("{call}: first difference at line {}, byte {}: got {:02X}, expected {:02X}", i / 160, i % 160, got[i], want[i]);
+        }
+    }
+
+    /// iigs.font() is the built-in font, a new bytearray each time (760
+    /// bytes: 95 glyphs of 8 rows), so a program can copy and change it.
+    #[test]
+    fn iigs_font_is_the_built_in_font_as_a_new_bytearray() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            assert_eq!(r.exec("import iigs; f = iigs.font(); print(type(f).__name__, len(f))", b).unwrap().text, "bytearray 760\n");
+            let want: Vec<String> = font8().iter().map(|v| v.to_string()).collect();
+            assert_eq!(r.exec("print(list(f))", b).unwrap().text, format!("[{}]\n", want.join(", ")));
+            assert_eq!(r.exec("f[0] = 255; g = iigs.font(); print(g[0], f is g, f[0])", b).unwrap().text, "0 False 255\n");
+            assert!(r.exec("iigs.font(1)", b).unwrap().text.starts_with("TypeError: font"));
+        }
+    }
+
+    /// iigs.text_at(x, y, s, fg=15, bg=None, font=None): exact bytes for a
+    /// known glyph, at whole-byte and odd x, fg and bg, clipped at each
+    /// edge, a newline, characters outside ' '..'~', in both modes; it
+    /// returns x after the last character.
+    #[test]
+    fn iigs_text_at_draws_the_font_exactly() {
+        let f8 = font8();
+        // 'A' (rows $10 $28 $44 $44 $7C $44 $44 $00), fg 15, no bg, on a
+        // clear 320 screen at (0, 0): row 4's $7C is pixels 1-5
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        assert_eq!(r.exec("import iigs; iigs.shr(320); print(iigs.text_at(0, 0, 'A'))", 600).unwrap().text, "8\n");
+        let row = |r: &crate::threadsnake::Repl, y: usize| r.m.sys.mem.slow[0x1_2000 + y * 160..0x1_2000 + y * 160 + 5].to_vec();
+        assert_eq!(row(&r, 0), [0x00, 0x0F, 0x00, 0x00, 0x00]);
+        assert_eq!(row(&r, 1), [0x00, 0xF0, 0xF0, 0x00, 0x00]);
+        assert_eq!(row(&r, 4), [0x0F, 0xFF, 0xFF, 0x00, 0x00]);
+        assert_eq!(row(&r, 7), [0x00; 5]);
+        // the same at x = 1, colour 2 on 9: the cell is 9s, shifted a nibble
+        assert_eq!(r.exec("print(iigs.text_at(1, 0, 'A', 2, 9))", 600).unwrap().text, "9\n");
+        assert_eq!(row(&r, 4), [0x09, 0x22, 0x22, 0x29, 0x90]);
+        assert_eq!(row(&r, 7), [0x09, 0x99, 0x99, 0x99, 0x90]);
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            assert_eq!(r.exec("import iigs; iigs.shr(320)", b).unwrap().text, "");
+            let cases: &[(i32, i32, &[u8], &str, u8, Option<u8>)] = &[
+                (0, 0, b"Hello, world!", "", 15, None),
+                (10, 20, b"Hi!", ", 9, 2", 9, Some(2)),
+                (11, 20, b"odd x", ", fg=3", 3, None),
+                (13, 21, b"two\nlines", ", 5, bg=0", 5, Some(0)),
+                (-3, 5, b"left", ", 1, 4", 1, Some(4)),
+                (-13, 5, b"lefter", ", 1", 1, None),
+                (300, 5, b"right", ", 2, 6", 2, Some(6)),
+                (315, 5, b"right", ", bg=7", 15, Some(7)),
+                (100, -4, b"top", ", 7, 1", 7, Some(1)),
+                (100, -9, b"gone\nback", ", 7, 1", 7, Some(1)),
+                (101, 196, b"bottom", ", 7", 7, None),
+                (-200, -200, b"far off", ", 1, 1", 1, Some(1)),
+                (40, 50, b"\x01\x7f\xe9|~ {}", ", 12, 3", 12, Some(3)),
+                (0, 100, &[b'W'; 80], ", 4, 5", 4, Some(5)),
+                (318, 150, b"a\nb\nc", ", 8, 10", 8, Some(10)),
+            ];
+            for &(x, y, s, rest, fg, bg) in cases {
+                text_case(&mut r, x, y, s, rest, fg, bg, &f8, b);
+            }
+            // a 640 line in the cell: line y's mode decides, as blit's
+            assert_eq!(r.exec("iigs.scb(53, 0x80)", b).unwrap().text, "");
+            text_case(&mut r, 20, 50, b"mixed", ", 6, 1", 6, Some(1), &f8, b);
+            // 640: four pixels a byte; a default fg is 3 there
+            assert_eq!(r.exec("iigs.shr(640)", b).unwrap().text, "");
+            let cases: &[(i32, i32, &[u8], &str, u8, Option<u8>)] = &[
+                (0, 0, b"Hello, world!", "", 3, None),
+                (4, 8, b"Hi", ", 1, 2", 1, Some(2)),
+                (5, 8, b"odd", ", 2", 2, None),
+                (6, 9, b"six\nseven", ", 3, 0", 3, Some(0)),
+                (7, 9, b"seven", ", 1, 3", 1, Some(3)),
+                (-5, 30, b"left", ", 2, 1", 2, Some(1)),
+                (630, 30, b"right", ", 2, 1", 2, Some(1)),
+                (100, 195, b"bottom", ", 1, 0", 1, Some(0)),
+                (0, 100, &[b'M'; 80], ", 2, 1", 2, Some(1)),
+            ];
+            for &(x, y, s, rest, fg, bg) in cases {
+                text_case(&mut r, x, y, s, rest, fg, bg, &f8, b);
+            }
+        }
+    }
+
+    /// text_at(font=...): a str or bytearray of 95 glyphs of h rows (h =
+    /// len // 95), read at the call; a 12-tall font draws its exact bytes,
+    /// and a newline goes down 12; font=iigs.font() is the default; a length
+    /// that isn't a whole number of glyphs is refused, nothing drawn.
+    #[test]
+    fn iigs_text_at_takes_a_custom_font() {
+        let f12: Vec<u8> = (0..95 * 12).map(|i| (i * 37 + i / 12 * 11 + 5) as u8).collect();
+        let f12s: Vec<String> = f12.iter().map(|v| v.to_string()).collect();
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            r.load_program(&format!("import iigs\nf12 = bytearray([{}])\n", f12s.join(", "))).unwrap();
+            assert_eq!(r.exec("run()", b).unwrap().text, "");
+            assert_eq!(r.exec("iigs.shr(320)", b).unwrap().text, "");
+            text_case(&mut r, 9, 30, b"Tall\nfont!", ", 6, 1, f12", 6, Some(1), &f12, b);
+            text_case(&mut r, 4, 190, b"edge", ", font=f12, fg=2", 2, None, &f12, b);
+            // a str font: its characters' bytes
+            assert_eq!(r.exec("s12 = ''.join([chr(c) for c in f12])", b).unwrap().text, "");
+            text_case(&mut r, 21, 3, b"str font", ", 3, None, s12", 3, None, &f12, b);
+            // font=iigs.font() is the default, byte for byte
+            let f8 = font8();
+            text_case(&mut r, 3, 60, b"Same as default", ", 11, 2, iigs.font()", 11, Some(2), &f8, b);
+            assert_eq!(r.exec("iigs.shr(640)", b).unwrap().text, "");
+            text_case(&mut r, 6, 60, b"Tall 640", ", 1, 2, font=f12", 1, Some(2), &f12, b);
+            // refused: nothing drawn
+            assert_eq!(r.exec(SHR_PATTERN, b).unwrap().text, "");
+            let (before, _) = shr_now(&r);
+            for (line, err) in [
+                ("iigs.text_at(0, 0, 'x', font=bytearray(96))", "ValueError: text_at's font has 96 bytes; it needs a multiple of 95"),
+                ("iigs.text_at(0, 0, 'x', font='')", "ValueError: text_at's font has 0 bytes; it needs a multiple of 95"),
+                ("iigs.text_at(0, 0, 'x', font=[0] * 95)", "TypeError: text_at's font must be a bytearray or str, not list"),
+            ] {
+                assert_eq!(r.exec(line, b).unwrap().text, format!("{err}\n"), "{line}");
+            }
+            assert!(shr_now(&r).0 == before, "a refused call drew nothing");
+        }
+    }
+
+    /// text_at's refusals: its arguments' types and ranges, the colours on
+    /// a 640 line; nothing drawn.
+    #[test]
+    fn iigs_text_at_refuses_bad_arguments() {
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            assert_eq!(r.exec("import iigs; iigs.shr(320); iigs.scb(100, 0x80)", b).unwrap().text, "");
+            assert_eq!(r.exec(SHR_PATTERN, b).unwrap().text, "");
+            let (before, _) = shr_now(&r);
+            for (line, err) in [
+                ("iigs.text_at(0, 0, 5)", "TypeError: text_at's s must be a str or bytearray, not int"),
+                ("iigs.text_at(0, 0, 'x', 16)", "ValueError: color must be in range(0, 16)"),
+                ("iigs.text_at(0, 0, 'x', -1)", "ValueError: color must be in range(0, 16)"),
+                ("iigs.text_at(0, 0, 'x', 1, 16)", "ValueError: color must be in range(0, 16)"),
+                ("iigs.text_at(0, 100, 'x', 4)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.text_at(0, 100, 'x', 1, bg=4)", "ValueError: color must be in range(0, 4)"),
+                ("iigs.text_at(0, 0, 'x', 'a')", "TypeError: 'str' object cannot be interpreted as an integer"),
+                ("iigs.text_at('a', 0, 'x')", "TypeError: 'str' object cannot be interpreted as an integer"),
+                ("iigs.text_at(0, 0, 'x', 1, fg=2)", "TypeError: text_at() got multiple values for argument 'fg'"),
+                ("iigs.text_at(0, 0, 'x', colour=2)", "TypeError: text_at() got an unexpected keyword argument 'colour'"),
+                ("iigs.text_at(0, 0)", "TypeError: text_at expected at least 3 arguments, got 2"),
+                ("iigs.text_at(0, 0, 'x', 1, 2, None, 4)", "TypeError: text_at expected at most 6 arguments, got 7"),
+            ] {
+                assert_eq!(r.exec(line, b).unwrap().text, format!("{err}\n"), "{line}");
+            }
+            assert!(shr_now(&r).0 == before, "a refused call drew nothing");
+            // a bytearray's characters draw as a str's
+            assert_eq!(r.exec("print(iigs.text_at(0, 0, bytearray('ok'), bg=0) == iigs.text_at(0, 10, 'ok', bg=0))", b).unwrap().text, "True\n");
+            assert_eq!(r.m.sys.mem.slow[0x1_2000..0x1_2000 + 8 * 160][..8], r.m.sys.mem.slow[0x1_2000 + 10 * 160..0x1_2000 + 10 * 160 + 8]);
+            // an empty s draws nothing and returns x; a huge x comes back
+            // whole, plus 8 a character
+            assert_eq!(r.exec("print(iigs.text_at(7, 0, ''), iigs.text_at(10**6, 0, 'ab'), iigs.text_at(0, 0, 'ab\\ncde'))", b).unwrap().text, "7 1000016 24\n");
+        }
+    }
+
+    /// The bytes of the bytearray at `addr` (id()'s): its length at +4, its
+    /// data a str at +8, whose bytes start at +6.
+    fn bytes_of(r: &mut crate::threadsnake::Repl, addr: u32) -> Vec<u8> {
+        let mut rd = |a: u32| crate::cpu::Bus::read(&mut r.m.sys, a);
+        let n = rd(addr + 4) as u32 | (rd(addr + 5) as u32) << 8;
+        if n == 0 { return Vec::new(); }
+        let d = rd(addr + 8) as u32 | (rd(addr + 9) as u32) << 8 | (rd(addr + 10) as u32) << 16;
+        (0..n).map(|i| rd(d + 6 + i)).collect()
+    }
+
+    /// iigs.grab(x, y, w, h): the box's SHR bytes, packed as blit takes them
+    /// (whole bytes, line y's mode), what's off the screen 0; blit puts
+    /// them back exactly (save-under), at several places in both modes.
+    #[test]
+    fn iigs_grab_is_blits_inverse() {
+        // the model: rows y.., byte columns x / ppb.., 0 off the screen
+        fn model(pix: &[u8], bx: i32, y: i32, bw: i32, h: i32) -> Vec<u8> {
+            let mut o = Vec::new();
+            for r in y..y + h {
+                for c in bx..bx + bw {
+                    o.push(if (0..200).contains(&r) && (0..160).contains(&c) { pix[(r * 160 + c) as usize] } else { 0 });
+                }
+            }
+            o
+        }
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            for (mode, ppb) in [(320, 2), (640, 4)] {
+                assert_eq!(r.exec(&format!("import iigs; iigs.shr({mode})"), b).unwrap().text, "");
+                for (x, y, w, h) in [(10 * ppb / 2, 20, 4 * ppb, 4), (0, 0, mode, 200), (-2 * ppb, -2, 8 * ppb, 6),
+                                     (mode - 4 * ppb, 196, 8 * ppb, 8), (2 * ppb, 3, ppb, 1), (0, 0, 0, 5), (-4000 * ppb / 2, 300, 4 * ppb, 2)] {
+                    assert_eq!(r.exec(SHR_PATTERN, b).unwrap().text, "");
+                    let (pix, _) = shr_now(&r);
+                    let want = model(&pix, x / ppb, y, w / ppb, h);
+                    let o = r.exec(&format!("g = iigs.grab({x}, {y}, {w}, {h}); print(type(g).__name__, len(g), id(g))"), b).unwrap().text;
+                    let words: Vec<&str> = o.split_whitespace().collect();
+                    assert_eq!(words[..2], ["bytearray", &want.len().to_string()], "grab({x}, {y}, {w}, {h}) in {mode}: {o}");
+                    assert_eq!(bytes_of(&mut r, words[2].parse().unwrap()), want, "grab({x}, {y}, {w}, {h}) in {mode}");
+                    // the round trip leaves the screen as it was
+                    assert_eq!(r.exec(&format!("iigs.blit({x}, {y}, {w}, {h}, g)"), b).unwrap().text, "");
+                    assert!(shr_now(&r).0 == pix, "blit(grab()) changed the screen: ({x}, {y}, {w}, {h}) in {mode}");
+                    // and puts the box back on a cleared screen
+                    assert_eq!(r.exec(&format!("iigs.clear(0); iigs.blit({x}, {y}, {w}, {h}, g)"), b).unwrap().text, "");
+                    let (after, _) = shr_now(&r);
+                    for (i, (&a, &p)) in after.iter().zip(&pix).enumerate() {
+                        let (row, col) = ((i / 160) as i32, (i % 160) as i32);
+                        let inside = (y..y + h).contains(&row) && (x / ppb..(x + w) / ppb).contains(&col);
+                        assert_eq!(a, if inside { p } else { 0 }, "({x}, {y}, {w}, {h}) in {mode}: line {row}, byte {col}");
+                    }
+                }
+            }
+            for (line, err) in [
+                ("iigs.grab(2, 0, 8, 1)", "ValueError: grab's x and w must be multiples of 4 on a 640 line"),
+                ("iigs.grab(0, 0, 6, 1)", "ValueError: grab's x and w must be multiples of 4 on a 640 line"),
+                ("iigs.shr(320); iigs.grab(1, 0, 8, 1)", "ValueError: grab's x and w must be even on a 320 line"),
+                ("iigs.grab(0, 0, 7, 1)", "ValueError: grab's x and w must be even on a 320 line"),
+                ("iigs.grab(0, 0, -2, 1)", "ValueError: grab's w and h must be in range(0, 32768)"),
+                ("iigs.grab(0, 0, 2, 32768)", "ValueError: grab's w and h must be in range(0, 32768)"),
+                ("iigs.grab(0, 0, 'a', 1)", "TypeError: 'str' object cannot be interpreted as an integer"),
+                ("iigs.grab(0, 0, 2)", "TypeError: grab expected 4 arguments, got 3"),
+                ("iigs.grab(0, 0, 32766, 32767)", "MemoryError"),
+            ] {
+                assert_eq!(r.exec(line, b).unwrap().text, format!("{err}\n"), "{line}");
+            }
+        }
+    }
+
+    /// The text_at cost target (Maddy, 2026-10-19: about a frame, <= ~40,000
+    /// cycles): 80 characters at a whole-byte x, the native's own cycles
+    /// (entry to its end, the arguments included), in 640 (all 80 drawn)
+    /// and 320 (40 drawn, the rest clipped), transparent and opaque.
+    #[test]
+    fn iigs_text_at_costs_about_a_frame() {
+        let (entry, end) = (sym("tx_text"), sym("tx_end"));
+        let line = "W".repeat(80);
+        let mut bad = Vec::new();
+        for (mode, call, most) in [
+            (640, format!("iigs.text_at(0, 0, '{line}', 1)"), 40_000),
+            (640, format!("iigs.text_at(0, 0, '{line}', 1, 2)"), 40_000),
+            (320, format!("iigs.text_at(0, 0, '{line}', 1)"), 40_000),
+            (320, format!("iigs.text_at(0, 0, '{line}', 1, 2)"), 40_000),
+            (320, format!("iigs.text_at(1, 0, '{}', 1, 2)", "W".repeat(40)), u64::MAX),
+        ] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec(&format!("import iigs; iigs.shr({mode})"), 600).unwrap().text, "");
+            let (mut c0, mut c) = (None, None);
+            r.exec_hook(&call, 600, crate::threadsnake::EVERY, &mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == entry { c0 = Some(m.cpu.cycles); }
+                if pc == end && c.is_none() { c = Some(m.cpu.cycles - c0.unwrap()); }
+            }).unwrap();
+            let c = c.expect("tx_end reached");
+            eprintln!("{mode}: {call:.40}...: {c} cycles");
+            if c > most { bad.push(format!("{call}: {c} cycles, over {most}")); }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     /// Graphics U7: the acceptance demo, examples/sprites.py (8 balls by
     /// blit over a palette-streamed starfield, paced by vbl, timed by
     /// ticks) runs to its end at a steady rate: every update the same
@@ -2253,7 +2610,7 @@ mod tests {
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'fill', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'ticks', 'tone', 'vbl', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'copy', 'draw', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -3047,7 +3404,8 @@ pea0:   php
     /// to its end (ig_none, or a sprite's compile's sp_made), on the
     /// dearest draws in both modes: fills, rect, line, clear, shr, hgr, a
     /// compiled sprite's draw and compile, blit plain and keyed (its first
-    /// keyed call, so its tables are made), copy up and down. In wall time
+    /// keyed call, so its tables are made), copy up and down, text_at's
+    /// paths and grab (ending at tx_end, gb_end). In wall time
     /// too (reviewer #31: $E1 stores stretch, and a slow-mode frame is
     /// ~17,000 cycles): every gap at most 75% of a frame in the emulator's
     /// ticks, in fast mode and in slow.
@@ -3055,6 +3413,7 @@ pea0:   php
     fn iigs_draws_sample_the_clock_by_work_well_under_a_frame_apart() {
         const FRAME_TICKS: u64 = crate::timing::LINES as u64 * crate::timing::TICKS_LINE; // 238,944
         let (tick, sync, done, made) = (sym("ig_gtick_l"), sym("ig_gsync"), sym("ig_none"), sym("sp_made"));
+        let (tx_end, gb_end) = (sym("tx_end"), sym("gb_end"));
         let mut bad = Vec::new();
         for (mode, draw, native, most) in [
             ("iigs.shr(320)", "iigs.fill(0, 0, 319, 199, 3)", "igb_fill", 70),
@@ -3076,6 +3435,18 @@ pea0:   php
             ("iigs.shr(320)", "iigs.copy(0, 8, 319, 199, 0, -8)", "sc_copy", 100),
             ("iigs.shr(320)", "iigs.copy(0, 0, 319, 191, 0, 8)", "sc_copy", 100),
             ("iigs.shr(640)", "iigs.copy(0, 0, 639, 191, 0, 8)", "sc_copy", 100),
+            // text_at and grab (2026-10-19): a screenful of text, aligned
+            // (the fast path) and at odd x (byte by byte), opaque and not;
+            // a long string clipped away; a full grab and a mostly-off one
+            ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25", "x = iigs.text_at(0, 0, s, 1, 2)", "tx_text", 400),
+            ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25", "x = iigs.text_at(0, 0, s, 1)", "tx_text", 400),
+            ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25", "x = iigs.text_at(1, 0, s, 1, 2)", "tx_text", 1500),
+            ("iigs.shr(640); s = ('W' * 80 + '\\n') * 25", "x = iigs.text_at(0, 0, s, 1, 2)", "tx_text", 400),
+            ("iigs.shr(640); s = ('W' * 80 + '\\n') * 25", "x = iigs.text_at(3, 0, s, 1)", "tx_text", 2000),
+            ("iigs.shr(320); s = 'W' * 20000", "x = iigs.text_at(0, 0, s)", "tx_text", 400),
+            ("iigs.shr(320); f = bytearray(95 * 40)", "x = iigs.text_at(0, 0, 'W' * 40, 1, 2, f)", "tx_text", 400),
+            ("iigs.shr(320)", "g = iigs.grab(0, 0, 320, 200)", "gb_grab", 100),
+            ("iigs.shr(640)", "g = iigs.grab(-320, -100, 1280, 160)", "gb_grab", 400),
         ] {
           for fast in [true, false] {
             let mut r = crate::threadsnake::Repl::boot().unwrap();
@@ -3092,12 +3463,12 @@ pea0:   php
                 let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
                 if pc == entry && !ended {
                     (on, last, lastt) = (true, m.cpu.cycles, m.sys.ticks);
-                } else if on && (pc == tick || pc == sync || pc == done || pc == made) {
+                } else if on && (pc == tick || pc == sync || pc == done || pc == made || pc == tx_end || pc == gb_end) {
                     gap = gap.max(m.cpu.cycles - last);
                     gapt = gapt.max(m.sys.ticks - lastt);
                     (last, lastt) = (m.cpu.cycles, m.sys.ticks);
                     if pc == tick { samples += 1; }
-                    if pc == done || pc == made { (on, ended) = (false, true); }
+                    if pc == done || pc == made || pc == tx_end || pc == gb_end { (on, ended) = (false, true); }
                 }
             }).unwrap();
             assert_eq!(o.text, "", "{draw}");

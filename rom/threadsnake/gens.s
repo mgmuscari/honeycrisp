@@ -728,6 +728,7 @@ bi_genpl:
         .byte 0, 0                                                  ; <sprite>, <draw>
         .byte 0                                                     ; <show3200>
         .byte 0                                                     ; <listdir>
+        .byte 0, 0, 0                                               ; <text_at>, <font>, <grab>
         .assert * - bi_genpl = BI_END, "a builtin without its generator entry"
         .assert BI_ZIP = 18 && BI_FROMKEYS = 39, "bi_genpl's order"
 
