@@ -13,7 +13,14 @@
 // - file: a path beside the manifest (resolved against its URL), never
 //   another host and never upward.
 // - Fields this format doesn't name are ignored, so a later one can add them.
+// - The format goes up only for a breaking change. An unknown format
+//   refuses the whole list, naming it. An unknown kind, or a need not met
+//   or not understood, still lists the disk, disabled, with the reason.
 // - Versions are immutable: a new version is a new file.
+//
+// The SHA-256 guards against a truncated or corrupted file and a stale
+// edge cache. It is not a signature: the list is unsigned and lives in the
+// same bucket. That is enough for guest data, which a disk is.
 
 export const FORMAT = 1;
 export const KINDS = ["library", "app", "data"];
@@ -30,8 +37,11 @@ const fail = (m) => { throw new LibraryError(m); };
 
 /** A manifest's text (and its URL, which files are relative to) as
  * { updated, disks: [{ id, name, kind, version, description, file, url,
- * bytes, sha256, needs }] }; anything else throws, saying what. */
-export function parseManifest(text, base) {
+ * bytes, sha256, needs, problem }] }; anything else throws, saying what.
+ * `problem` (else ""): why this Honeycrisp (version `have`) can't use a
+ * disk it still lists: a kind it doesn't know, or a need not met or not
+ * understood. */
+export function parseManifest(text, base, have = "") {
   let m;
   try { m = JSON.parse(text); } catch { fail("The library's list isn't JSON."); }
   if (!m || typeof m !== "object" || Array.isArray(m)) fail("That is not a library list (library.json).");
@@ -54,7 +64,6 @@ export function parseManifest(text, base) {
     const id = str("id");
     if (!ID.test(id)) bad("id", "must be lower-case letters, digits, '.', '_' or '-'");
     const kind = str("kind");
-    if (!KINDS.includes(kind)) bad("kind", `must be ${KINDS.join(", ")}`);
     const file = str("file");
     if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(file) || file.split("/").some((p) => p === "." || p === ".."))
       bad("file", "must be a path beside the library list");
@@ -62,9 +71,11 @@ export function parseManifest(text, base) {
     if (typeof d.sha256 !== "string" || !SHA.test(d.sha256)) bad("sha256", "must be 64 lower-case hex digits");
     if (seen.has(id)) fail(`Library entry ${id} is listed twice.`);
     seen.add(id);
+    const needs = str("needs", true);
     return {
       id, name: str("name"), kind, version: str("version"), description: str("description", true),
-      file, url: new URL(file, base).href, bytes: d.bytes, sha256: d.sha256, needs: str("needs", true),
+      file, url: new URL(file, base).href, bytes: d.bytes, sha256: d.sha256, needs,
+      problem: !KINDS.includes(kind) ? `A disk of kind "${kind}", which this Honeycrisp doesn't know.` : needsProblem(needs, have),
     };
   });
   return { updated: typeof m.updated === "string" ? m.updated : "", disks };
@@ -77,11 +88,13 @@ const ver = (s) => s.split(".").map((x) => parseInt(x, 10) || 0);
 const older = (a, b) => { const x = ver(a), y = ver(b); for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) < (y[i] ?? 0); return false; };
 
 /** "" when this Honeycrisp (`have`) meets a disk's `needs`; else why not.
- * Only "honeycrisp >= X.Y.Z" is understood; anything else is shown, not
- * enforced. */
+ * Only "honeycrisp >= X.Y.Z" is understood; anything else is a need this
+ * version can't vouch for (must-understand). */
 export function needsProblem(needs, have) {
-  const m = /^\s*honeycrisp\s*>=\s*(\d+(?:\.\d+){0,2})\s*$/i.exec(needs ?? "");
-  if (!m || !have || !older(have, m[1])) return "";
+  if (!needs?.trim()) return "";
+  const m = /^\s*honeycrisp\s*>=\s*(\d+(?:\.\d+){0,2})\s*$/i.exec(needs);
+  if (!m) return `Needs ${needs.trim()}, which this Honeycrisp doesn't understand.`;
+  if (!have || !older(have, m[1])) return "";
   return `Needs Honeycrisp ${m[1]} or later; this is ${have}.`;
 }
 
@@ -99,28 +112,21 @@ export function memoryCache() {
   return { get: async (k) => m.get(k) ?? null, put: async (k, v) => { m.set(k, v); }, drop: async (k) => { m.delete(k); } };
 }
 
-/** The cache in IndexedDB (database honeycrisp-library, store "disks"):
- * a disk's bytes under its sha256, the last good list under "list:URL".
- * `idb` is the browser's indexedDB; missing, refused or failing, every
- * read is a miss and every write is dropped. */
-export function idbCache(idb = globalThis.indexedDB) {
-  let db = null;
-  const open = () => db ??= new Promise((resolve, reject) => {
-    const r = idb.open("honeycrisp-library", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("disks");
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
-  });
+/** The cache in the page's IndexedDB, store "library" (store.js's openDb,
+ * the "honeycrisp" database v2): a disk's bytes under its sha256, the
+ * last good list under "list:URL". `open` resolves the database; missing,
+ * refused or failing, every read is a miss and every write is dropped. */
+export function idbCache(open) {
   const tx = async (mode, fn) => {
     const d = await open();
     return new Promise((resolve, reject) => {
-      const t = d.transaction("disks", mode), req = fn(t.objectStore("disks"));
+      const t = d.transaction("library", mode), req = fn(t.objectStore("library"));
       t.oncomplete = () => resolve(req?.result);
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error);
     });
   };
-  const safe = async (fn, miss) => { try { return idb ? await fn() : miss; } catch { return miss; } };
+  const safe = async (fn, miss) => { try { return open ? await fn() : miss; } catch { return miss; } };
   return {
     get: (k) => safe(() => tx("readonly", (s) => s.get(k)).then((v) => v ?? null), null),
     put: (k, v) => safe(() => tx("readwrite", (s) => s.put(v, k)), undefined),
@@ -133,7 +139,7 @@ export function idbCache(idb = globalThis.indexedDB) {
 /** The library at `url`. list(): the disks (from the network, or as last
  * seen when it can't be reached: `offline` true). get(disk): its bytes,
  * from the cache or the network, checked against its sha256 either way. */
-export function openLibrary({ url, fetch = globalThis.fetch.bind(globalThis), cache = idbCache() }) {
+export function openLibrary({ url, have = "", fetch = globalThis.fetch.bind(globalThis), cache = memoryCache() }) {
   const listKey = `list:${url}`;
   async function list() {
     let res;
@@ -141,12 +147,12 @@ export function openLibrary({ url, fetch = globalThis.fetch.bind(globalThis), ca
       res = await fetch(url, { cache: "no-cache" });
     } catch {
       const last = await cache.get(listKey);
-      if (last) return { ...parseManifest(last, url), offline: true };
+      if (last) return { ...parseManifest(last, url, have), offline: true };
       fail(`Can't reach the library at ${url}.`);
     }
     if (!res.ok) fail(`The library answered ${res.status} for ${url}.`);
     const text = await res.text();
-    const parsed = parseManifest(text, url);
+    const parsed = parseManifest(text, url, have);
     await cache.put(listKey, text);
     return { ...parsed, offline: false };
   }

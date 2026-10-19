@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { parseManifest, sha256Hex, memoryCache, idbCache, openLibrary, sizeLabel, needsProblem, DEFAULT_URL } from "../www/library.js";
+import { upgrade, DB_VERSION } from "../www/store.js";
 
 const BASE = "https://disks.example.test/lib/library.json";
 const bytes = (n, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
@@ -52,7 +53,7 @@ test("a missing or bad field names the disk and the field", () => {
     assert.throws(() => parseManifest(manifest([e]), BASE), new RegExp(field), field);
   }
   const bad = {
-    kind: "game", bytes: -1, sha256: "ABC", id: "Has Space", file: "https://evil.test/x.po",
+    bytes: -1, sha256: "ABC", id: "Has Space", file: "https://evil.test/x.po",
   };
   for (const [k, v] of Object.entries(bad)) assert.throws(() => parseManifest(manifest([entry({ [k]: v })]), BASE), new RegExp(k), `${k}=${v}`);
   assert.throws(() => parseManifest(manifest([entry({ bytes: 1.5 })]), BASE), /bytes/);
@@ -64,6 +65,16 @@ test("a file must stay beside the manifest: no other host, no scheme, no way up"
   for (const file of ["https://evil.test/x.po", "//evil.test/x.po", "/root.po", "../up.po", "a/../../up.po", "data:,x", "x.po?q=1", "x.po#f", ""]) {
     assert.throws(() => parseManifest(manifest([entry({ file })]), BASE), /file/, file);
   }
+});
+
+test("an unknown kind or an unmet need still lists the disk, disabled with the reason", () => {
+  const m = parseManifest(manifest([entry({ kind: "game" }), entry({ id: "big", needs: "honeycrisp >= 9.0" }), entry({ id: "ok", needs: "" })]), BASE, "0.2.6");
+  assert.equal(m.disks.length, 3);
+  assert.match(m.disks[0].problem, /kind "game"/);
+  assert.equal(m.disks[1].problem, "Needs Honeycrisp 9.0 or later; this is 0.2.6.");
+  assert.equal(m.disks[2].problem, "");
+  assert.equal(parseManifest(manifest(), BASE, "0.2.6").disks[0].problem, "Needs Honeycrisp 0.2.7 or later; this is 0.2.6.");
+  assert.equal(parseManifest(manifest(), BASE, "0.2.7").disks[0].problem, "");
 });
 
 test("two disks with one id are refused (the manifest points at one version)", () => {
@@ -82,7 +93,8 @@ test("needs: honeycrisp >= X is checked against this page's version", () => {
   assert.equal(needsProblem("honeycrisp >= 0.2.5", "0.2.6"), "");
   assert.equal(needsProblem("honeycrisp >= 0.10.0", "0.9.9"), "Needs Honeycrisp 0.10.0 or later; this is 0.9.9.");
   assert.equal(needsProblem("honeycrisp >= 0.2.7", "0.2.6"), "Needs Honeycrisp 0.2.7 or later; this is 0.2.6.");
-  assert.equal(needsProblem("something else", "0.2.6"), "", "an unknown need is shown, not enforced");
+  assert.equal(needsProblem("something else", "0.2.6"), "Needs something else, which this Honeycrisp doesn't understand.", "must-understand");
+  assert.equal(needsProblem("honeycrisp >= 9.0", "0.2.6"), "Needs Honeycrisp 9.0 or later; this is 0.2.6.");
   assert.equal(needsProblem("honeycrisp >= 0.2.7", ""), "", "no version known: nothing enforced");
 });
 
@@ -181,16 +193,34 @@ test("a bad manifest from the network is refused, not cached over a good one", a
   assert.equal(off.disks[0].id, "deck");
 });
 
-test("with no storage at all (IndexedDB missing or throwing), it still works, uncached", async () => {
-  const throwing = { open() { throw new DOMException("denied", "SecurityError"); } };
-  const failing = { open() { const r = {}; queueMicrotask(() => { r.error = new Error("quota"); r.onerror?.(); }); return r; } };
-  for (const idb of [undefined, throwing, failing]) {
-    const cache = idbCache(idb);
+test("with no storage at all (IndexedDB missing, refused or failing), it still works, uncached", async () => {
+  const throwing = () => { throw new DOMException("denied", "SecurityError"); };
+  const failing = () => Promise.reject(new Error("quota"));
+  const brokenTx = async () => ({ transaction() { throw new DOMException("gone", "InvalidStateError"); } });
+  for (const open of [undefined, throwing, failing, brokenTx]) {
+    const cache = idbCache(open);
     assert.equal(await cache.get("x"), null);
     await cache.put("x", DECK); // no throw
     const lib = openLibrary({ url: BASE, fetch: fakeFetch({ [BASE]: manifest(), "https://disks.example.test/lib/deck-0.1.0.po": DECK }), cache });
     const got = await lib.get((await lib.list()).disks[0]);
     assert.equal(got.from, "network");
     assert.deepEqual(got.bytes, DECK);
+  }
+});
+
+// ---- The page's database: v2 adds the library store beside the files ------
+
+/** A database as onupgradeneeded sees it. */
+function fakeDb(stores) {
+  const names = new Set(stores);
+  return { names, objectStoreNames: { contains: (n) => names.has(n) }, createObjectStore(n) { if (names.has(n)) throw new Error(`${n} exists`); names.add(n); } };
+}
+
+test("the database is version 2: the files store kept, the library store added, from any older version", () => {
+  assert.equal(DB_VERSION, 2);
+  for (const [old, had] of [[0, []], [1, ["files"]], [2, ["files", "library"]]]) {
+    const db = fakeDb(had);
+    upgrade(db, old);
+    assert.deepEqual([...db.names].sort(), ["files", "library"], `from v${old}`);
   }
 });
