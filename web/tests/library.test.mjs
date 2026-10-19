@@ -308,3 +308,22 @@ test("the page's own database (store.js) is let go on a version change and never
     globalThis.indexedDB = saved;
   }
 });
+
+test("clear() forgets every cached disk and the last-seen list (Forget Remembered Files)", async () => {
+  for (const cache of [memoryCache(), idbCache(undefined)]) {
+    const net = fakeFetch({ [BASE]: manifest(), "https://disks.example.test/lib/deck-0.1.0.po": DECK });
+    const lib = openLibrary({ url: BASE, fetch: net, cache });
+    await lib.get((await lib.list()).disks[0]);
+    await cache.clear(); // no throw, with or without storage
+    assert.equal(await cache.get(hex(DECK)), null);
+    await assert.rejects(openLibrary({ url: BASE, fetch: offline, cache }).list(), /can't reach/i, "no list as last seen");
+  }
+});
+
+test("idbCache.clear() clears the library store", async () => {
+  const calls = [];
+  const store = { clear() { calls.push("clear"); return { result: undefined }; } };
+  const db = { transaction(name, mode) { calls.push(`${name}:${mode}`); const t = { objectStore: () => store }; queueMicrotask(() => t.oncomplete?.()); return t; } };
+  await idbCache(async () => db).clear();
+  assert.deepEqual(calls, ["library:readwrite", "clear"]);
+});

@@ -685,6 +685,9 @@ function setupsBox(draft, close) {
 
 async function forget() {
   await store.forgetFiles();
+  // A disk inserted from the library is a remembered file too: its cached
+  // copies and the last-seen list go with the rest.
+  await library.idbCache(library.openLibraryDb).clear();
   note("Remembered files forgotten.");
 }
 

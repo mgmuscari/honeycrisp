@@ -112,7 +112,7 @@ export async function sha256Hex(bytes) {
 /** A cache in memory (tests, and a stand-in where there's no storage). */
 export function memoryCache() {
   const m = new Map();
-  return { get: async (k) => m.get(k) ?? null, put: async (k, v) => { m.set(k, v); }, drop: async (k) => { m.delete(k); } };
+  return { get: async (k) => m.get(k) ?? null, put: async (k, v) => { m.set(k, v); }, drop: async (k) => { m.delete(k); }, clear: async () => { m.clear(); } };
 }
 
 let libraryDb = null;
@@ -156,6 +156,7 @@ export function idbCache(open) {
     get: (k) => safe(() => tx("readonly", (s) => s.get(k)).then((v) => v ?? null), null),
     put: (k, v) => safe(() => tx("readwrite", (s) => s.put(v, k)), undefined),
     drop: (k) => safe(() => tx("readwrite", (s) => s.delete(k)), undefined),
+    clear: () => safe(() => tx("readwrite", (s) => s.clear()), undefined),
   };
 }
 

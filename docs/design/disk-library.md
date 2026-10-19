@@ -45,7 +45,8 @@ retrocomputer. Her calls:
     store in the page's `honeycrisp` one: upgrading that would make an
     older page's v1 open fail and silently stop remembering ROMs and
     disks (lead #L5). It is used only when files are remembered
-    (Preferences); otherwise nothing is kept;
+    (Preferences); otherwise nothing is kept. Forget Remembered Files
+    empties it (cached disks and the last-seen list) with the rest;
   - the last good list is kept too. Any failure to get a good list (no
     network, a non-2xx status, a body that isn't JSON such as a captive
     portal's page, an unknown format, a bad entry) shows the list as last

@@ -271,6 +271,12 @@ try {
   const fromCache = await until("the cached insert", `() => { const s = document.getElementById("library-status").dataset.text; return /drive 1/.test(s) && s; }`);
   check("a disk inserts from this browser's copy", fromCache === "Library Demo 0.1.0 is in drive 1, from this browser's copy." && (await label("disk0")).startsWith("libdemo-"), fromCache);
   check("and the library heard nothing", asked.length === before);
+
+  // ---- 7. Forget Remembered Files forgets the library's copies too ---------
+  await act("forget");
+  const left = await until("the library database emptied", `() => new Promise((resolve) => { const r = indexedDB.open("honeycrisp-library");
+    r.onsuccess = () => { const q = r.result.transaction("library").objectStore("library").getAllKeys(); q.onsuccess = () => { r.result.close(); resolve(q.result.length === 0 ? "empty" : null); }; }; })`, 10_000).catch(() => "not empty");
+  check("Forget Remembered Files empties the library's database (disks and the last-seen list)", left === "empty", left);
 } catch (e) {
   console.log(`FAIL ${e.message}`);
   failed++;
