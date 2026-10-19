@@ -108,9 +108,15 @@ test("needs: honeycrisp >= X is checked against this page's version", () => {
   assert.equal(needsProblem("honeycrisp >= 0.2.7", ""), "", "no version known: nothing enforced");
 });
 
-test("the default library is the site's own, beside the page (the website session serves it)", () => {
-  assert.equal(DEFAULT_URL, "./library/library.json");
-  assert.equal(libraryHref(DEFAULT_URL, "https://example.test/honeycrisp/index.html"), "https://example.test/honeycrisp/library/library.json");
+test("the default library is the website session's, at disks.ontologi.dev", () => {
+  assert.equal(DEFAULT_URL, "https://disks.ontologi.dev/library.json");
+  assert.equal(libraryHref(DEFAULT_URL, "https://esoterica.ontologi.social/honeycrisp/"), DEFAULT_URL);
+});
+
+test("a disk at disks/<id>-<version>.po resolves beside the list, under disks/", () => {
+  const m = parseManifest(manifest([entry({ file: "disks/deck-0.1.0.po" })]), "https://disks.ontologi.dev/library.json");
+  assert.equal(m.disks[0].url, "https://disks.ontologi.dev/disks/deck-0.1.0.po");
+  assert.equal(m.disks[0].file, "disks/deck-0.1.0.po");
 });
 
 test("libraryHref takes a URL relative to the page or an http(s) one, and nothing else", () => {

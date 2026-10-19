@@ -25,9 +25,9 @@
 export const FORMAT = 1;
 export const KINDS = ["library", "app", "data"];
 
-/** The site's own library, beside the page: the website session serves
- * it (Maddy: Cloudflare is its job); scripts/pack-disk.sh stages it. */
-export const DEFAULT_URL = "./library/library.json";
+/** The website session's library (Maddy: Cloudflare is its job; scripts/pack-disk.sh
+ * stages what it uploads): library.json at the root, images at disks/. */
+export const DEFAULT_URL = "https://disks.ontologi.dev/library.json";
 
 /** The library's URL as typed (relative to the page, or http(s)), as an
  * absolute href; anything else throws, saying what. */

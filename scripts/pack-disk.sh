@@ -8,7 +8,9 @@
 #
 #   scripts/pack-disk.sh [options] <folder|image.po> <id> <version>
 #
-#   --out DIR          the staging folder (default dist/library/, ignored by git)
+#   --out DIR          the staging folder (default dist/library/, ignored by
+#                      git), laid out as the bucket: library.json at the
+#                      root, images at disks/<id>-<version>.po
 #   --from FILE|URL    the library.json now served, to plan against. Default:
 #                      the staging folder's own library.json if it has one
 #                      (so packs accumulate), else none (a new library).
@@ -114,13 +116,17 @@ fi
 action=$(node "$root/scripts/library-manifest.mjs" "$current" "$work/library.json" "$work/entry.json") || exit 1
 
 # 5. Stage: the image (never replaced by other bytes), then the list.
-mkdir -p "$out"
-if [ -f "$out/$file" ] && [ "$(shasum -a 256 "$out/$file" | cut -d' ' -f1)" != "$sha" ]; then
-  die "$out/$file holds other bytes; versions are immutable"
+# The bucket's layout: disks/<id>-<version>.po (immutable) beside
+# library.json at the root (the only mutable object); the list's `file`
+# is that same relative path.
+key="disks/$file"
+mkdir -p "$out/disks"
+if [ -f "$out/$key" ] && [ "$(shasum -a 256 "$out/$key" | cut -d' ' -f1)" != "$sha" ]; then
+  die "$out/$key holds other bytes; versions are immutable"
 fi
-cp "$img" "$out/.$file.tmp" && mv "$out/.$file.tmp" "$out/$file"
+cp "$img" "$out/disks/.$file.tmp" && mv "$out/disks/.$file.tmp" "$out/$key"
 cp "$work/library.json" "$out/.library.json.tmp" && mv "$out/.library.json.tmp" "$out/library.json"
-echo "staged ($action) in $out: $file, library.json"
-echo "for the website session: upload $file first, then library.json"
-echo "  $file: Content-Type application/octet-stream; Cache-Control: public, max-age=31536000, immutable"
+echo "staged ($action) in $out: $key, library.json"
+echo "for the website session: upload $key first, then library.json"
+echo "  $key: Content-Type application/octet-stream; Cache-Control: public, max-age=31536000, immutable"
 echo "  library.json: Content-Type application/json; Cache-Control: no-cache"

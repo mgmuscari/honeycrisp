@@ -14,7 +14,7 @@ import { planManifest, diskEntry } from "../../scripts/library-manifest.mjs";
 import { parseManifest } from "../www/library.js";
 const SHA_A = "a".repeat(64), SHA_B = "b".repeat(64);
 const NOW = new Date("2026-10-19T09:00:00Z");
-const deck = (over = {}) => ({ id: "deck", version: "0.1.0", file: "deck-0.1.0.po", bytes: 143360, sha256: SHA_A, ...over });
+const deck = (over = {}) => ({ id: "deck", version: "0.1.0", file: "disks/deck-0.1.0.po", bytes: 143360, sha256: SHA_A, ...over });
 const current = (disks, extra = {}) => JSON.stringify({ format: 1, updated: "2026-10-01T00:00:00Z", disks, ...extra });
 
 test("the first pack makes a format 1 list with the one disk", () => {
@@ -23,14 +23,14 @@ test("the first pack makes a format 1 list with the one disk", () => {
   const m = JSON.parse(p.text);
   assert.equal(m.format, 1);
   assert.equal(m.updated, "2026-10-19T09:00:00.000Z");
-  assert.deepEqual(m.disks, [{ id: "deck", name: "deck UI library", kind: "library", version: "0.1.0", description: "Windows.", file: "deck-0.1.0.po", bytes: 143360, sha256: SHA_A, needs: "honeycrisp >= 0.2.7" }]);
+  assert.deepEqual(m.disks, [{ id: "deck", name: "deck UI library", kind: "library", version: "0.1.0", description: "Windows.", file: "disks/deck-0.1.0.po", bytes: 143360, sha256: SHA_A, needs: "honeycrisp >= 0.2.7" }]);
   assert.doesNotThrow(() => parseManifest(p.text, "https://x.test/library.json"), "the page reads what the script writes");
 });
 
 test("a new version replaces the old entry, keeping what wasn't given, and other disks and unknown fields", () => {
-  const old = { id: "deck", name: "deck UI library", kind: "library", version: "0.1.0", description: "Windows.", file: "deck-0.1.0.po", bytes: 143360, sha256: SHA_A, needs: "honeycrisp >= 0.2.7", icon: "deck.png" };
-  const other = { id: "demo", name: "Demo", kind: "app", version: "1.0.0", file: "demo-1.0.0.po", bytes: 143360, sha256: SHA_B, later: true };
-  const p = planManifest(current([old, other], { mirror: "x" }), deck({ version: "0.2.0", file: "deck-0.2.0.po", sha256: SHA_B }), NOW);
+  const old = { id: "deck", name: "deck UI library", kind: "library", version: "0.1.0", description: "Windows.", file: "disks/deck-0.1.0.po", bytes: 143360, sha256: SHA_A, needs: "honeycrisp >= 0.2.7", icon: "deck.png" };
+  const other = { id: "demo", name: "Demo", kind: "app", version: "1.0.0", file: "disks/demo-1.0.0.po", bytes: 143360, sha256: SHA_B, later: true };
+  const p = planManifest(current([old, other], { mirror: "x" }), deck({ version: "0.2.0", file: "disks/deck-0.2.0.po", sha256: SHA_B }), NOW);
   assert.equal(p.action, "replace");
   assert.equal(p.previous.version, "0.1.0");
   const m = JSON.parse(p.text);
@@ -54,7 +54,7 @@ test("the same version with the same bytes changes nothing", () => {
 });
 
 test("going back to an older version is refused", () => {
-  assert.throws(() => planManifest(current([{ ...deck({ version: "0.3.0", file: "deck-0.3.0.po" }), name: "d", kind: "library" }]), deck(), NOW), /lists deck 0\.3\.0, newer than 0\.1\.0/);
+  assert.throws(() => planManifest(current([{ ...deck({ version: "0.3.0", file: "disks/deck-0.3.0.po" }), name: "d", kind: "library" }]), deck(), NOW), /lists deck 0\.3\.0, newer than 0\.1\.0/);
 });
 
 test("a current list the page can't read is refused, not overwritten", () => {
@@ -69,7 +69,7 @@ test("the entry itself is checked as the page would check it", () => {
 });
 
 test("diskEntry names the file for the id and version", () => {
-  assert.deepEqual(diskEntry({ id: "deck", version: "0.1.0", bytes: 5, sha256: SHA_A }), { id: "deck", version: "0.1.0", file: "deck-0.1.0.po", bytes: 5, sha256: SHA_A });
+  assert.deepEqual(diskEntry({ id: "deck", version: "0.1.0", bytes: 5, sha256: SHA_A }), { id: "deck", version: "0.1.0", file: "disks/deck-0.1.0.po", bytes: 5, sha256: SHA_A });
 });
 
 
@@ -95,12 +95,13 @@ test("pack writes the checked image and the new list into the staging folder, an
   const r = pack(["--out", out, "--name", "deck UI library", "--description", "Windows.", "--needs", "honeycrisp >= 0.2.7", join(work, "v1"), "deck", "0.1.0"]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /checked: .*ok/);
-  assert.deepEqual(readdirSync(out).sort(), ["deck-0.1.0.po", "library.json"]);
-  const sha = shaOf(join(out, "deck-0.1.0.po"));
+  assert.deepEqual(readdirSync(out).sort(), ["disks", "library.json"]);
+  assert.deepEqual(readdirSync(join(out, "disks")), ["deck-0.1.0.po"], "images under disks/");
+  const sha = shaOf(join(out, "disks/deck-0.1.0.po"));
   assert.match(r.stdout, new RegExp(`sha256 ${sha}`));
   const m = parseManifest(readFileSync(join(out, "library.json"), "utf8"), "https://x.test/library/library.json");
-  assert.deepEqual([m.disks[0].name, m.disks[0].file, m.disks[0].sha256, m.disks[0].needs], ["deck UI library", "deck-0.1.0.po", sha, "honeycrisp >= 0.2.7"]);
-  assert.match(r.stdout, /upload deck-0\.1\.0\.po first, then library\.json/);
+  assert.deepEqual([m.disks[0].name, m.disks[0].file, m.disks[0].sha256, m.disks[0].needs], ["deck UI library", "disks/deck-0.1.0.po", sha, "honeycrisp >= 0.2.7"]);
+  assert.match(r.stdout, /upload disks\/deck-0\.1\.0\.po first, then library\.json/);
   assert.equal(status(), before, "the repo is as it was");
 });
 
@@ -122,7 +123,7 @@ test("a second pack into the same staging folder adds to its list; --from a file
     assert.equal(u.status, 0, u.stderr);
     const m = parseManifest(readFileSync(join(out2, "library.json"), "utf8"), "https://x.test/l.json");
     assert.deepEqual(m.disks.map((d) => `${d.id} ${d.version}`), ["deck 0.2.0", "notes 1.0.0"]);
-    assert.deepEqual(readdirSync(out2).sort(), ["deck-0.2.0.po", "library.json"]);
+    assert.deepEqual(readdirSync(out2).sort(), ["disks", "library.json"]);
   } finally {
     server.close();
   }
@@ -131,7 +132,7 @@ test("a second pack into the same staging folder adds to its list; --from a file
 test("a published version with other bytes, or an older version, is refused, and the staging folder is untouched", { skip: noTool }, () => {
   const work = stage(), out = join(work, "staging");
   assert.equal(pack(["--out", out, join(work, "v1"), "deck", "0.2.0"]).status, 0);
-  const list = readFileSync(join(out, "library.json"), "utf8"), img = shaOf(join(out, "deck-0.2.0.po"));
+  const list = readFileSync(join(out, "library.json"), "utf8"), img = shaOf(join(out, "disks/deck-0.2.0.po"));
   const other = pack(["--out", out, join(work, "v2"), "deck", "0.2.0"]);
   assert.notEqual(other.status, 0);
   assert.match(other.stderr, /immutable/);
@@ -139,8 +140,9 @@ test("a published version with other bytes, or an older version, is refused, and
   assert.notEqual(older.status, 0);
   assert.match(older.stderr, /newer than 0\.1\.0/);
   assert.equal(readFileSync(join(out, "library.json"), "utf8"), list);
-  assert.equal(shaOf(join(out, "deck-0.2.0.po")), img);
-  assert.deepEqual(readdirSync(out).sort(), ["deck-0.2.0.po", "library.json"]);
+  assert.equal(shaOf(join(out, "disks/deck-0.2.0.po")), img);
+  assert.deepEqual(readdirSync(out).sort(), ["disks", "library.json"]);
+  assert.deepEqual(readdirSync(join(out, "disks")), ["deck-0.2.0.po"]);
 });
 
 test("the default staging folder is dist/library/ (ignored by git)", { skip: noTool }, () => {

@@ -14,9 +14,10 @@ import { parseManifest, FORMAT } from "../web/www/library.js";
 const BASE = "https://library.invalid/library.json";
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 
-/** The entry's file: `ID-VERSION.po`, a new file for every version. */
+/** The entry's file: `disks/ID-VERSION.po` beside library.json, a new file for
+ * every version (library.json, at the root, is the only mutable object). */
 export function diskEntry({ id, version, bytes, sha256 }) {
-  return { id, version, file: `${id}-${version}.po`, bytes, sha256 };
+  return { id, version, file: `disks/${id}-${version}.po`, bytes, sha256 };
 }
 
 const parts = (v) => v.split(/[.-]/).slice(0, 3).map(Number);

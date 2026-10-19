@@ -1,8 +1,10 @@
 // The Disk Library (File > Disk Library...) in headless Chrome, against a
-// local static server standing in for R2: a library.json and two disks
+// local static server standing in for disks.ontologi.dev (library.json and
+// disks/<id>-<version>.po, the bucket's layout), two disks
 // built by honeycrisp-disk. It checks that:
 // - nothing is asked of the library until the window opens; the default is
-//   the site's own ./library/library.json;
+//   https://disks.ontologi.dev/library.json (blocked in Chrome here: a test
+//   never reaches the real library);
 // - a tampered file is refused (and drive 1 stays empty);
 // - both disks insert, the machine boots, and Threadsnake's os.listdir
 //   (typed by a Pythia agent, answered by the mock model) shows their files;
@@ -47,24 +49,23 @@ const folder = (name, files) => {
   return dir;
 };
 const lib = join(work, "lib");
-mkdirSync(lib);
-execFileSync(tool, [folder("libdemo", { "hello_lib.py": "def hello():\n    print('hello from the library')\n", "notes.txt": "A demo disk.\n" }), join(lib, "libdemo-0.1.0.po"), "--name", "LIBDEMO"]);
-execFileSync(tool, [folder("libdata", { "numbers.txt": "1 2 3\n" }), join(lib, "libdata-1.0.0.po"), "--800k", "--name", "LIBDATA"]);
+mkdirSync(join(lib, "disks"), { recursive: true }); // the bucket's layout: library.json, disks/<id>-<version>.po
+execFileSync(tool, [folder("libdemo", { "hello_lib.py": "def hello():\n    print('hello from the library')\n", "notes.txt": "A demo disk.\n" }), join(lib, "disks/libdemo-0.1.0.po"), "--name", "LIBDEMO"]);
+execFileSync(tool, [folder("libdata", { "numbers.txt": "1 2 3\n" }), join(lib, "disks/libdata-1.0.0.po"), "--800k", "--name", "LIBDATA"]);
 const entry = (id, name, kind, version, file, description) => {
   const b = readFileSync(join(lib, file));
   return { id, name, kind, version, description, file, bytes: b.length, sha256: createHash("sha256").update(b).digest("hex"), needs: "honeycrisp >= 0.2.6" };
 };
-const DEMO = entry("libdemo", "Library Demo", "library", "0.1.0", "libdemo-0.1.0.po", "A module and a note, for the e2e.");
-const DATA = entry("libdata", "Library Data", "data", "1.0.0", "libdata-1.0.0.po", "Numbers on a 3.5-inch disk.");
+const DEMO = entry("libdemo", "Library Demo", "library", "0.1.0", "disks/libdemo-0.1.0.po", "A module and a note, for the e2e.");
+const DATA = entry("libdata", "Library Data", "data", "1.0.0", "disks/libdata-1.0.0.po", "Numbers on a 3.5-inch disk.");
 // A disk for a later Honeycrisp: listed, its buttons off, the reason shown.
 const FUTURE = { ...DEMO, id: "future", name: "Future Disk", needs: "honeycrisp >= 9.0" };
 writeFileSync(join(lib, "library.json"), JSON.stringify({ format: 1, updated: "2026-10-19T12:00:00Z", disks: [DEMO, DATA, FUTURE] }, null, 1));
 
-// ---- The page, and the stand-in for R2 (CORS for the page's origin) ---------
+// ---- The page, and the stand-in for disks.ontologi.dev (another origin, CORS
+// for the page's, as the real bucket allows its site and localhost) ---------
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
-const sameOrigin = []; // the page server asked for the default, same-origin library
 const page = createServer((req, res) => {
-  if (req.url.startsWith("/library/")) sameOrigin.push(req.url);
   if (req.url === "/seed") { res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html><title>seed</title>"); return; }
   const path = join(site, decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/\/$/, "/index.html"));
   if (!path.startsWith(site) || !existsSync(path)) { res.writeHead(404).end(); return; }
@@ -81,7 +82,7 @@ const r2 = createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", origin);
   const name = decodeURIComponent(new URL(req.url, "http://x").pathname).slice(1);
   const path = join(lib, name);
-  if (!/^[\w.-]+$/.test(name) || !existsSync(path)) { res.writeHead(404).end(); return; }
+  if (!/^(disks\/)?[\w.-]+$/.test(name) || !existsSync(path)) { res.writeHead(404).end(); return; }
   let body = readFileSync(path);
   if (tamper && name.endsWith(".po")) { body = Buffer.from(body); body[1024] ^= 0xff; }
   res.writeHead(200, { "Content-Type": name.endsWith(".json") ? "application/json" : "application/octet-stream" }).end(body);
@@ -126,6 +127,17 @@ const cdp = (method, params) => send(method, params, sessionId);
 listeners.push((m) => { if (m.method === "Page.javascriptDialogOpening") cdp("Page.handleJavaScriptDialog", { accept: true }).catch(() => {}); });
 await cdp("Page.enable");
 await cdp("Runtime.enable");
+// The real library is never reached from a test: Chrome blocks its host,
+// and every request for it is counted (and must have been blocked).
+const realAsked = [];
+let realBlocked = 0;
+const realIds = new Set();
+listeners.push((m) => {
+  if (m.method === "Network.requestWillBeSent" && m.params.request.url.includes("disks.ontologi.dev")) { realAsked.push(m.params.request.url); realIds.add(m.params.requestId); }
+  if (m.method === "Network.loadingFailed" && realIds.has(m.params.requestId) && m.params.blockedReason) realBlocked++;
+});
+await cdp("Network.enable");
+await cdp("Network.setBlockedURLs", { urls: ["*disks.ontologi.dev*"] });
 await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 
 async function page$(fn, ...args) {
@@ -182,15 +194,15 @@ try {
   const stores = await page$(`async () => new Promise((resolve) => { const r = indexedDB.open("honeycrisp"); r.onsuccess = () => { resolve({ v: r.result.version, s: [...r.result.objectStoreNames] }); r.result.close(); }; })`);
   check("the page's database is untouched: v1, files only", stores.v === 1 && stores.s.join() === "files", JSON.stringify(stores));
   await sleep(1000);
-  check("nothing is asked of the library on page load", asked.length === 0 && sameOrigin.length === 0, JSON.stringify([asked, sameOrigin]));
+  check("nothing is asked of the library on page load", asked.length === 0 && realAsked.length === 0, JSON.stringify([asked, realAsked]));
 
-  // ---- 2. The window: the site's own library (none here), then the stand-in --
+  // ---- 2. The window: the real library's URL (blocked here), then the stand-in --
   await act("library");
   await until("the window", `() => !document.getElementById("win-library").classList.contains("hidden")`);
   const deflt = await page$(`async () => document.querySelector('#win-library input[aria-label="Library"]').value`);
-  check("the default URL is the site's own library, beside the page", deflt === "./library/library.json", deflt);
-  const none = await until("the default to answer", `() => { const s = document.getElementById("library-status")?.dataset.text ?? ""; return /answered/.test(s) && s; }`, 15_000);
-  check("it is asked of this site only, and its absence is said", sameOrigin.join() === "/library/library.json" && asked.length === 0 && /answered 404/.test(none), `${none} ${JSON.stringify(sameOrigin)}`);
+  check("the default URL is the website session's library", deflt === "https://disks.ontologi.dev/library.json", deflt);
+  const none = await until("the default to fail", `() => { const s = document.getElementById("library-status")?.dataset.text ?? ""; return /reach/.test(s) && s; }`, 15_000);
+  check("it is asked only once the window opens (blocked in this test, so said)", realAsked.length === 1 && realBlocked === realAsked.length && asked.length === 0 && /Can't reach the library at https:\/\/disks\.ontologi\.dev\/library\.json/.test(none), `${none} ${JSON.stringify(realAsked)} blocked ${realBlocked}`);
   await field("#win-library", "Library", libraryUrl);
   await click("#win-library", "Load");
   const listed = await until("the list", `() => { const s = document.getElementById("library-status").dataset.text; return /disks/.test(s) && s; }`);

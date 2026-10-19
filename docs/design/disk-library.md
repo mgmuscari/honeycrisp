@@ -54,10 +54,14 @@ retrocomputer. Her calls:
     portal's page, an unknown format, a bad entry) shows the list as last
     seen, with its date and the reason; with none kept, the failure is
     the answer;
-  - the library URL is a setting. The default is the site's own,
-    `./library/library.json`, relative to the page (the website session
-    serves it there; to be confirmed by that session). A typed URL may
-    be a path on this site or http(s), nothing else;
+  - the library URL is a setting. The default is the website session's
+    library, `https://disks.ontologi.dev/library.json`. A typed URL may be
+    a path on this site or http(s), nothing else;
+  - **the bucket's layout** (settled by the website session): images at
+    `disks/<id>-<version>.po` (immutable), and `library.json` at the root,
+    the only mutable object. An entry's `file` is that relative path,
+    `disks/<id>-<version>.po`; a disk goes into the drive under its last
+    part, `<id>-<version>.po`;
   - nothing is fetched until the window is opened (privacy: no beacon
     on page load).
 - **Packing, not publishing** (Maddy, 2026-10-19: Cloudflare ops,
@@ -72,8 +76,9 @@ retrocomputer. Her calls:
      validates with the page's own parser, keeps fields it doesn't know,
      and refuses a version already listed with other bytes, or an older
      one;
-  5. writes `<staging>/<id>-<version>.po` and `<staging>/library.json`
-     (default `dist/library/`, ignored by git). An image already staged
+  5. writes `<staging>/disks/<id>-<version>.po` and
+     `<staging>/library.json`, the bucket's layout (default
+     `dist/library/`, ignored by git). An image already staged
      with other bytes is refused, and nothing in the folder changes
      unless the whole pack succeeds.
   - The website session uploads the image first, then `library.json`, so
@@ -92,8 +97,11 @@ retrocomputer. Her calls:
   - the SHA-256 check guards against a truncated or corrupted file and a
     stale edge cache. It is not a signature: the manifest is unsigned and
     is served beside the disks, which is enough for guest data;
-  - served from the page's own origin, no CORS is needed; a library on
-    another origin must allow GET from the site's origin.
+  - disks.ontologi.dev is another origin from the page: its CORS allows
+    GET and HEAD from esoterica.ontologi.social and localhost:8765 (as
+    Termavision's does). The e2e's stand-in is another origin too, with
+    CORS for the page's; Chrome blocks the real host there, so no test
+    reaches it.
 
 ## Verification
 

@@ -216,8 +216,9 @@ async function libraryWindow() {
     say(`Fetching ${d.name}...`);
     try {
       const { bytes, from } = await lib.get(d);
-      await load(`disk${n}`, new File([bytes], d.file));
-      if (files[`disk${n}`]?.name !== d.file) return say("");
+      const name = d.file.split("/").pop(); // disks/deck-0.1.0.po goes in as deck-0.1.0.po
+      await load(`disk${n}`, new File([bytes], name));
+      if (files[`disk${n}`]?.name !== name) return say("");
       say(`${d.name} ${d.version} is in drive ${n + 1}${from === "cache" ? ", from this browser's copy" : ""}.`);
     } catch (e) {
       say(e.message ?? String(e), true);
