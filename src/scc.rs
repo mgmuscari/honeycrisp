@@ -186,7 +186,7 @@ impl Channel {
     }
 
     /// Ticks to shift one character (start + 8 data + stop) out.
-    fn char_ticks(&self) -> u64 {
+    pub fn char_ticks(&self) -> u64 {
         let mult = [1.0, 16.0, 32.0, 64.0][(self.wr[4] >> 6) as usize];
         // WR11 D4-D3 pick the transmit clock: RTxC pin (the 3.6864 MHz
         // crystal on sheet 4), TRxC pin, BRG output, or DPLL. The BRG output

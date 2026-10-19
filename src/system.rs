@@ -31,6 +31,9 @@ pub struct System {
     pub rtc: Rtc,
     pub sound: Sound,
     pub scc: Scc,
+    /// The modem on the SCC's channel A (the modem port), when the machine
+    /// has one (off by default: design honeycrisp-modem, Consequences).
+    pub modem: Option<crate::modem::Modem>,
     pub iwm: Iwm,
     pub ticks: u64,
     line_start: u64,
@@ -94,6 +97,7 @@ impl System {
             rtc: Rtc::default(),
             sound: Sound::default(),
             scc: Scc::new(),
+            modem: None,
             iwm: Iwm::default(),
             ticks: 0,
             line_start: 0,
@@ -287,6 +291,7 @@ impl System {
         self.adb.now = self.line_start;
         self.sync_scc();
         let now = self.ticks;
+        if let Some(m) = self.modem.as_mut() { m.step(&mut self.scc.a, now); }
         for card in self.slots.iter_mut().flatten() { card.tick(now); }
         self.sound_ticks = self.line_start;
         // The clock chip's 1SEC pulse: advances the clock and sets the VGC
@@ -750,6 +755,30 @@ mod tests {
         s.write(0x00_C03F, 0x10);
         s.write(0x00_C03D, 0x5A);
         assert_eq!(s.sound.ram[0x1000], 0x5A);
+    }
+
+    #[test]
+    fn the_modem_answers_through_the_modem_port() {
+        let mut s = sys();
+        s.modem = Some(crate::modem::Modem::new(Box::new(crate::modem::Loopback::default())));
+        // A line of time at a time: the clock, then the line's work.
+        let lines = |s: &mut System, n: usize| for _ in 0..n {
+            s.ticks = s.line_start + TICKS_LINE;
+            s.end_line();
+        };
+        // The guest writes "AT\r" to channel A's data port, a byte at a time.
+        for &b in b"AT\r" {
+            s.io_write(0xC03B, b);
+            lines(&mut s, 20);
+        }
+        let mut got = Vec::new();
+        for _ in 0..2000 {
+            lines(&mut s, 1);
+            s.io_write(0xC039, 0);
+            if s.io_read(0xC039) & 1 != 0 { got.push(s.io_read(0xC03B)); }
+        }
+        assert_eq!(String::from_utf8_lossy(&got), "AT\r\r\nOK\r\n");
+        assert!(s.scc.b.tx.is_empty(), "channel B, the console, untouched");
     }
 
     fn with_board(site: crate::board::Site) -> System {

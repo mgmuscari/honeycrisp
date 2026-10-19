@@ -16,6 +16,7 @@ pub mod amp;
 pub mod board;
 pub mod sound;
 pub mod scc;
+pub mod modem;
 pub mod iwm;
 pub mod drive35;
 pub mod slot;

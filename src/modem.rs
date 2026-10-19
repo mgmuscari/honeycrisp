@@ -1,0 +1,1100 @@
+//! A Hayes-compatible modem on the SCC's channel A, the modem port
+//! (design honeycrisp-modem, Part 1). It sits between the channel's host
+//! side (`tx`, `rx`, the DCD/CTS pins, DTR from WR5) and a `Transport`
+//! that carries the bytes (a loopback here; TCP on the desktop, a
+//! WebSocket on the web).
+//!
+//! NOT-FROM-SCHEMATIC: a modem is outside the machine. The command set
+//! follows the Hayes AT conventions; the dialled "number" is a host:port.
+
+use std::collections::VecDeque;
+
+use crate::scc::Channel;
+use crate::timing::TICKS_PER_SECOND;
+
+/// How a dial reaches its host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    /// Plain TCP (`ATDT host:port`).
+    Tcp,
+    /// TCP with TLS done by Honeycrisp (`ATDT tls://host:port`).
+    Tls,
+    /// A WebSocket service (`ATDT wss://…`), dialled as a URL.
+    Ws,
+}
+
+/// A dialled destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub scheme: Scheme,
+    pub host: String,
+    pub port: u16,
+    /// The whole URL, for `Scheme::Ws`; empty otherwise.
+    pub url: String,
+}
+
+impl Target {
+    /// Parse the text after `ATD[T|P]`: `host[:port]`, `tls://host[:port]`,
+    /// `ws://…` or `wss://…`. Quotes and spaces are dropped, as a Hayes
+    /// modem drops them from a number.
+    pub fn parse(s: &str) -> Option<Target> {
+        let s: String = s.chars().filter(|&c| c != '"' && c != ' ').collect();
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("wss://") || lower.starts_with("ws://") {
+            let tls = lower.starts_with("wss://");
+            let rest = &s[if tls { 6 } else { 5 }..];
+            let auth = rest.split('/').next().unwrap_or("");
+            let (host, port) = split_port(auth, if tls { 443 } else { 80 })?;
+            return Some(Target { scheme: Scheme::Ws, host, port, url: s });
+        }
+        let (scheme, rest, default) = if lower.starts_with("tls://") {
+            (Scheme::Tls, &s[6..], 443)
+        } else if lower.starts_with("tcp://") {
+            (Scheme::Tcp, &s[6..], 23)
+        } else {
+            (Scheme::Tcp, &s[..], 23)
+        };
+        let (host, port) = split_port(rest, default)?;
+        Some(Target { scheme, host, port, url: String::new() })
+    }
+
+    /// `host:port`, with the scheme when it isn't plain TCP.
+    pub fn describe(&self) -> String {
+        match self.scheme {
+            Scheme::Tcp => format!("{}:{}", self.host, self.port),
+            Scheme::Tls => format!("tls://{}:{}", self.host, self.port),
+            Scheme::Ws => self.url.clone(),
+        }
+    }
+}
+
+fn split_port(s: &str, default: u16) -> Option<(String, u16)> {
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') || h.starts_with('[') => (h, p.parse().ok()?),
+        _ => (s, default),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || port == 0 { return None; }
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) { return None; }
+    Some((host.to_string(), port))
+}
+
+/// Why a dial didn't connect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The host refused the connection: `BUSY`.
+    Refused,
+    /// Anything else (no route, no such host, the policy, TLS): `NO CARRIER`,
+    /// with the reason readable by `ATI`.
+    Failed(String),
+}
+
+/// What a transport reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Connected,
+    Data(Vec<u8>),
+    /// The far end closed (or the connection broke).
+    Closed,
+    Failed(Failure),
+}
+
+/// Carries a call's bytes. Nothing here blocks: `dial` starts a call that
+/// completes later as `Event::Connected` or `Event::Failed`, which `poll`
+/// returns at a later step.
+pub trait Transport {
+    fn dial(&mut self, target: &Target);
+    fn send(&mut self, b: &[u8]);
+    fn poll(&mut self) -> Option<Event>;
+    fn close(&mut self);
+}
+
+/// Answers every dial and echoes what it's sent: the transport for tests
+/// and for a modem with nowhere to go.
+#[derive(Default)]
+pub struct Loopback {
+    events: VecDeque<Event>,
+    up: bool,
+}
+
+impl Transport for Loopback {
+    fn dial(&mut self, _target: &Target) {
+        self.up = true;
+        self.events.push_back(Event::Connected);
+    }
+    fn send(&mut self, b: &[u8]) {
+        if self.up && !b.is_empty() { self.events.push_back(Event::Data(b.to_vec())); }
+    }
+    fn poll(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+    fn close(&mut self) {
+        self.up = false;
+        self.events.clear();
+    }
+}
+
+/// One call, as the host's dial log records it. The guest can't write it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    /// Emulated time of the dial, in ticks.
+    pub at: u64,
+    pub target: String,
+    /// Certificate verification was turned off for this call.
+    pub cert_none: bool,
+    /// `CONNECT`, `BUSY`, `NO ANSWER`, `NO CARRIER: reason`, ...
+    pub result: String,
+    pub sent: u64,
+    pub received: u64,
+    /// How it ended: `remote`, `ATH`, `DTR`, `host: KILL`, ...
+    pub ended: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Code {
+    Ok,
+    Connect,
+    NoCarrier,
+    Error,
+    Busy,
+    NoAnswer,
+}
+
+impl Code {
+    fn text(self) -> &'static str {
+        match self {
+            Code::Ok => "OK",
+            Code::Connect => "CONNECT",
+            Code::NoCarrier => "NO CARRIER",
+            Code::Error => "ERROR",
+            Code::Busy => "BUSY",
+            Code::NoAnswer => "NO ANSWER",
+        }
+    }
+    fn number(self) -> u8 {
+        match self {
+            Code::Ok => 0,
+            Code::Connect => 1,
+            Code::NoCarrier => 3,
+            Code::Error => 4,
+            Code::Busy => 7,
+            Code::NoAnswer => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Taking commands. `connected` says whether a call is up behind it.
+    Command,
+    /// Waiting for the transport, until the deadline (S7).
+    Dialing { deadline: u64 },
+    /// Bytes pass through.
+    Online,
+}
+
+/// The user-settable state that ATZ and AT&F restore.
+#[derive(Clone)]
+struct Config {
+    echo: bool,
+    verbose: bool,
+    quiet: bool,
+    /// &C: 0 = DCD always on, 1 = DCD follows carrier.
+    dcd_follows: bool,
+    /// &D: what an on-to-off DTR does (0 ignore, 1 command mode, 2 hang
+    /// up, 3 hang up and reset).
+    dtr_mode: u8,
+    /// NET1: the telnet IAC filter.
+    telnet: bool,
+    s: [u8; 13],
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        // S0 rings to answer, S1 ring count, S2 escape '+', S3 CR, S4 LF,
+        // S5 BS, S6 dial-tone wait, S7 carrier wait (s), S8 comma pause,
+        // S9-S11 timings, S12 guard time (1/50 s).
+        let s = [0, 0, b'+', 13, 10, 8, 2, 50, 2, 6, 14, 95, 50];
+        Config { echo: true, verbose: true, quiet: false, dcd_follows: true, dtr_mode: 2, telnet: false, s }
+    }
+}
+
+/// The telnet filter's place in the incoming stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Telnet {
+    #[default]
+    Data,
+    Iac,
+    Verb(u8),
+    Sub,
+    SubIac,
+}
+
+const IAC: u8 = 255;
+const SB: u8 = 250;
+const SE: u8 = 240;
+const WILL: u8 = 251;
+const WONT: u8 = 252;
+const DO: u8 = 253;
+const DONT: u8 = 254;
+
+/// The longest command line; longer is ERROR.
+const MAX_LINE: usize = 255;
+/// The SCC's receive FIFO: the modem delivers no further ahead than this.
+const RX_FIFO: usize = 3;
+
+pub struct Modem {
+    transport: Box<dyn Transport>,
+    cfg: Config,
+    state: State,
+    /// A call is up (online, or in command mode after `+++`).
+    connected: bool,
+    line: Vec<u8>,
+    last: Vec<u8>,
+    /// Bytes for the guest, delivered one a character time.
+    out: VecDeque<u8>,
+    /// The far end's bytes that arrived in command mode, for ATO.
+    held: VecDeque<u8>,
+    next_rx: u64,
+    /// Escape characters held back, and the time of the last byte sent.
+    esc: u8,
+    last_tx: u64,
+    dtr: bool,
+    armed: bool,
+    disarmed_why: String,
+    now: u64,
+    log: Vec<Call>,
+    reason: Option<String>,
+    telnet: Telnet,
+    /// The SCC's rate, as CONNECT reports it.
+    baud: u32,
+}
+
+/// The nearest standard rate to the SCC's actual one, for CONNECT.
+fn standard_baud(char_ticks: u64) -> u32 {
+    const RATES: [u32; 13] = [110, 300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 38400, 57600, 115200];
+    let actual = (TICKS_PER_SECOND * 10) as f64 / char_ticks.max(1) as f64;
+    *RATES.iter().min_by(|a, b| {
+        let da = (actual / **a as f64).ln().abs();
+        let db = (actual / **b as f64).ln().abs();
+        da.total_cmp(&db)
+    }).unwrap()
+}
+
+impl Modem {
+    pub fn new(transport: Box<dyn Transport>) -> Self {
+        Modem {
+            transport,
+            cfg: Config::default(),
+            state: State::Command,
+            connected: false,
+            line: Vec::new(),
+            last: Vec::new(),
+            out: VecDeque::new(),
+            held: VecDeque::new(),
+            next_rx: 0,
+            esc: 0,
+            last_tx: 0,
+            dtr: false,
+            armed: true,
+            disarmed_why: String::new(),
+            now: 0,
+            log: Vec::new(),
+            reason: None,
+            telnet: Telnet::Data,
+            baud: 0,
+        }
+    }
+
+    /// The host's dial log, oldest first.
+    pub fn log(&self) -> &[Call] {
+        &self.log
+    }
+
+    /// A call is up.
+    pub fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Hang up from the host (KILL, Reset): the guest sees NO CARRIER and
+    /// the log records `why`.
+    pub fn hangup(&mut self, why: &str) {
+        if self.connected || matches!(self.state, State::Dialing { .. }) {
+            self.drop_call(why);
+            self.result(Code::NoCarrier);
+        }
+        self.state = State::Command;
+    }
+
+    /// Refuse every dial until `arm` (a KILL latches this, so a loop the
+    /// agent left behind can't redial).
+    pub fn disarm(&mut self, why: &str) {
+        self.hangup(why);
+        self.armed = false;
+        self.disarmed_why = why.to_string();
+    }
+
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// Run the modem up to `now` (ticks): take what the guest sent, poll
+    /// the transport, drive DCD, and hand the guest at most a character a
+    /// character time.
+    pub fn step(&mut self, ch: &mut Channel, now: u64) {
+        self.now = now;
+        self.baud = standard_baud(ch.char_ticks());
+        // DTR: the on-to-off edge.
+        let dtr = ch.dtr();
+        if self.dtr && !dtr && self.connected {
+            match self.cfg.dtr_mode {
+                1 => if self.state == State::Online { self.state = State::Command; self.result(Code::Ok); },
+                2 => { self.drop_call("DTR"); self.result(Code::NoCarrier); }
+                3 => { self.drop_call("DTR"); self.cfg = Config::default(); self.result(Code::NoCarrier); }
+                _ => {}
+            }
+        }
+        self.dtr = dtr;
+
+        let sent = std::mem::take(&mut ch.tx);
+        for b in sent { self.from_guest(b); }
+
+        while let Some(ev) = self.transport.poll() { self.event(ev); }
+
+        if let State::Dialing { deadline } = self.state {
+            if now >= deadline {
+                self.transport.close();
+                self.finish_dial("NO ANSWER");
+                self.state = State::Command;
+                self.result(Code::NoAnswer);
+            }
+        }
+        if self.state == State::Online && self.esc == 3 && now.saturating_sub(self.last_tx) >= self.guard() {
+            self.esc = 0;
+            self.state = State::Command;
+            self.result(Code::Ok);
+        }
+
+        ch.set_dcd(self.connected || !self.cfg.dcd_follows);
+
+        // One character a character time, never further ahead than the FIFO.
+        let char_ticks = ch.char_ticks();
+        while now >= self.next_rx && ch.rx.len() < RX_FIFO {
+            let Some(b) = self.out.pop_front() else { break };
+            ch.rx.push_back(b);
+            // After an idle spell the line starts again from now.
+            let base = if self.next_rx + char_ticks < now { now } else { self.next_rx };
+            self.next_rx = base + char_ticks;
+        }
+    }
+
+    fn guard(&self) -> u64 {
+        self.cfg.s[12] as u64 * TICKS_PER_SECOND / 50
+    }
+
+    fn from_guest(&mut self, b: u8) {
+        match self.state {
+            State::Online => self.online_byte(b),
+            State::Dialing { .. } => {
+                // Any key aborts a dial.
+                self.transport.close();
+                self.finish_dial("NO CARRIER: aborted");
+                self.state = State::Command;
+                self.result(Code::NoCarrier);
+            }
+            State::Command => self.command_byte(b),
+        }
+    }
+
+    fn online_byte(&mut self, b: u8) {
+        let esc_char = self.cfg.s[2];
+        let quiet_before = self.now.saturating_sub(self.last_tx) >= self.guard();
+        if esc_char <= 127 && b == esc_char && self.esc < 3 && (self.esc > 0 || quiet_before) {
+            self.esc += 1;
+        } else {
+            if self.esc > 0 {
+                let held = vec![esc_char; self.esc as usize];
+                self.esc = 0;
+                self.send(&held);
+            }
+            self.send(&[b]);
+        }
+        self.last_tx = self.now;
+    }
+
+    fn send(&mut self, b: &[u8]) {
+        let mut data = Vec::with_capacity(b.len());
+        for &c in b {
+            data.push(c);
+            if self.cfg.telnet && c == IAC { data.push(IAC); }
+        }
+        if let Some(call) = self.log.last_mut() { call.sent += b.len() as u64; }
+        self.transport.send(&data);
+    }
+
+    fn command_byte(&mut self, b: u8) {
+        if self.cfg.echo { self.out.push_back(b); }
+        let cr = self.cfg.s[3];
+        let bs = self.cfg.s[5];
+        if b == cr {
+            let line = std::mem::take(&mut self.line);
+            self.command_line(line);
+        } else if b == bs || b == 0x7F {
+            self.line.pop();
+        } else if b == b'\n' || b == 0 {
+        } else {
+            self.line.push(b & 0x7F);
+            if self.line.len() == 2 && self.line.eq_ignore_ascii_case(b"A/") {
+                self.line.clear();
+                if self.cfg.echo { self.out.push_back(cr); }
+                let last = self.last.clone();
+                self.command_line(last);
+            }
+        }
+    }
+
+    fn command_line(&mut self, line: Vec<u8>) {
+        if line.len() > MAX_LINE {
+            self.result(Code::Error);
+            return;
+        }
+        let text = String::from_utf8_lossy(&line).into_owned();
+        let Some(at) = text.to_ascii_uppercase().find("AT") else { return };
+        self.last = line.clone();
+        let body: Vec<char> = text[at + 2..].chars().collect();
+        match self.run(&body) {
+            Ok(Some(code)) => self.result(code),
+            Ok(None) => {}
+            Err(()) => self.result(Code::Error),
+        }
+    }
+
+    /// Run a command line's body. `Ok(None)` when the result comes later
+    /// (a dial) or was already given (ATO, ATI's text then OK).
+    fn run(&mut self, body: &[char]) -> Result<Option<Code>, ()> {
+        let mut i = 0;
+        let num = |i: &mut usize| -> Option<u32> {
+            let start = *i;
+            while *i < body.len() && body[*i].is_ascii_digit() { *i += 1; }
+            if *i == start { None } else { body[start..*i].iter().collect::<String>().parse().ok() }
+        };
+        while i < body.len() {
+            let c = body[i].to_ascii_uppercase();
+            i += 1;
+            match c {
+                ' ' => {}
+                'E' => self.cfg.echo = num(&mut i).unwrap_or(0) == 1,
+                'V' => self.cfg.verbose = num(&mut i).unwrap_or(0) == 1,
+                'Q' => self.cfg.quiet = num(&mut i).unwrap_or(0) == 1,
+                // Speaker, volume, result set: accepted, nothing to do.
+                'L' | 'M' | 'X' => { num(&mut i); }
+                'H' => {
+                    if num(&mut i).unwrap_or(0) != 0 { return Err(()); }
+                    if self.connected { self.drop_call("ATH"); }
+                }
+                'Z' => {
+                    num(&mut i);
+                    if self.connected { self.drop_call("ATZ"); }
+                    self.cfg = Config::default();
+                }
+                'I' => {
+                    num(&mut i);
+                    self.text_line("Honeycrisp modem (Hayes AT, dial-out over TCP)");
+                    if let Some(r) = self.reason.clone() { self.text_line(&format!("LAST: {r}")); }
+                }
+                'O' => {
+                    num(&mut i);
+                    if !self.connected { return Ok(Some(Code::NoCarrier)); }
+                    self.state = State::Online;
+                    self.last_tx = self.now;
+                    self.connect_result();
+                    let held: Vec<u8> = self.held.drain(..).collect();
+                    self.out.extend(held);
+                    return Ok(None);
+                }
+                'A' => return Err(()), // answering: not in this version (dial-out only)
+                'S' => {
+                    let n = num(&mut i).ok_or(())? as usize;
+                    if n >= self.cfg.s.len() { return Err(()); }
+                    match body.get(i) {
+                        Some('=') => {
+                            i += 1;
+                            let v = num(&mut i).ok_or(())?;
+                            if v > 255 { return Err(()); }
+                            self.cfg.s[n] = v as u8;
+                        }
+                        Some('?') => {
+                            i += 1;
+                            let v = format!("{:03}", self.cfg.s[n]);
+                            self.text_line(&v);
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                '&' => {
+                    let c = body.get(i).ok_or(())?.to_ascii_uppercase();
+                    i += 1;
+                    let n = num(&mut i).unwrap_or(0);
+                    match c {
+                        'F' => self.cfg = Config::default(),
+                        'C' => self.cfg.dcd_follows = n == 1,
+                        'D' if n <= 3 => self.cfg.dtr_mode = n as u8,
+                        'K' | 'W' | 'S' => {}
+                        _ => return Err(()),
+                    }
+                }
+                'N' => {
+                    // NET0 / NET1, as tcpser spells the telnet filter.
+                    let rest: String = body[i..].iter().take(2).collect::<String>().to_ascii_uppercase();
+                    if !rest.starts_with("ET") { return Err(()); }
+                    i += 2;
+                    self.cfg.telnet = num(&mut i).unwrap_or(0) == 1;
+                }
+                'D' => {
+                    let mut rest: String = body[i..].iter().collect();
+                    let first = rest.chars().next().map(|c| c.to_ascii_uppercase());
+                    if matches!(first, Some('T') | Some('P')) { rest.remove(0); }
+                    return self.dial(&rest).map(|_| None);
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(Some(Code::Ok))
+    }
+
+    fn dial(&mut self, number: &str) -> Result<(), ()> {
+        if self.connected { return Err(()); }
+        let Some(target) = Target::parse(number) else { return Err(()) };
+        self.log.push(Call { at: self.now, target: target.describe(), cert_none: false, result: String::new(), sent: 0, received: 0, ended: None });
+        if !self.armed {
+            let why = format!("disarmed by the host ({})", self.disarmed_why);
+            self.finish_dial(&format!("NO CARRIER: {why}"));
+            self.reason = Some(why);
+            self.result(Code::NoCarrier);
+            return Ok(());
+        }
+        self.reason = None;
+        self.telnet = Telnet::Data;
+        let wait = self.cfg.s[7].max(1) as u64 * TICKS_PER_SECOND;
+        self.state = State::Dialing { deadline: self.now + wait };
+        self.transport.dial(&target);
+        Ok(())
+    }
+
+    fn finish_dial(&mut self, result: &str) {
+        if let Some(call) = self.log.last_mut() {
+            if call.result.is_empty() { call.result = result.to_string(); }
+        }
+    }
+
+    fn event(&mut self, ev: Event) {
+        match (ev, self.state) {
+            (Event::Connected, State::Dialing { .. }) => {
+                self.finish_dial("CONNECT");
+                self.connected = true;
+                self.state = State::Online;
+                self.esc = 0;
+                self.last_tx = self.now;
+                self.connect_result();
+            }
+            (Event::Failed(f), State::Dialing { .. }) => {
+                self.state = State::Command;
+                match f {
+                    Failure::Refused => {
+                        self.finish_dial("BUSY");
+                        self.reason = Some("refused".into());
+                        self.result(Code::Busy);
+                    }
+                    Failure::Failed(why) => {
+                        self.finish_dial(&format!("NO CARRIER: {why}"));
+                        self.reason = Some(why);
+                        self.result(Code::NoCarrier);
+                    }
+                }
+            }
+            (Event::Data(d), _) if self.connected => {
+                if let Some(call) = self.log.last_mut() { call.received += d.len() as u64; }
+                let d = if self.cfg.telnet { self.filter_telnet(&d) } else { d };
+                if self.state == State::Online { self.out.extend(d); } else { self.held.extend(d); }
+            }
+            (Event::Closed, _) if self.connected => {
+                self.end_call("remote");
+                self.state = State::Command;
+                self.result(Code::NoCarrier);
+            }
+            _ => {}
+        }
+    }
+
+    /// Strip telnet commands from the far end's bytes, refusing every
+    /// option except the server's echo and suppress-go-ahead.
+    fn filter_telnet(&mut self, d: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(d.len());
+        let mut reply = Vec::new();
+        for &b in d {
+            self.telnet = match (self.telnet, b) {
+                (Telnet::Data, IAC) => Telnet::Iac,
+                (Telnet::Data, _) => { out.push(b); Telnet::Data }
+                (Telnet::Iac, IAC) => { out.push(IAC); Telnet::Data }
+                (Telnet::Iac, SB) => Telnet::Sub,
+                (Telnet::Iac, WILL | WONT | DO | DONT) => Telnet::Verb(b),
+                (Telnet::Iac, _) => Telnet::Data,
+                (Telnet::Verb(v), opt) => {
+                    match v {
+                        WILL if opt == 1 || opt == 3 => reply.extend([IAC, DO, opt]),
+                        WILL => reply.extend([IAC, DONT, opt]),
+                        DO => reply.extend([IAC, WONT, opt]),
+                        _ => {}
+                    }
+                    Telnet::Data
+                }
+                (Telnet::Sub, IAC) => Telnet::SubIac,
+                (Telnet::Sub, _) => Telnet::Sub,
+                (Telnet::SubIac, SE) => Telnet::Data,
+                (Telnet::SubIac, _) => Telnet::Sub,
+            };
+        }
+        if !reply.is_empty() { self.transport.send(&reply); }
+        out
+    }
+
+    /// Close the call from this side, recording why.
+    fn drop_call(&mut self, why: &str) {
+        self.transport.close();
+        if matches!(self.state, State::Dialing { .. }) {
+            self.finish_dial(&format!("NO CARRIER: {why}"));
+        }
+        self.end_call(why);
+        self.state = State::Command;
+    }
+
+    fn end_call(&mut self, why: &str) {
+        if self.connected {
+            if let Some(call) = self.log.last_mut() {
+                if call.ended.is_none() { call.ended = Some(why.to_string()); }
+            }
+        }
+        self.connected = false;
+        self.esc = 0;
+        self.held.clear();
+    }
+
+    fn connect_result(&mut self) {
+        if self.cfg.quiet { return; }
+        if self.cfg.verbose {
+            let baud = self.baud;
+            self.text_line(&format!("CONNECT {baud}"));
+        } else {
+            self.numeric(Code::Connect);
+        }
+    }
+
+    fn result(&mut self, code: Code) {
+        if self.cfg.quiet { return; }
+        if self.cfg.verbose { self.text_line(code.text()); } else { self.numeric(code); }
+    }
+
+    fn numeric(&mut self, code: Code) {
+        self.out.extend(code.number().to_string().bytes());
+        self.out.push_back(self.cfg.s[3]);
+    }
+
+    /// A verbose line: CR LF text CR LF.
+    fn text_line(&mut self, s: &str) {
+        let (cr, lf) = (self.cfg.s[3], self.cfg.s[4]);
+        self.out.extend([cr, lf]);
+        self.out.extend(s.bytes());
+        self.out.extend([cr, lf]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scc::Scc;
+    use crate::timing::TICKS_LINE;
+
+    /// A transport that plays back a script and records what it was sent.
+    #[derive(Default)]
+    struct Script {
+        on_dial: Vec<Event>,
+        events: VecDeque<Event>,
+        dialled: std::rc::Rc<std::cell::RefCell<Vec<Target>>>,
+        sent: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        closed: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Transport for Script {
+        fn dial(&mut self, t: &Target) {
+            self.dialled.borrow_mut().push(t.clone());
+            self.events.extend(self.on_dial.drain(..));
+        }
+        fn send(&mut self, b: &[u8]) { self.sent.borrow_mut().extend_from_slice(b); }
+        fn poll(&mut self) -> Option<Event> { self.events.pop_front() }
+        fn close(&mut self) { self.closed.set(self.closed.get() + 1); }
+    }
+
+    /// The modem on channel A, a guest that reads every byte, and the clock.
+    struct Rig {
+        scc: Scc,
+        m: Modem,
+        now: u64,
+        got: Vec<u8>,
+    }
+
+    impl Rig {
+        fn new(t: Box<dyn Transport>) -> Rig {
+            let mut r = Rig { scc: Scc::new(), m: Modem::new(t), now: 0, got: Vec::new() };
+            r.run(TICKS_LINE);
+            r
+        }
+        fn loopback() -> Rig { Rig::new(Box::new(Loopback::default())) }
+        /// Run the clock a line at a time, the guest reading as it goes.
+        fn run(&mut self, ticks: u64) {
+            let end = self.now + ticks;
+            while self.now < end {
+                self.now += TICKS_LINE;
+                self.m.step(&mut self.scc.a, self.now);
+                while let Some(b) = self.scc.a.rx.pop_front() { self.got.push(b); }
+            }
+        }
+        fn ms(&mut self, ms: u64) { self.run(ms * TICKS_PER_SECOND / 1000); }
+        fn send(&mut self, s: &str) {
+            self.scc.a.tx.extend_from_slice(s.as_bytes());
+            self.ms(50);
+        }
+        /// What the guest received since the last call.
+        fn take(&mut self) -> String {
+            String::from_utf8_lossy(&std::mem::take(&mut self.got)).into_owned()
+        }
+        fn dcd(&mut self) -> bool {
+            self.scc.write(1, 0x10);
+            self.scc.read(1) & 0x08 != 0
+        }
+        fn set_dtr(&mut self, on: bool) {
+            self.scc.write(1, 5);
+            self.scc.write(1, if on { 0xE8 } else { 0x68 });
+        }
+    }
+
+    #[test]
+    fn at_command_table() {
+        // (input, what the guest reads back), each on a fresh modem, echo off.
+        let table: &[(&str, &str)] = &[
+            ("AT\r", "\r\nOK\r\n"),
+            ("at\r", "\r\nOK\r\n"),
+            ("ATV0\r", "0\r"),
+            ("ATQ1\r", ""),
+            ("ATQ1V1\rATQ0\r", "\r\nOK\r\n"),
+            ("ATX4M0L0\r", "\r\nOK\r\n"),
+            ("AT&C1&D2&K0\r", "\r\nOK\r\n"),
+            ("ATS7=30S7?\r", "\r\n030\r\n\r\nOK\r\n"),
+            ("ATS2?\r", "\r\n043\r\n\r\nOK\r\n"),
+            ("ATS99=1\r", "\r\nERROR\r\n"),
+            ("ATS7=300\r", "\r\nERROR\r\n"),
+            ("ATY\r", "\r\nERROR\r\n"),
+            ("ATA\r", "\r\nERROR\r\n"),
+            ("ATH\r", "\r\nOK\r\n"),
+            ("ATO\r", "\r\nNO CARRIER\r\n"),
+            ("ATNET1\r", "\r\nOK\r\n"),
+            ("ATD\r", "\r\nERROR\r\n"),
+            ("ATDT bad host:23\r", "\r\nCONNECT"),
+            ("noise\r", ""),
+            ("ATQ\x08Q\r", "\r\nOK\r\n"),
+        ];
+        for (input, want) in table {
+            let mut r = Rig::loopback();
+            r.send("ATE0\r");
+            r.take();
+            r.send(input);
+            let got = r.take();
+            if input.contains("bad host") {
+                // Spaces are dropped from a number, as Hayes drops them.
+                assert!(got.starts_with(want), "{input:?} -> {got:?}");
+            } else {
+                assert_eq!(&got, want, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn echo_is_on_after_reset() {
+        let mut r = Rig::loopback();
+        r.send("AT\r");
+        assert_eq!(r.take(), "AT\r\r\nOK\r\n");
+        r.send("ATE0\r");
+        r.take();
+        r.send("ATZ\r");
+        assert_eq!(r.take(), "\r\nOK\r\n", "ATZ's own line isn't echoed");
+        r.send("AT\r");
+        assert_eq!(r.take(), "AT\r\r\nOK\r\n", "echo back on");
+    }
+
+    #[test]
+    fn a_slash_repeats_without_return() {
+        let mut r = Rig::loopback();
+        r.send("ATE0S7?\r");
+        r.take();
+        r.send("A/");
+        assert_eq!(r.take(), "\r\n050\r\n\r\nOK\r\n");
+    }
+
+    #[test]
+    fn identity_and_last_failure_reason() {
+        let t = Script { on_dial: vec![Event::Failed(Failure::Failed("certificate not trusted".into()))], ..Default::default() };
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0I\r");
+        let id = r.take();
+        assert!(id.contains("Honeycrisp modem") && id.ends_with("OK\r\n") && !id.contains("LAST"), "{id:?}");
+        r.send("ATDT tls://example.test:443\r");
+        assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
+        r.send("ATI\r");
+        assert!(r.take().contains("LAST: certificate not trusted"));
+    }
+
+    #[test]
+    fn target_parsing() {
+        let t = |s| Target::parse(s);
+        assert_eq!(t("bbs.example:6400"), Some(Target { scheme: Scheme::Tcp, host: "bbs.example".into(), port: 6400, url: String::new() }));
+        assert_eq!(t("\"bbs.example\"").unwrap().port, 23, "telnet by default");
+        assert_eq!(t("tls://example.test").unwrap(), Target { scheme: Scheme::Tls, host: "example.test".into(), port: 443, url: String::new() });
+        assert_eq!(t("TLS://Example.test:8443").unwrap().host, "Example.test");
+        let w = t("wss://echo.example/ws?x=1").unwrap();
+        assert_eq!((w.scheme, w.host.as_str(), w.port), (Scheme::Ws, "echo.example", 443));
+        assert_eq!(w.url, "wss://echo.example/ws?x=1");
+        assert_eq!(t("[::1]:23").unwrap().host, "::1");
+        assert_eq!(t("127.0.0.1:7").unwrap().port, 7);
+        assert!(t("").is_none());
+        assert!(t("host:0").is_none());
+        assert!(t("host:99999").is_none());
+        assert!(t("a/b:23").is_none());
+    }
+
+    #[test]
+    fn dial_connects_echoes_and_sets_dcd() {
+        let mut r = Rig::loopback();
+        r.send("ATE0\r");
+        r.take();
+        assert!(!r.dcd(), "no carrier before a call");
+        r.send("ATDT127.0.0.1:7\r");
+        let c = r.take();
+        assert!(c.starts_with("\r\nCONNECT "), "{c:?}");
+        assert!(r.dcd(), "carrier during a call");
+        r.send("hello");
+        assert_eq!(r.take(), "hello", "online: bytes pass through");
+        assert_eq!(r.m.log().len(), 1);
+        let call = &r.m.log()[0];
+        assert_eq!((call.target.as_str(), call.result.as_str(), call.sent, call.received), ("127.0.0.1:7", "CONNECT", 5, 5));
+    }
+
+    /// x16 clock from the BRG on PCLK: TC = 3579545 / (2 * 16 * 9600) - 2 = 9.65 -> 10.
+    fn baud_9600(r: &mut Rig) {
+        for (reg, v) in [(4, 0x44), (11, 0x50), (12, 10), (13, 0), (14, 0x03)] {
+            r.scc.write(1, reg);
+            r.scc.write(1, v);
+        }
+    }
+
+    #[test]
+    fn connect_reports_the_scc_baud() {
+        let mut r = Rig::loopback();
+        baud_9600(&mut r);
+        r.send("ATE0\r");
+        r.take();
+        r.send("ATDT127.0.0.1:7\r");
+        assert_eq!(r.take(), "\r\nCONNECT 9600\r\n");
+    }
+
+    #[test]
+    fn received_bytes_are_paced_at_the_baud() {
+        let mut r = Rig::loopback();
+        baud_9600(&mut r);
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.take();
+        let per_char = r.scc.a.char_ticks();
+        let n = 40u64;
+        r.scc.a.tx.extend(std::iter::repeat_n(b'x', n as usize));
+        let start = r.now;
+        while r.got.len() < n as usize { r.run(TICKS_LINE); }
+        let took = r.now - start;
+        assert!(took + TICKS_LINE >= (n - 1) * per_char, "{n} chars took {took} ticks, one is {per_char}");
+        assert!(took <= (n + 2) * per_char + 2 * TICKS_LINE, "no slower than the baud either: {took}");
+    }
+
+    #[test]
+    fn guarded_escape_and_back_online() {
+        let mut r = Rig::loopback();
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.take();
+        r.ms(1100);
+        r.send("+++");
+        r.ms(1100);
+        assert_eq!(r.take(), "\r\nOK\r\n", "escape to command mode, the + held back");
+        assert!(r.m.connected() && r.dcd(), "the call stays up");
+        r.send("ATO\r");
+        assert!(r.take().starts_with("\r\nCONNECT"));
+        r.send("ok");
+        assert_eq!(r.take(), "ok");
+    }
+
+    #[test]
+    fn plus_inside_data_is_data() {
+        let mut r = Rig::loopback();
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.take();
+        r.ms(1100);
+        r.send("a+++b");
+        r.ms(1500);
+        assert_eq!(r.take(), "a+++b", "no guard before: data");
+        r.ms(1100);
+        r.send("a+++");
+        r.ms(1500);
+        assert_eq!(r.take(), "a+++", "no guard before, silence after: still data");
+        r.ms(1100);
+        r.send("+++x");
+        r.ms(1500);
+        assert_eq!(r.take(), "+++x", "a byte after: the held + go out");
+        r.ms(1100);
+        r.send("ATS2=128\r");
+        assert_eq!(r.take(), "ATS2=128\r", "still online: data");
+    }
+
+    #[test]
+    fn escape_disabled_by_s2_over_127() {
+        let mut r = Rig::loopback();
+        r.send("ATE0S2=128DT127.0.0.1:7\r");
+        r.take();
+        r.ms(1100);
+        r.send("+++");
+        r.ms(1500);
+        assert_eq!(r.take(), "+++");
+    }
+
+    #[test]
+    fn ath_hangs_up_and_logs() {
+        let mut r = Rig::loopback();
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.ms(1100);
+        r.send("+++");
+        r.ms(1100);
+        r.take();
+        r.send("ATH\r");
+        assert_eq!(r.take(), "\r\nOK\r\n");
+        assert!(!r.m.connected() && !r.dcd());
+        assert_eq!(r.m.log()[0].ended.as_deref(), Some("ATH"));
+    }
+
+    #[test]
+    fn dtr_drop_hangs_up() {
+        let mut r = Rig::loopback();
+        r.set_dtr(true);
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.take();
+        r.set_dtr(false);
+        r.ms(10);
+        assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
+        assert!(!r.m.connected() && !r.dcd());
+        assert_eq!(r.m.log()[0].ended.as_deref(), Some("DTR"));
+    }
+
+    #[test]
+    fn dtr_ignored_with_and_d0() {
+        let mut r = Rig::loopback();
+        r.set_dtr(true);
+        r.send("ATE0&D0DT127.0.0.1:7\r");
+        r.take();
+        r.set_dtr(false);
+        r.ms(10);
+        assert!(r.m.connected());
+    }
+
+    #[test]
+    fn remote_close_is_no_carrier() {
+        let t = Script { on_dial: vec![Event::Connected, Event::Data(b"bye".to_vec()), Event::Closed], ..Default::default() };
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.ms(10);
+        let got = r.take();
+        assert!(got.ends_with("bye\r\nNO CARRIER\r\n"), "{got:?}");
+        assert!(!r.dcd());
+        assert_eq!(r.m.log()[0].ended.as_deref(), Some("remote"));
+    }
+
+    #[test]
+    fn refused_is_busy_and_timeout_is_no_answer() {
+        let t = Script { on_dial: vec![Event::Failed(Failure::Refused)], ..Default::default() };
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0\r");
+        r.take();
+        r.send("ATDT127.0.0.1:9\r");
+        assert_eq!(r.take(), "\r\nBUSY\r\n");
+        assert_eq!(r.m.log()[0].result, "BUSY");
+
+        let t = Script::default(); // never answers
+        let closed = t.closed.clone();
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0\r");
+        r.take();
+        r.send("ATS7=2DT127.0.0.1:9\r");
+        r.ms(1900);
+        assert_eq!(r.take(), "", "still waiting");
+        r.ms(200);
+        assert_eq!(r.take(), "\r\nNO ANSWER\r\n");
+        assert_eq!(closed.get(), 1, "the attempt is abandoned");
+    }
+
+    #[test]
+    fn a_key_aborts_a_dial() {
+        let t = Script::default();
+        let closed = t.closed.clone();
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0\r");
+        r.take();
+        r.send("ATDT127.0.0.1:9\r");
+        r.send("x");
+        assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
+        assert_eq!(closed.get(), 1);
+    }
+
+    #[test]
+    fn host_hangup_and_disarm() {
+        let mut r = Rig::loopback();
+        r.send("ATE0DT127.0.0.1:7\r");
+        r.take();
+        r.m.disarm("KILL");
+        r.ms(10);
+        assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
+        assert!(!r.dcd(), "KILL drops carrier");
+        assert_eq!(r.m.log()[0].ended.as_deref(), Some("KILL"));
+        r.send("ATDT127.0.0.1:7\r");
+        assert_eq!(r.take(), "\r\nNO CARRIER\r\n", "no redial after KILL");
+        assert_eq!(r.m.log()[1].result, "NO CARRIER: disarmed by the host (KILL)");
+        r.m.arm();
+        r.send("ATDT127.0.0.1:7\r");
+        assert!(r.take().starts_with("\r\nCONNECT"));
+    }
+
+    #[test]
+    fn telnet_filter() {
+        let t = Script { on_dial: vec![Event::Connected, Event::Data(vec![b'a', IAC, DO, 24, IAC, WILL, 1, IAC, SB, 24, 1, IAC, SE, IAC, IAC, b'b'])], ..Default::default() };
+        let sent = t.sent.clone();
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0NET1DT127.0.0.1:23\r");
+        r.ms(10);
+        let got = std::mem::take(&mut r.got);
+        assert!(got.ends_with(&[b'a', IAC, b'b']), "{got:?}");
+        assert_eq!(*sent.borrow(), vec![IAC, WONT, 24, IAC, DO, 1]);
+        r.scc.a.tx.push(IAC);
+        r.ms(10);
+        assert_eq!(&sent.borrow()[6..], &[IAC, IAC], "IAC doubled going out");
+    }
+
+    #[test]
+    fn telnet_filter_off_by_default() {
+        let t = Script { on_dial: vec![Event::Connected, Event::Data(vec![IAC, DO, 24])], ..Default::default() };
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0DT127.0.0.1:23\r");
+        r.ms(10);
+        assert!(r.got.ends_with(&[IAC, DO, 24]));
+    }
+}
