@@ -38,8 +38,9 @@ impl Interjections {
         self.0.lock().unwrap().push_back(message.into());
     }
 
+    /// The machine takes what's queued (and a host's test may look).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(super) fn drain(&self) -> Vec<String> {
+    pub fn drain(&self) -> Vec<String> {
         self.0.lock().unwrap().drain(..).collect()
     }
 }
@@ -85,6 +86,9 @@ impl Conversation {
     pub fn yours(&self) -> Option<String> { self.0.lock().unwrap().yours().map(str::to_string) }
     pub fn resume(&self) { self.0.lock().unwrap().resume() }
     pub fn end(&self) { self.0.lock().unwrap().end() }
+    /// The machine's side (`Env::handed_back`); a host calls it only to
+    /// test its own handling of a hand-back.
+    pub fn handed_back(&self, message: Option<&str>) { self.0.lock().unwrap().handed_back(message) }
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut Talk) -> R) -> R { f(&mut self.0.lock().unwrap()) }
 }
 
