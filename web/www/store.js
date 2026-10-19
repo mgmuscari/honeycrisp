@@ -20,12 +20,19 @@ export function saveSetups(list) { localStorage.setItem(SETUPS, JSON.stringify(l
 let db = null;
 function open() {
   if (db) return db;
+  // A failed open isn't kept (the next one tries again); blocked fails
+  // rather than waiting; a newer page's upgrade is let through.
   db = new Promise((resolve, reject) => {
     const r = indexedDB.open("honeycrisp", 1);
     r.onupgradeneeded = () => r.result.createObjectStore("files");
-    r.onsuccess = () => resolve(r.result);
+    r.onsuccess = () => {
+      const d = r.result;
+      d.onversionchange = () => { d.close(); db = null; };
+      resolve(d);
+    };
     r.onerror = () => reject(r.error);
-  });
+    r.onblocked = () => reject(new Error("the page's database is blocked by another tab"));
+  }).catch((e) => { db = null; throw e; });
   return db;
 }
 

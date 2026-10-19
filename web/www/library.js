@@ -121,12 +121,20 @@ let libraryDb = null;
  * that one would make an older page (store.js opens it at v1) fail its
  * open, and silently stop remembering ROMs and disks (lead #L5). */
 export function openLibraryDb(idb = globalThis.indexedDB) {
+  // A failed open isn't kept: the next one tries again. Blocked (another
+  // tab holds an older version open) fails rather than waiting forever;
+  // a newer page's upgrade is let through by closing this handle.
   return libraryDb ??= new Promise((resolve, reject) => {
     const r = idb.open("honeycrisp-library", 1);
     r.onupgradeneeded = () => r.result.createObjectStore("library");
-    r.onsuccess = () => resolve(r.result);
+    r.onsuccess = () => {
+      const d = r.result;
+      d.onversionchange = () => { d.close(); libraryDb = null; };
+      resolve(d);
+    };
     r.onerror = () => reject(r.error);
-  });
+    r.onblocked = () => reject(new Error("the library's database is blocked by another tab"));
+  }).catch((e) => { libraryDb = null; throw e; });
 }
 
 /** The cache in IndexedDB (openLibraryDb): a disk's bytes under its

@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { parseManifest, sha256Hex, memoryCache, idbCache, openLibrary, sizeLabel, needsProblem, offlineNote, DEFAULT_URL } from "../www/library.js";
+import { parseManifest, sha256Hex, memoryCache, idbCache, openLibrary, sizeLabel, needsProblem, offlineNote, openLibraryDb, DEFAULT_URL } from "../www/library.js";
 
 const BASE = "https://disks.example.test/lib/library.json";
 const bytes = (n, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
@@ -260,5 +260,51 @@ test("with no storage at all (IndexedDB missing, refused or failing), it still w
     const got = await lib.get((await lib.list()).disks[0]);
     assert.equal(got.from, "network");
     assert.deepEqual(got.bytes, DECK);
+  }
+});
+
+// ---- Version changes never hang a tab (lead #L8) ----------------------------
+
+/** An indexedDB whose open() fires `event` ("blocked" or "success"). */
+function fakeIdb(event) {
+  const db = { closed: false, close() { this.closed = true; }, objectStoreNames: { contains: () => true } };
+  return {
+    db,
+    opened: 0,
+    open() {
+      this.opened++;
+      const r = { result: db };
+      queueMicrotask(() => (event === "blocked" ? r.onblocked : r.onsuccess)?.({}));
+      return r;
+    },
+  };
+}
+
+test("openLibraryDb: blocked by another tab rejects (no hang), and a later open tries again", async () => {
+  await assert.rejects(openLibraryDb(fakeIdb("blocked")), /blocked/);
+  const good = fakeIdb("success");
+  const db = await openLibraryDb(good);
+  assert.equal(db, good.db, "not the cached rejection");
+  // A newer page wants to upgrade: this tab lets go, and opens afresh next time.
+  db.onversionchange();
+  assert.equal(db.closed, true);
+  const again = fakeIdb("success");
+  assert.equal(await openLibraryDb(again), again.db);
+});
+
+test("the page's own database (store.js) is let go on a version change and never hangs when blocked", async () => {
+  const store = await import("../www/store.js");
+  const saved = globalThis.indexedDB;
+  try {
+    globalThis.indexedDB = fakeIdb("blocked");
+    assert.deepEqual(await store.loadFiles(), {}, "blocked: nothing remembered, no hang");
+    const good = fakeIdb("success");
+    globalThis.indexedDB = good;
+    await store.loadFiles().catch(() => {});
+    assert.ok(good.opened >= 1, "a blocked open is tried again later");
+    good.db.onversionchange();
+    assert.equal(good.db.closed, true);
+  } finally {
+    globalThis.indexedDB = saved;
   }
 });
