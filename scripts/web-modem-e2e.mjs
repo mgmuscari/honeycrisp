@@ -86,6 +86,13 @@ print('DONE')
 execFileSync(join(BIN, "honeycrisp-disk"), [prog, join(work, "prog.po")]);
 execFileSync(join(BIN, "honeycrisp-disk"), ["--deck", join(work, "deck.po")]);
 
+// A decoy relay (audit F4, #L9): a URL planted in the page's storage must
+// never get the token. It counts every connection attempt.
+let decoyHits = 0;
+const decoy = createServer((req, res) => res.writeHead(404).end());
+decoy.on("upgrade", (req, sock) => { decoyHits++; sock.destroy(); });
+await new Promise((r) => decoy.listen(0, "127.0.0.1", r));
+
 // ---- The page, served from localhost ---------------------------------------
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
 const page = createServer((req, res) => {
@@ -233,6 +240,26 @@ try {
   await cdp("Page.reload");
   await sleep(500);
   await until("the page again", `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`);
+  // #L9, with the browser now letting the page reach this computer (so a
+  // decoy dial would land): a relay URL planted in storage, a reload; the
+  // field shows the default, and a token typed with no URL typed goes
+  // nowhere near the decoy.
+  await page$(`async (u) => localStorage.setItem("honeycrisp.modem.relay", u)`, `ws://127.0.0.1:${decoy.address().port}`);
+  await cdp("Page.reload");
+  await sleep(500);
+  await until("the page after the plant", `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`);
+  await act("modem");
+  await until("the Modem dialog", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);
+  const shown = await page$(`async () => document.querySelector('#dialog input[aria-label="Relay"]').value`);
+  check("F4/#L9: a planted relay URL isn't taken up (the field shows the default)", shown === "ws://127.0.0.1:6502", shown);
+  await page$(`async (token) => {
+    const i = document.querySelector('#dialog input[aria-label="Token"]'); i.value = token; i.dispatchEvent(new Event("input", { bubbles: true }));
+    [...document.querySelectorAll("#dialog .btn .t")].find((t) => t.dataset.text === "Test Relay").closest("button").click();
+  }`, token);
+  await sleep(1500);
+  check("F4/#L9: the decoy never heard from the page", decoyHits === 0, `${decoyHits} connections`);
+  check("F4/#L9: and the page holds no relay URL in storage", !(await holds(`127.0.0.1:${decoy.address().port}`)));
+  await page$(`async () => [...document.querySelectorAll("#dialog .btn .t")].find((t) => t.dataset.text === "Cancel").closest("button").click()`);
   await setup();
   await testRelay();
   const tested = await answer();
@@ -288,6 +315,7 @@ try {
 cleanup();
 echo.close();
 tlsEcho.close();
+decoy.close();
 page.close();
 console.log(failed ? `${failed} FAILED` : "all passed");
 process.exit(failed ? 1 : 0);

@@ -9,6 +9,7 @@
 // (never a URL), and never into the core, the log or a message. Turning
 // the modem on is never saved either: it's off at every visit.
 
+/** Where a 0.2.8 preview saved the relay URL: removed on load. */
 export const RELAY_STORE = "honeycrisp.modem.relay";
 /** Where a 0.2.8 preview remembered the token: cleared on load. */
 export const TOKEN_STORE = "honeycrisp.modem.token";
@@ -27,13 +28,12 @@ export function relayProblem(url) {
   return "Use wss://, or ws:// to localhost or 127.0.0.1 only.";
 }
 
-/** The relay URL saved on this device (the default until one is). */
+/** The relay URL for a new visit: always the default. It isn't saved
+ *  (audit F4, #L9: other code on this origin could rewrite a saved one so
+ *  the token typed next goes to it); one an older page saved is removed. */
 export function loadRelay(storage = globalThis.localStorage) {
-  try { const u = storage.getItem(RELAY_STORE); return u && !relayProblem(u) ? u : DEFAULT_RELAY; } catch { return DEFAULT_RELAY; }
-}
-
-export function saveRelay(url, storage = globalThis.localStorage) {
-  storage.setItem(RELAY_STORE, String(url).trim());
+  try { storage?.removeItem(RELAY_STORE); } catch { /* no storage */ }
+  return DEFAULT_RELAY;
 }
 
 /** The relay's token, in memory for this visit; nothing is ever stored,

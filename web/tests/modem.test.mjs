@@ -27,13 +27,13 @@ test("a relay is wss:// anywhere, or ws:// on this computer only", () => {
   assert.match(M.relayProblem("nope"), /URL/);
 });
 
-test("the relay URL is saved; a bad saved one gives the default", () => {
+test("the relay URL isn't saved, and a planted one never redirects the token (audit F4, #L9)", () => {
   const s = memoryStorage();
-  assert.equal(M.loadRelay(s), M.DEFAULT_RELAY);
-  M.saveRelay(" wss://r.example ", s);
-  assert.equal(M.loadRelay(s), "wss://r.example");
-  s.setItem(M.RELAY_STORE, "ws://10.0.0.1:1");
-  assert.equal(M.loadRelay(s), M.DEFAULT_RELAY);
+  s.setItem(M.RELAY_STORE, "wss://attacker.example/steal");
+  assert.equal(M.loadRelay(s), M.DEFAULT_RELAY, "a stored URL is ignored");
+  assert.deepEqual(s.dump(), {}, "and removed");
+  assert.equal(M.saveRelay, undefined, "nothing saves it");
+  assert.equal(M.DEFAULT_RELAY, "ws://127.0.0.1:6502");
 });
 
 test("the token is never stored, and a token an older page stored is cleared on load (audit F4)", () => {

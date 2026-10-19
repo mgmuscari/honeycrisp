@@ -909,7 +909,6 @@ async function modemSettings() {
   }).then((saved) => {
     if (!saved) return;
     MODEM.relay = saved.relay;
-    modem.saveRelay(saved.relay);
     MODEM.allow = saved.allow;
     if (saved.on !== MODEM.on) {
       MODEM.on = saved.on;

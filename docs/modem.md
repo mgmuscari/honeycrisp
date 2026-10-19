@@ -96,7 +96,8 @@ Pages can't open TCP, so on the web the modem dials through
 **honeycrisp-relay**, a small WebSocket-to-TCP pipe run beside the browser.
 
 - **Start it:** the launcher's **Web relay** panel (Start, Copy token, Stop),
-  or `honeycrisp-relay`. It listens on `ws://127.0.0.1:6502`.
+  or `honeycrisp-relay`. It listens on `ws://127.0.0.1:6502`, the page's
+  default; another relay URL is typed for the visit and never saved.
 - **The token:** made at first run and kept owner-only beside the launcher's
   settings. Paste it into Machine › Modem… at each visit: the page holds it
   in memory and never stores it (the published origin hosts other pages,
