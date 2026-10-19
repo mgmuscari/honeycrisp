@@ -15,7 +15,7 @@ use super::backend::{Backend, Event, Request};
 #[cfg(test)]
 use crate::slot::vmode;
 use super::wire::*;
-pub use super::wire::{Interjections, Params, Pointer, SessionEnd, TakeOver, PICTURE_X, PICTURE_Y, SHOT_H, SHOT_W};
+pub use super::wire::{Conversation, Interjections, Params, Pointer, SessionEnd, TakeOver, PICTURE_X, PICTURE_Y, SHOT_H, SHOT_W};
 use super::machine::{block_once, Config, Env, Machine, Verdict, NO_VERDICT};
 use super::profile::{run_target, session_end, target_name};
 use crate::pythia_host::Target;
@@ -49,6 +49,8 @@ struct Job {
     palimpsest: bool,
     /// The user's name in the history (mailbox #22); empty means "User".
     user: String,
+    /// done hands the machine back; the session waits for the user.
+    conversation: bool,
     /// Where each agent run's training log goes (`trajectory.rs`), if anywhere.
     log_dir: Option<std::path::PathBuf>,
     cancel: Arc<AtomicBool>,
@@ -92,6 +94,8 @@ struct Shared {
     said: Interjections,
     /// The user's take-over (P7).
     take_over: TakeOver,
+    /// A conversation's turns: hand-back, Resume, End.
+    talk: Conversation,
     /// Source memory (`Env::definitions`): for the machine's life.
     defs: Arc<Mutex<Vec<(String, String)>>>,
     /// The drives' catalog: asked for (`want_cat`), delivered on the
@@ -130,6 +134,8 @@ pub struct Http {
     palimpsest: bool,
     /// The user's name for the history (`with_user_name`).
     user: String,
+    /// Sessions are conversations (`with_conversation`).
+    conversation: bool,
     /// The training log's directory (`with_log_dir`).
     log_dir: Option<std::path::PathBuf>,
     /// The display mode of the next frame, kept with it once stored.
@@ -153,7 +159,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -188,6 +194,7 @@ impl Http {
             reasoning: String::new(),
             revise: false,
             palimpsest: false,
+            conversation: false,
             user: String::new(),
             log_dir: None,
             next_mode: 0,
@@ -318,14 +325,29 @@ impl Http {
         self
     }
 
+    /// Make each agent session a conversation (Maddy, 2026-10-18): done
+    /// hands the machine back, and the session waits for the user's reply
+    /// (`conversation()`: Resume, End). The step limit is then per turn.
+    pub fn with_conversation(mut self) -> Self {
+        self.conversation = true;
+        self
+    }
+
+    /// Where the host sees a hand-back and resumes or ends the session.
+    pub fn conversation(&self) -> Conversation {
+        self.shared.talk.clone()
+    }
+
     fn start(&mut self, agent: bool) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
+        // A new job is a new session: the last one's turn and End go with it.
+        self.shared.talk.with(|t| *t = Default::default());
         // Through the card: the guest's bytes, as every one is (mailbox #32).
         let prompt = super::guest_lines(&std::mem::take(&mut self.prompt));
         let context = super::guest_lines(&std::mem::take(&mut self.context));
-        let _ = self.jobs.send(Job { model: self.model.clone(), params: self.params, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), log_dir: self.log_dir.clone(), cancel: self.cancel.clone(), generation: self.generation });
+        let _ = self.jobs.send(Job { model: self.model.clone(), params: self.params, max_steps: self.max_steps, listing: self.listing, line_mode: self.line_mode || self.listing, dma: self.dma, notes: self.notes.clone(), api_key: self.api_key.clone(), reasoning: self.reasoning.clone(), prompt, context, agent, revise: self.revise, palimpsest: self.palimpsest, user: self.user.clone(), conversation: self.conversation, log_dir: self.log_dir.clone(), cancel: self.cancel.clone(), generation: self.generation });
     }
 }
 
@@ -398,6 +420,7 @@ impl Backend for Http {
         self.shared.defs.lock().unwrap().clear(); // (the agent's definitions went with the globals)
         self.shared.take_over.set(false);
         self.shared.take_over.hold(false);
+        self.shared.talk.with(|t| *t = Default::default()); // (no turn outlives the session)
     }
 }
 
@@ -536,6 +559,12 @@ impl Env for HttpEnv<'_> {
 
     fn holding(&mut self, on: bool) { self.sh.take_over.hold(on) }
 
+    fn handed_back(&mut self, message: Option<&str>) { self.sh.talk.with(|t| t.handed_back(message)) }
+
+    fn turn(&mut self) -> super::machine::Turn { self.sh.talk.with(|t| t.turn()) }
+
+    fn end_wanted(&self) -> bool { self.sh.talk.with(|t| t.end_wanted()) }
+
     fn define(&mut self, name: &str, source: &str) { super::machine::define_in(&mut self.sh.defs.lock().unwrap(), name, source) }
 
     fn definitions(&self) -> Vec<(String, String)> { self.sh.defs.lock().unwrap().clone() }
@@ -580,6 +609,7 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     let cfg = Config {
         goal: job.prompt.clone(), context: job.context.clone(), max_steps: job.max_steps, max_tokens: job.params.max_tokens,
         line_mode: job.line_mode, dma: job.dma, revise: job.revise, notes: job.notes.clone(), user: job.user.clone(),
+        conversation: job.conversation,
     };
     let target = if job.palimpsest { Target::Palimpsest } else if job.listing { Target::Applesoft } else { Target::Keyboard };
     let log = job.log_dir.as_deref().and_then(|dir| match super::trajectory::Recorder::create(dir, &job.model, target_name(target)) {
@@ -911,7 +941,7 @@ mod tests {
     fn the_system_prompt_is_one_core_plus_what_this_run_offers() {
         let job = |listing, line_mode, dma, notes: &str| Job {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing, line_mode, dma, notes: notes.into(), api_key: String::new(), reasoning: String::new(),
-            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
+            prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
         };
         let plain = system_prompt(&job(false, true, false, ""));
         assert!(!plain.contains("do \"revise\""), "revision is opt-in");
@@ -1004,9 +1034,9 @@ mod tests {
         // to its cap: 32 x 250 ms, 8 s a step.
         let job = Job {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let (tx, _events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
@@ -1021,7 +1051,7 @@ mod tests {
         let mut h = Http::new("http://127.0.0.1:9/v1", "m");
         let job = Job {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: true, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: true, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
         };
         let (tx, _events) = channel();
         let tx = Out { tx, generation: 1 };
@@ -1152,9 +1182,9 @@ mod tests {
     fn kill_while_awaiting_a_verdict_is_seen_within_one_poll() {
         let job = Job {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
-            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), log_dir: None, cancel: Arc::default(), generation: 1,
+            reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();

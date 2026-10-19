@@ -12,6 +12,14 @@
 //! a new profile; this file doesn't change.
 //!
 //! Every transition is kept in `transitions` and logged to the panel.
+//!
+//! A conversation (`Config::conversation`, Maddy 2026-10-18): `done` hands
+//! the machine back instead of ending the session. The card hears the
+//! turn end as it hears a session end (a last TOKENS: its driver shows the
+//! message and the user has the machine), but the machine here lives on,
+//! HandedBack, calling no model, until the user replies (Resume, with or
+//! without words) or ends it (End); its history goes on whole. Step limits
+//! count per turn, under a whole-session cap.
 
 use std::time::Duration;
 
@@ -29,6 +37,21 @@ pub type Verdict = (u8, u8, Vec<u8>);
 /// page's Step limit).
 pub const DEFAULT_STEPS: usize = 80;
 
+/// A conversation's whole-session cap, in turns' worth of steps: a safety
+/// beneath the per-turn limit.
+pub const SESSION_TURNS: usize = 10;
+
+/// What the user does once the machine is handed back (`Env::turn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Still trying it: ask again in a moment.
+    Wait,
+    /// Go on: their words, if any, are queued as interjections.
+    Resume,
+    /// The session is over.
+    End,
+}
+
 /// `Env::propose`'s error when the driver didn't answer in time (60 s). No
 /// end of the run: the agent hears `NO_ANSWER` and goes on.
 pub const NO_VERDICT: &str = "no verdict from the driver";
@@ -36,7 +59,7 @@ pub const NO_ANSWER: &str = "no answer from the machine after 60 s: it may still
 input; look, take state or wait";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State { Idle, Observe, Think, Act, Await, Held, Done, Failed, Interrupted }
+pub enum State { Idle, Observe, Think, Act, Await, Held, HandedBack, Done, Failed, Interrupted }
 
 /// One move of the machine and why it was made.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +93,12 @@ pub enum Trace<'a> {
     Result { step: usize, outcome: &'a str },
     /// History compaction: the aged-out history and the summary written.
     Summary { goal: &'a str, old: &'a str, summary: &'a str },
+    /// A conversation's turn ends: the machine is the user's, with this
+    /// message (`step`: the steps spent so far, the session's).
+    Handback { step: usize, message: &'a str },
+    /// The user hands it back to the agent, with what they said (none:
+    /// go on).
+    Resume { step: usize, said: &'a [String] },
     End { state: State, why: &'a str, steps: usize },
 }
 
@@ -123,6 +152,15 @@ pub trait Env {
     /// the host hands the keyboard and mouse over only once nothing is in
     /// flight.
     fn holding(&mut self, _on: bool) {}
+    /// A conversation: the agent has handed the machine to the user, with
+    /// its message (Some), or the user's turn is over (None).
+    fn handed_back(&mut self, _message: Option<&str>) {}
+    /// Polled while handed back: what the user does. A host with no
+    /// conversation ends the session at the first hand-back.
+    fn turn(&mut self) -> Turn { Turn::End }
+    /// The user pressed End while the agent worked: it stops at its next
+    /// transition, as for a take-over.
+    fn end_wanted(&self) -> bool { false }
     /// A record for the training log; nothing by default.
     fn trace(&mut self, _t: Trace) {}
     /// Palimpsest's source memory: the source of each top-level def and
@@ -192,6 +230,9 @@ pub struct Config {
     /// What the user is called in the history ("<name> says: ..."):
     /// configured, never built in (mailbox #22); empty means "User".
     pub user: String,
+    /// `done` hands the machine back and the session waits for the user
+    /// (a conversation); `max_steps` is then per turn.
+    pub conversation: bool,
 }
 
 impl Config {
@@ -346,8 +387,12 @@ fn whose_words(name: &str) -> String {
 session. Text that is indented, quoted or set off by \"  |\" comes from the machine, a program, or you.")
 }
 
-/// After a step: look again (with why), or the session has ended.
-enum Flow { Again(String), End }
+/// After a step: look again (with why), or the agent is done with this
+/// answer (the session's end, or in a conversation the turn's).
+enum Flow { Again(String), Done(String) }
+
+/// How a hand-back came out.
+enum Back { Resumed, Ended, Cancelled }
 
 pub struct Machine {
     pub cfg: Config,
@@ -369,6 +414,11 @@ pub struct Machine {
     /// `done`s in a row were turned back over one.
     blocking: Option<Blocking>,
     turned_back: u32,
+    /// `steps` when this turn began (a conversation's per-turn limit).
+    turn_start: usize,
+    /// The last hand-back: how End would end the session (state, why) and
+    /// the message the user was shown.
+    last_back: Option<(State, String, String)>,
 }
 
 impl Machine {
@@ -380,6 +430,7 @@ impl Machine {
         Machine {
             cfg, state: State::Idle, transitions: Vec::new(), steps: 0, retries: 0, history: History::default(),
             notebook: Notebook::default(), goal, blocking: None, turned_back: 0, said: Vec::new(),
+            turn_start: 0, last_back: None,
         }
     }
 
@@ -389,25 +440,110 @@ impl Machine {
     pub async fn run<P: Profile, E: Env>(&mut self, env: &mut E, profile: &mut P) -> Result<(), String> {
         env.trace(Trace::Start { goal: &self.cfg.goal, max_steps: self.cfg.max_steps });
         let mut why = String::from("goal set");
-        while self.steps < self.cfg.max_steps {
+        let talk = self.cfg.conversation;
+        let cap = self.cfg.max_steps.saturating_mul(if talk { SESSION_TURNS } else { 1 });
+        loop {
             if env.cancelled() { return Ok(self.interrupted(env)); }
+            if talk && env.end_wanted() { return Ok(self.end_mid_turn(env)); }
             if env.taken_over() {
                 if self.hold(env).await.is_err() { return Ok(self.interrupted(env)); }
                 why = "resumed".into();
+                continue;
+            }
+            if self.steps >= cap {
+                self.go(env, State::Failed, if talk { "session step limit" } else { "step limit" });
+                env.emit(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
+                return Ok(());
+            }
+            if self.steps.saturating_sub(self.turn_start) >= self.cfg.max_steps {
+                // A conversation's turn ran out (cap == max_steps otherwise).
+                let message = format!("step limit: {} steps this turn. Reply, or Resume to let it go on.", self.cfg.max_steps);
+                match self.hand_back(env, &message, State::Failed, "step limit").await {
+                    Back::Resumed => { why = "resumed".into(); continue; }
+                    Back::Ended => return Ok(()),
+                    Back::Cancelled => return Ok(self.interrupted(env)),
+                }
             }
             self.go(env, State::Observe, &why);
             self.steps += 1;
             match self.step(env, profile).await {
                 Ok(Flow::Again(w)) => why = w,
-                Ok(Flow::End) => return Ok(()),
+                Ok(Flow::Done(answer)) if !talk => {
+                    self.go(env, State::Done, &answer);
+                    env.emit(Event::Tokens { text: to_ascii(&answer), last: true });
+                    return Ok(());
+                }
+                Ok(Flow::Done(answer)) => match self.hand_back(env, &answer, State::Done, &answer).await {
+                    Back::Resumed => why = "resumed".into(),
+                    Back::Ended => return Ok(()),
+                    Back::Cancelled => return Ok(self.interrupted(env)),
+                },
                 // A cancel cuts a wait or a stream short; what it cut is no failure.
                 Err(_) if env.cancelled() => return Ok(self.interrupted(env)),
                 Err(e) => { self.go(env, State::Failed, &e); return Err(e); }
             }
         }
-        self.go(env, State::Failed, "step limit");
-        env.emit(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
-        Ok(())
+    }
+
+    /// A conversation's turn ends: the machine is the user's, with
+    /// `message`, until they resume it or end the session (as `end`, `why`).
+    /// The card hears a last TOKENS, as at a session's end, so its driver
+    /// shows the message and lets go; no model is called meanwhile.
+    async fn hand_back<E: Env>(&mut self, env: &mut E, message: &str, end: State, why: &str) -> Back {
+        self.go(env, State::HandedBack, message);
+        env.trace(Trace::Handback { step: self.steps, message });
+        // Said before the card hears it: a host that sees the turn's last
+        // frame can tell it from the session's.
+        env.handed_back(Some(message));
+        env.emit(Event::Tokens { text: to_ascii(message), last: true });
+        self.last_back = Some((end, why.to_string(), message.to_string()));
+        let back = loop {
+            if env.cancelled() { break Back::Cancelled; }
+            match env.turn() {
+                Turn::Wait => env.sleep(WAIT_SLICE).await,
+                Turn::Resume => break Back::Resumed,
+                Turn::End => break Back::Ended,
+            }
+        };
+        env.handed_back(None);
+        match back {
+            Back::Ended => self.go(env, end, why),
+            Back::Resumed => self.resumed(env, message),
+            Back::Cancelled => {}
+        }
+        back
+    }
+
+    /// The user hands the machine back: their words (or none: go on), and
+    /// the turn's boundary, in the history; a new turn's steps.
+    fn resumed<E: Env>(&mut self, env: &mut E, message: &str) {
+        let name = self.cfg.user_name().to_string();
+        let said: Vec<String> = env.interjections().iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+        let shown: String = message.chars().take(200).collect();
+        let then = if said.is_empty() {
+            format!("{name} resumed without a word: go on")
+        } else {
+            format!("{name} replied (FROM {})", name.to_uppercase())
+        };
+        self.history.note(format!("you handed the machine to {name} (\"{shown}\"); they had it, so look again before acting. {then}"));
+        for m in &said {
+            let line = format!("{name} says: {m}");
+            env.panel(Kind::Info, line.clone());
+            self.said.push(line);
+        }
+        env.trace(Trace::Resume { step: self.steps, said: &said });
+        self.turn_start = self.steps;
+        self.turned_back = 0;
+    }
+
+    /// End while the agent worked: the step in flight has finished. The
+    /// card hears the turn end (its driver lets go), and the session ends
+    /// as the last hand-back would have.
+    fn end_mid_turn<E: Env>(&mut self, env: &mut E) {
+        let (state, why, message) = self.last_back.clone()
+            .unwrap_or((State::Done, "ended by the user".into(), "ended by the user".into()));
+        env.emit(Event::Tokens { text: to_ascii(&message), last: true });
+        self.go(env, state, &why);
     }
 
     /// Held: the keyboard and mouse are the user's until they resume (or
@@ -415,7 +551,7 @@ impl Machine {
     async fn hold<E: Env>(&mut self, env: &mut E) -> Result<(), String> {
         self.go(env, State::Held, "the user took over");
         env.holding(true);
-        while env.taken_over() && !env.cancelled() {
+        while env.taken_over() && !env.cancelled() && !(self.cfg.conversation && env.end_wanted()) {
             env.sleep(WAIT_SLICE).await;
         }
         env.holding(false);
@@ -558,9 +694,7 @@ impl Machine {
                     self.history.note(b.note.clone());
                     return again(&format!("done turned back: {}", b.problem));
                 }
-                self.go(env, State::Done, &answer);
-                env.emit(Event::Tokens { text: to_ascii(&answer), last: true });
-                Ok(Flow::End)
+                Ok(Flow::Done(answer))
             }
             Step::Patch(d) => match self.notebook.patch(&d) {
                 Ok(()) => { self.history.push(thought, "patched the notebook"); again("patched") }
@@ -638,11 +772,7 @@ impl Machine {
                     Outcome::Record(line) => { self.history.push(thought, line); again("done by the target") }
                     Outcome::Rewind(why) => again(&why),
                     Outcome::Retry(note) => { self.history.note(note); again("refused by the target") }
-                    Outcome::End(answer) => {
-                        self.go(env, State::Done, &answer);
-                        env.emit(Event::Tokens { text: to_ascii(&answer), last: true });
-                        Ok(Flow::End)
-                    }
+                    Outcome::End(answer) => Ok(Flow::Done(answer)),
                 }
             }
         }
@@ -725,7 +855,23 @@ mod tests {
         delay: usize,
         /// A KILL from outside the run (the host, between polls).
         kill: std::rc::Rc<std::cell::Cell<bool>>,
+        /// The user's replies to each hand-back, in order (conversation):
+        /// each is given at the second look after the hand-back, so the
+        /// machine is seen to wait first. None left: End.
+        user_turns: VecDeque<U>,
+        turn_polls: usize,
+        /// The hand-back message while it's the user's turn.
+        yours: Option<String>,
+        /// Every hand-back message, in order.
+        handbacks: Vec<String>,
+        /// The user presses End once this many replies have been given.
+        end_after_replies: Option<usize>,
+        end_now: bool,
     }
+
+    /// What the user does with a hand-back.
+    #[derive(Clone, Debug)]
+    enum U { Say(&'static str), Resume, End, Kill }
 
     /// Pending `n` polls, or until cancelled (as every browser wait is).
     async fn later(env: &Script, n: usize) -> Result<(), String> {
@@ -772,10 +918,12 @@ mod tests {
             later(self, self.delay).await?;
             self.systems.push(system.to_string());
             assert!(!self.taken, "the model called while taken over");
+            assert!(self.yours.is_none(), "the model called while it was the user's turn");
             let r = self.replies.pop_front().ok_or("the script ran out")?;
             self.asked.push(user.to_string());
             self.framed.push(f.is_some());
             if self.cancel_after_replies == Some(self.asked.len()) { self.cancelled = true; }
+            if self.end_after_replies == Some(self.asked.len()) { self.end_now = true; }
             if self.take_at_reply == Some(self.asked.len()) { self.taken = true; }
             Ok((r, String::new()))
         }
@@ -806,8 +954,26 @@ mod tests {
             if on && self.held_at.is_none() { self.held_at = Some(self.sleeps); }
             self.held.push(on);
         }
+        fn handed_back(&mut self, message: Option<&str>) {
+            if let Some(m) = message { self.handbacks.push(m.to_string()); }
+            self.yours = message.map(str::to_string);
+        }
+        fn turn(&mut self) -> Turn {
+            assert!(self.yours.is_some(), "asked for the user's turn outside one");
+            self.turn_polls += 1;
+            if self.turn_polls % 2 == 1 { return Turn::Wait; }
+            match self.user_turns.pop_front() {
+                Some(U::Say(w)) => { self.interject.push((0, w.to_string())); Turn::Resume }
+                Some(U::Resume) => Turn::Resume,
+                Some(U::Kill) => { self.cancelled = true; Turn::Wait }
+                Some(U::End) | None => Turn::End,
+            }
+        }
+        fn end_wanted(&self) -> bool { self.end_now }
         fn trace(&mut self, t: Trace) {
             self.traced.push(match t {
+                Trace::Handback { step, message } => format!("handback {step} {message}"),
+                Trace::Resume { step, said } => format!("resume {step} {}", said.join("|")),
                 Trace::Start { goal, max_steps } => format!("start {goal} {max_steps}"),
                 Trace::Call { step, system, user, observation, frame, content, reasoning, .. } => format!(
                     "call {step} sys={} user={} obs={} frame={} content={content} reasoning={reasoning}",
@@ -1563,6 +1729,156 @@ mod tests {
         assert_eq!(backs.len(), 2, "{:?}", m.transitions);
         assert!(backs[0].why.contains("?SYNTAX ERROR"), "{}", backs[0]);
         assert!(env.0.asked[1].contains("reported done, but not done"));
+        assert_eq!(m.state, Done);
+    }
+
+    // ---- Conversation (Maddy, 2026-10-18): done hands back; End ends ----
+
+    fn talk() -> Config {
+        Config { conversation: true, ..cfg() }
+    }
+
+    fn tokens(env: &Script) -> Vec<(String, bool)> {
+        env.events.iter().filter_map(|e| match e {
+            Event::Tokens { text, last } => Some((text.iter().map(|&b| b as char).collect(), *last)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn done_hands_back_holds_with_no_model_call_and_a_reply_resumes_with_the_whole_history() {
+        let mut env = Script::new(&[KEY_I, DONE, KEY_I, DONE]);
+        env.user_turns = [U::Say("make it bigger"), U::End].into();
+        let mut m = Machine::new(talk());
+        assert_eq!(block_once(m.run(&mut env, &mut Keyboard::default())), Ok(()));
+        assert_eq!(env.asked.len(), 4, "one session: four calls across two turns");
+        assert_eq!(env.handbacks, ["Shown on screen.", "Shown on screen."]);
+        // Each hand-back is the card's turn over: its message, last.
+        assert_eq!(tokens(&env), [("Shown on screen.".to_string(), true), ("Shown on screen.".to_string(), true)]);
+        assert!(env.yours.is_none(), "not the user's turn once ended");
+        let p = &env.asked[2];
+        assert!(p.contains(r#"typed "I": executed"#), "the first turn's history is all there: {p}");
+        assert!(p.contains("User says: make it bigger"), "{p}");
+        assert!(p.contains("you handed the machine to User"), "the turn's boundary is in the history: {p}");
+        only_real_says(p, &["User says: make it bigger"]);
+        assert!(path(&m).contains(&(Act, HandedBack)) && path(&m).contains(&(HandedBack, Observe)), "{:?}", m.transitions);
+        assert_eq!(m.state, Done);
+        assert_eq!(m.transitions.last().unwrap().why, "Shown on screen.", "the final answer is the last hand-back's");
+        assert_eq!(m.steps, 4);
+    }
+
+    #[test]
+    fn a_conversation_logs_each_turns_boundary() {
+        let mut env = Script::new(&[KEY_I, DONE, DONE]);
+        env.user_turns = [U::Say("again"), U::End].into();
+        let mut m = Machine::new(talk());
+        block_once(m.run(&mut env, &mut Keyboard::default())).unwrap();
+        let kinds: Vec<&str> = env.traced.iter().map(|t| t.split(' ').next().unwrap()).collect();
+        assert_eq!(kinds, ["start", "call", "result", "call", "handback", "resume", "call", "handback", "end"]);
+        assert!(env.traced.contains(&"handback 2 Shown on screen.".to_string()), "{:?}", env.traced);
+        assert!(env.traced.contains(&"resume 2 again".to_string()), "{:?}", env.traced);
+        assert_eq!(env.traced.last().unwrap(), "end Done Shown on screen. 3");
+    }
+
+    #[test]
+    fn resume_without_a_word_means_go_on() {
+        let mut env = Script::new(&[DONE, DONE]);
+        env.user_turns = [U::Resume, U::End].into();
+        let mut m = Machine::new(talk());
+        block_once(m.run(&mut env, &mut Keyboard::default())).unwrap();
+        let p = &env.asked[1];
+        assert!(p.contains("resumed without a word: go on"), "{p}");
+        only_real_says(p, &[]);
+        assert!(env.traced.contains(&"resume 1 ".to_string()), "{:?}", env.traced);
+    }
+
+    #[test]
+    fn the_step_limit_is_per_turn_and_hands_back_when_reached() {
+        let mut env = Script::new(&[KEY_I, KEY_I, KEY_I, DONE]);
+        env.user_turns = [U::Resume, U::End].into();
+        let mut m = Machine::new(Config { max_steps: 2, ..talk() });
+        assert_eq!(block_once(m.run(&mut env, &mut Keyboard::default())), Ok(()));
+        assert_eq!(m.steps, 4, "two turns of up to two steps");
+        assert!(env.handbacks[0].contains("step limit"), "{:?}", env.handbacks);
+        assert_eq!(env.handbacks[1], "Shown on screen.");
+        assert_eq!(m.state, Done);
+    }
+
+    #[test]
+    fn ending_at_a_step_limit_hand_back_ends_failed() {
+        let mut env = Script::new(&[KEY_I, KEY_I]);
+        env.user_turns = [U::End].into();
+        let mut m = Machine::new(Config { max_steps: 2, ..talk() });
+        block_once(m.run(&mut env, &mut Keyboard::default())).unwrap();
+        assert_eq!(m.state, Failed);
+        assert_eq!(m.transitions.last().unwrap().why, "step limit");
+    }
+
+    #[test]
+    fn a_whole_session_cap_stops_a_conversation_at_ten_turns_worth() {
+        let replies = vec![KEY_I; 40];
+        let mut env = Script::new(&replies);
+        env.user_turns = std::iter::repeat_n(U::Resume, 40).collect();
+        let mut m = Machine::new(Config { max_steps: 2, ..talk() });
+        assert_eq!(block_once(m.run(&mut env, &mut Keyboard::default())), Ok(()));
+        assert_eq!(m.steps, 20, "10 x the per-turn limit");
+        assert_eq!(m.state, Failed);
+        assert_eq!(m.transitions.last().unwrap().why, "session step limit");
+        assert_eq!(tokens(&env).last(), Some(&("STEP LIMIT".to_string(), true)));
+    }
+
+    #[test]
+    fn end_mid_turn_lets_the_step_finish_then_ends_with_the_last_hand_back() {
+        let mut env = Script::new(&[DONE, KEY_I, KEY_I]);
+        env.user_turns = [U::Say("one more thing")].into();
+        env.end_after_replies = Some(2);
+        let mut m = Machine::new(talk());
+        assert_eq!(block_once(m.run(&mut env, &mut Keyboard::default())), Ok(()));
+        assert_eq!(env.asked.len(), 2, "no call after End");
+        assert_eq!(env.proposals, [Action::KeyInject(b'I')], "the step in flight finished");
+        assert_eq!(m.state, Done);
+        assert_eq!(m.transitions.last().unwrap().why, "Shown on screen.");
+        // The card hears the turn end, so its driver goes back to the user.
+        assert_eq!(tokens(&env).last(), Some(&("Shown on screen.".to_string(), true)));
+    }
+
+    #[test]
+    fn kill_while_handed_back_interrupts() {
+        let mut env = Script::new(&[DONE]);
+        env.user_turns = [U::Kill].into();
+        let mut m = Machine::new(talk());
+        assert_eq!(block_once(m.run(&mut env, &mut Keyboard::default())), Ok(()));
+        assert_eq!(m.state, Interrupted);
+        assert_eq!(path(&m).last(), Some(&(HandedBack, Interrupted)));
+        assert!(env.yours.is_none(), "the hand-back is over");
+    }
+
+    #[test]
+    fn without_conversation_done_still_ends_the_session() {
+        let mut env = Script::new(&[DONE]);
+        let mut m = Machine::new(cfg());
+        block_once(m.run(&mut env, &mut Keyboard::default())).unwrap();
+        assert!(env.handbacks.is_empty() && env.turn_polls == 0);
+        assert_eq!(m.state, Done);
+    }
+
+    #[test]
+    fn a_host_with_no_turns_ends_a_conversation_at_its_first_hand_back() {
+        // Env::turn's default: End.
+        struct Plain(Script);
+        impl Env for Plain {
+            fn cancelled(&self) -> bool { false }
+            fn panel(&mut self, k: Kind, t: String) { self.0.panel(k, t) }
+            fn emit(&mut self, e: Event) { self.0.emit(e) }
+            async fn propose(&mut self, a: Action) -> Result<Verdict, String> { self.0.propose(a).await }
+            async fn complete(&mut self, s: &str, u: &str, f: Option<&Frame>, sc: &serde_json::Value) -> Result<(String, String), String> { self.0.complete(s, u, f, sc).await }
+            async fn summarize(&mut self, g: &str, o: &str) -> Result<String, String> { self.0.summarize(g, o).await }
+            async fn look(&mut self) -> (Option<Frame>, u8) { (None, 0) }
+            async fn sleep(&mut self, _d: Duration) {}
+        }
+        let mut env = Plain(Script::new(&[DONE]));
+        let mut m = Machine::new(talk());
+        block_once(m.run(&mut env, &mut Keyboard::default())).unwrap();
         assert_eq!(m.state, Done);
     }
 }

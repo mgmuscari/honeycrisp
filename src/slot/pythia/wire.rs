@@ -44,6 +44,49 @@ impl Interjections {
     }
 }
 
+/// A conversation's turns (Maddy, 2026-10-18): the machine says when it
+/// has handed the machine back (`yours`, with its message), and the host
+/// says Resume or End. Host-only, as `Interjections`: the user's words to a
+/// resume go there first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Talk {
+    yours: Option<String>,
+    resume: bool,
+    end: bool,
+}
+
+impl Talk {
+    /// The hand-back message while it's the user's turn.
+    pub fn yours(&self) -> Option<&str> { self.yours.as_deref() }
+    /// Give the machine back to the agent: only on the user's turn.
+    pub fn resume(&mut self) { if self.yours.is_some() { self.resume = true; } }
+    /// End the session: at once on the user's turn, else after the
+    /// agent's step in flight.
+    pub fn end(&mut self) { self.end = true; }
+    /// The machine's side (`Env::handed_back`).
+    pub fn handed_back(&mut self, message: Option<&str>) {
+        self.yours = message.map(str::to_string);
+        self.resume = false;
+    }
+    /// The machine's side (`Env::turn`): End over Resume.
+    pub fn turn(&mut self) -> super::machine::Turn {
+        use super::machine::Turn;
+        if self.end { Turn::End } else if std::mem::take(&mut self.resume) { Turn::Resume } else { Turn::Wait }
+    }
+    pub fn end_wanted(&self) -> bool { self.end }
+}
+
+/// `Talk` shared with a worker thread (the desktop's).
+#[derive(Clone, Default)]
+pub struct Conversation(Arc<Mutex<Talk>>);
+
+impl Conversation {
+    pub fn yours(&self) -> Option<String> { self.0.lock().unwrap().yours().map(str::to_string) }
+    pub fn resume(&self) { self.0.lock().unwrap().resume() }
+    pub fn end(&self) { self.0.lock().unwrap().end() }
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut Talk) -> R) -> R { f(&mut self.0.lock().unwrap()) }
+}
+
 /// How an agent session ended: the host's way to know when it can't read
 /// the mailbox (the Palimpsest target, whose driver is the guest's).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +217,26 @@ pub(super) fn thought_of(reply: &str) -> Option<String> {
 
 /// The system prompt for a run that offers these: `listing` (Applesoft),
 /// line mode, DMA, goal revision, the program's notes, and the mouse.
+/// The keyboard targets' `done` rule when it ends the session, and when it
+/// hands the machine back (a conversation, `conversational`).
+const DONE_ENDS: &str = "- do \"done\": input says in a sentence what was achieved. It ends the session for good: \
+only when the goal is fully and visibly reached.\n\n";
+const DONE_HANDS_BACK: &str = "- do \"done\": hand the machine to the user and wait for their reply. Input \
+says in a sentence or two what changed and how to try it. The user tries it, then replies or ends the session. \
+Hand back when the goal is fully and visibly reached, or before that to ask a question only the user can answer \
+(ask it in input). When you have the machine again, look before you act: the user may have changed anything.\n\n";
+const PERSIST_ENDS: &str = "\n\nDo not stop until the goal is reached: done ends the session for good, and nothing \
+resumes it. ";
+const PERSIST_HANDS_BACK: &str = "\n\nDo not hand back until the goal is reached or you need the user: each \
+hand-back waits on them. ";
+
+/// A keyboard target's system prompt for a conversation: `done` hands the
+/// machine back rather than ending the session.
+pub(super) fn conversational(p: String) -> String {
+    debug_assert!(p.contains(DONE_ENDS) && p.contains(PERSIST_ENDS), "the done rules moved");
+    p.replacen(DONE_ENDS, DONE_HANDS_BACK, 1).replacen(PERSIST_ENDS, PERSIST_HANDS_BACK, 1)
+}
+
 pub(super) fn system_prompt_for(listing: bool, line_mode: bool, dma: bool, revise: bool, notes: &str, mouse: bool) -> String {
     let mut p = String::from("You operate an Apple IIgs computer. Each turn you are presented with:\n\
 - SCREEN: one screenshot of the Apple IIgs display as it is now (the attached image), its display mode, \
@@ -241,14 +304,12 @@ removed lines must match the notebook exactly. A hunk with only \"+\" lines appe
 target when you learn the goal as given cannot be reached directly. It replaces GOAL from the next turn; the \
 user's ORIGINAL GOAL stays shown and is what you answer to. Revise to aim better, never to make done easier.\n");
     }
-    p.push_str("- do \"done\": input says in a sentence what was achieved. It ends the session for good: \
-only when the goal is fully and visibly reached.\n\n\
-Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
+    p.push_str(DONE_ENDS);
+    p.push_str("Rules: one action per turn. Describe only what is actually on the screen, not what you expect from \
 knowing the program. A command typed at a prompt runs only after RETURN. If the screen did not change \
 after your action, the machine may still be busy: wait rather than repeat it.");
     // Persistence, with an honest account of what the card can reach.
-    p.push_str("\n\nDo not stop until the goal is reached: done ends the session for good, and nothing \
-resumes it. ");
+    p.push_str(PERSIST_ENDS);
     p.push_str(match (mouse, dma) {
         (false, false) => "Your only reach into the machine is the keyboard. ",
         (false, true) => "Your only reach into the machine is the keyboard and memory (peek and poke): ",

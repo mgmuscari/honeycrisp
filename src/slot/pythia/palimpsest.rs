@@ -303,6 +303,7 @@ impl Profile for Palimpsest {
         p.push_str(PAUSES);
         p.push_str(ACTIONS);
         if cfg.revise { p.push_str(REVISE); }
+        p.push_str(if cfg.conversation { DONE_HANDS_BACK } else { DONE_ENDS });
         p.push_str(RULES);
         p.push_str(super::context::PALIMPSEST);
         if !cfg.notes.trim().is_empty() {
@@ -885,10 +886,19 @@ not, so write down anything you will need later.\n\
 const REVISE: &str = "- do \"revise\": input is your goal restated, sharper or nearer. It replaces GOAL from the \
 next turn; the user's ORIGINAL GOAL stays shown and is what you answer to.\n";
 
-const RULES: &str = "- do \"done\": input says in a sentence what was achieved. It ends the session for good: only \
+const DONE_ENDS: &str = "- do \"done\": input says in a sentence what was achieved. It ends the session for good: only \
 when the goal is fully reached. If you made a program, say how the user runs it (e.g. `import NAME` then \
-`NAME.main()`): your words are left on the text screen at the >>> prompt.\n\n\
-A long-running loop holds the machine until it ends: keep loops bounded. The REFERENCE at the end says what \
+`NAME.main()`): your words are left on the text screen at the >>> prompt.\n\n";
+
+/// In a conversation (Maddy, 2026-10-18): done hands the machine back.
+const DONE_HANDS_BACK: &str = "- do \"done\": hand the machine to the user and wait for their reply. Input says \
+in a sentence or two what changed and how to try it. If you made a program, say how the user runs it (e.g. \
+`import NAME` then `NAME.main()`): your words are left on the text screen at the >>> prompt. The user tries it, \
+then replies or ends the session. Hand back when the goal is reached, or before that to ask a question only the \
+user can answer (ask it in input). When you have the machine again, look before you act: the user may have \
+changed anything, the globals included.\n\n";
+
+const RULES: &str = "A long-running loop holds the machine until it ends: keep loops bounded. The REFERENCE at the end says what \
 Threadsnake and Palimpsest are and aren't.\n\n\
 Rules: one action per turn. Prefer exec and eval to typing keys. Check results in STATE and in what came back \
 rather than assuming. When stuck, change approach rather than repeat.";
@@ -1147,6 +1157,21 @@ mod tests {
         let mut m = Machine::new(Config { goal: "work it out".into(), max_steps: 10, max_tokens: Some(100), ..Config::default() });
         assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true))), Ok(()));
         (m, env)
+    }
+
+    #[test]
+    fn in_a_conversation_done_hands_back_and_still_says_how_to_run_what_it_made() {
+        let p = Palimpsest::new(true);
+        let without = p.system_prompt(&Config::default());
+        let with = p.system_prompt(&Config { conversation: true, ..Config::default() });
+        assert!(without.contains("It ends the session for good"), "{without}");
+        assert!(!with.contains("for good"), "{with}");
+        assert!(with.contains("- do \"done\": hand the machine to the user"), "{with}");
+        assert!(with.contains("to ask a question"), "{with}");
+        // The run-instructions rule (7cb861f) stays.
+        for s in [&with, &without] {
+            assert!(s.contains("say how the user runs it (e.g. `import NAME` then `NAME.main()`)"), "{s}");
+        }
     }
 
     #[test]
