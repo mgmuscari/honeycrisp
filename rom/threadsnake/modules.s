@@ -3284,3 +3284,583 @@ ig_kwblit: .word MT_FIRST+J_KEY, 0  ; (blit's: graphics U5)
 ig_kwsprite: .word MT_FIRST+J_KEY, MT_FIRST+J_MASK, 0 ; (sprite's: graphics U8)
 ig_kwtext: .word MT_FIRST+J_FG, MT_FIRST+J_BG, MT_FIRST+J_FONT, 0 ; (text_at's: text.s)
 
+; ---- iigs.clip's drawing in bank $FE (here for $FD's and $FF's room; the
+; clip's state and the rest of its code: text.s) ---------------------------
+        LONG cl_blit_l, cl_blit
+        LONG cl_spfit_l, cl_spfit
+        LONG xr_rect_l, xr_rect
+
+; blit's (blit.s bl_core): the bitmap at (x, y)
+; clipped to the clip (iigs.clip: the screen unless one is set; its byte
+; columns in bl_sh's mode, the edges it cuts kept by blit.s bl_sv and
+; bl_fx, cl_bset): bl_cols, bl_rows, bl_src (from p1, the data) and
+; bl_dst; carry set when nothing shows.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, mp clobbered.
+cl_blit:
+        bra @go
+@nn:    sec                     ; (nothing: in reach of the branches below)
+        rts
+@go:    lda f:bl_sh             ; bx = x >> shift (signed)
+        tax
+        lda f:ig_v
+@sx:    cmp #$8000
+        ror a
+        dex
+        bne @sx
+        sta m0                  ; m0 = bx
+        lda f:bl_sh             ; X: the mode's place in the clip's, + 2
+        asl a
+        tax
+        lda m0
+        clc                     ; c1 = min(bx + bw, the clip's past-last)
+        adc f:bl_bw
+        bvs @r160               ; (past 32767: past the edge)
+        bmi @nn                 ; (still left of 0)
+        cmp f:cl_b1-2,x
+        bcc @c1
+@r160:  lda f:cl_b1-2,x
+@c1:    sta m0+2                ; m0+2 = c1
+        lda m0                  ; c0 = max(bx, the clip's first)
+        bmi @b0
+        cmp f:cl_b0-2,x
+        bcs @c0
+@b0:    lda f:cl_b0-2,x
+@c0:    cmp m0+2
+        bcs @nn                 ; (c0 >= c1, or bx past the right)
+        sta mp                  ; mp = c0
+        lda m0+2
+        sec
+        sbc mp
+        sta f:bl_cols
+        lda mp                  ; the source's column: c0 - bx
+        sec
+        sbc m0
+        clc
+        adc p1
+        sta f:bl_src
+        lda p1+2
+        sta f:bl_src+2
+        lda f:ig_v+2            ; rows: r0 = max(y, top), r1 = min(y + h,
+        bmi @y0                 ; bottom + 1), the clip's
+        cmp f:cl_y0
+        bcs @r0
+@y0:    lda f:cl_y0
+@r0:    sta mp+2                ; mp+2 = r0
+        lda f:ig_v+2
+        clc
+        adc f:ig_v+6
+        bvs @r200
+        bmi @none               ; (y + h <= 0)
+        cmp f:cl_ye
+        bcc @rr
+@r200:  lda f:cl_ye
+@rr:    sec
+        sbc mp+2
+        beq @none
+        bmi @none
+        sta f:bl_rows
+        lda mp+2                ; source rows skipped: r0 - y, times bw
+        sec
+        sbc f:ig_v+2
+        beq @dst
+        tax                     ; (r0 - y) * bw
+        lda mp
+        pha
+        lda mp+2
+        pha
+        lda f:bl_bw
+        jsr cl_mul
+        lda mp
+        tax
+        pla
+        sta mp+2
+        pla
+        sta mp
+        txa
+        clc
+        adc f:bl_src
+        sta f:bl_src
+@dst:   lda mp+2                ; dst = $E1:2000 + r0 * 160 + c0
+        asl a                   ; (r0 * 160 = r0 * 128 + r0 * 32)
+        asl a
+        asl a
+        asl a
+        asl a
+        sta m0
+        asl a
+        asl a
+        clc
+        adc m0
+        adc mp
+        clc
+        adc #(CL_E1 + $2000) & $FFFF
+        sta f:bl_dst
+        lda #^CL_E1
+        sta f:bl_dst+2
+        lda mp                  ; the clip's edges in these columns
+        jsl cl_bset_l
+        clc
+        rts
+@none:  sec
+        rts
+
+; mp = A * X (16 x 16 bits, unsigned; blit.s bl_mul's, for cl_blit).
+; Entry A16 I16; exit A16 I16. A, X, m0 clobbered.
+cl_mul: sta m0
+        stz m0+2
+        stz mp
+        stz mp+2
+        txa
+@l:     beq @x
+        lsr a
+        tax
+        bcc @n
+        lda mp
+        clc
+        adc m0
+        sta mp
+        lda mp+2
+        adc m0+2
+        sta mp+2
+@n:     asl m0
+        rol m0+2
+        txa
+        bra @l
+@x:     rts
+
+; draw's test (sprite.s sp_draw): carry clear and A = bx when the sprite
+; p2 at (ig_v, ig_v+2) is wholly in the clip, at whole bytes, on a line of
+; the mode it was compiled for (its code runs); else carry set (blit's
+; rows, which clip).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+cl_spfit:
+        lda f:ig_v              ; x, y >= 0, y >= the clip's top
+        ora f:ig_v+2
+        bmi @no
+        lda f:ig_v+2
+        cmp f:cl_y0
+        bcc @no
+        ldy #SP_H               ; y + h - 1 < its bottom + 1
+        lda [p2],y
+        clc
+        adc f:ig_v+2
+        dec a
+        cmp f:cl_ye
+        bcs @no
+        ldy #SP_SH              ; x a whole byte
+        lda [p2],y
+        tax
+        asl a
+        dec a
+        and f:ig_v
+        bne @no
+        txa                     ; X: the mode's place in the clip's, + 2
+        asl a
+        tax
+        lda f:ig_v              ; bx from its first whole byte, bx + bw - 1
+        lsr a                   ; before its past-last whole byte
+        cpx #2
+        beq @b
+        lsr a
+@b:     sta f:cl_sl
+        cmp f:cl_w0-2,x
+        bcc @no
+        ldy #SP_BW
+        clc
+        adc [p2],y
+        dec a
+        cmp f:cl_w1-2,x
+        bcs @no
+        lda f:ig_v+2            ; line y's mode, the sprite's?
+        tax
+        lda f:CL_E1+$9D00,x     ; (its SCB)
+        and #$0080
+        beq @m3
+        lda #2
+        bra @m
+@m3:    lda #1
+@m:     ldy #SP_SH
+        cmp [p2],y
+        bne @no
+        lda f:cl_sl
+        clc
+        rts
+@no:    sec
+        rts
+
+; ---- rect in a clip (iigs.rect) ------------------------------------------
+
+; rect(x0, y0, x1, y1, c) with a clip set (iigs.s ig_rect, past its colour
+; check): the outline in the clip, each of its pixels once: the top and
+; bottom rows (one row when they're the same), then the sides between
+; (one column when x0 = x1). Its pixels are ig_rect's. A byte's pixel is
+; (b & k) ^ v: k the bits kept (the pixel's cleared), v the colour's.
+; ig_x, ig_y, ig_x1, ig_y1 (t1, t1+2, t3, t3+2: iigs.s names them after
+; this file) the corners, mp the colour's forms (ig_prep).
+; Entry A16 I16, DBR = $FE; exit A16 I16. A, X, Y, the direct page's
+; scratch clobbered.
+xr_rect:
+        lda #$0000              ; the bytes between a row's ends: keep none
+        sta f:xr_k
+        lda mp+6                ; the colour's bytes (320's, 640's)
+        and #$00FF
+        sta f:xr_c3
+        lda mp+7
+        and #$00FF
+        sta f:xr_c6
+        lda t1                  ; the corners in order (signed)
+        cmp t3
+        bmi @xo
+        ldx t3
+        sta t3
+        stx t1
+@xo:    lda t1+2
+        cmp t3+2
+        bmi @yo
+        ldx t3+2
+        sta t3+2
+        stx t1+2
+@yo:    lda t1+2                ; the top
+        jsr xr_span
+        jsr xr_tick
+        lda t3+2                ; the bottom, unless the same row
+        cmp t1+2
+        beq @s
+        jsr xr_span
+        jsr xr_tick
+@s:     jmp xr_sides
+
+; Row A of the outline, x0 .. x1 (t1, t3), in the clip: its end bytes
+; under their pixels' bits, the bytes between whole.
+; Entry A16 I16; exit A16 I16. A, X, Y, m0, m1, p0-p2, mp clobbered.
+xr_none: rts
+xr_span:
+        cmp f:cl_ye             ; a row of the clip's?
+        bcs xr_none
+        cmp f:cl_y0
+        bcc xr_none
+        sta m0                  ; m0: the row
+        tax                     ; X: its mode's place (0 320, 2 640)
+        lda f:CL_E1+$9D00,x
+        ldx #0
+        bit #$0080
+        beq @m
+        ldx #2
+@m:     lda t1                  ; m1 = first = max(x0, the clip's left)
+        bmi @f0
+        cmp f:cl_x0
+        bcs @f
+@f0:    lda f:cl_x0
+@f:     sta m1
+        lda f:cl_xe,x           ; m1+2 = last = min(x1, its right)
+        dec a
+        cmp t3
+        bmi @l
+        lda t3
+@l:     sta m1+2
+        cmp m1                  ; (none: last < first)
+        bmi xr_none
+        lda m1                  ; p0, p0+2: the first's and last's bytes
+        jsr xr_sh
+        sta p0
+        lda m1+2
+        jsr xr_sh
+        sta p0+2
+        txa                     ; p1: a byte's pixels - 1; p1+2: the masks' row
+        inc a
+        sta p1
+        txa
+        asl a
+        sta p1+2
+        lda m1                  ; mp: the first byte's bits from its pixel on
+        and p1
+        clc
+        adc p1+2
+        tay
+        lda xr_from,y
+        and #$00FF
+        sta mp
+        lda m1+2                ; mp+2: the last's, to its pixel
+        and p1
+        clc
+        adc p1+2
+        tay
+        lda xr_to,y
+        and #$00FF
+        sta mp+2
+        lda f:xr_c3             ; mp+4: the colour's byte
+        cpx #0
+        beq @c
+        lda f:xr_c6
+@c:     sta mp+4
+        lda m0                  ; p2: the row ($E1:2000 + y * 160)
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta p1
+        asl a
+        asl a
+        clc
+        adc p1
+        adc #$2000
+        sta p2
+        lda #^CL_E1
+        sta p2+2
+        lda p0                  ; one byte: both ends' bits
+        cmp p0+2
+        bne @two
+        lda mp
+        and mp+2
+        ldy p0
+        jmp xr_byte
+@two:   lda mp
+        ldy p0
+        jsr xr_byte
+        lda mp+2
+        ldy p0+2
+        jsr xr_byte
+        lda f:xr_k              ; the bytes between: a word at a time
+        sta mp+6
+        lda mp+4
+        xba
+        ora mp+4
+        sta mp+4
+        lda p0+2                ; p1: the last but one
+        dec a
+        sta p1
+        ldy p0
+        iny
+@w:     cpy p1
+        bcs @one
+        lda [p2],y
+        and mp+6
+        eor mp+4
+        sta [p2],y
+        iny
+        iny
+        bra @w
+@one:   cpy p0+2                ; one byte left?
+        bcs @x
+        M8
+        lda [p2],y
+        and mp+6
+        eor mp+4
+        sta [p2],y
+        M16
+@x:     rts
+
+; A byte's pixels' bits from pixel p on (xr_from) and up to pixel p
+; (xr_to), by p + 4 * the mode (0 320, 1 640).
+xr_from: .byte $FF, $0F, 0, 0, $FF, $3F, $0F, $03
+xr_to:   .byte $F0, $FF, 0, 0, $C0, $F0, $FC, $FF
+
+; Byte Y of the row p2: its bits A get the colour (mp+4's), or with xor
+; (xr_k $FFFF) are xored with it: (b & (~A | xr_k)) ^ (c & A).
+; Entry A16 I16; exit A16 I16. A, mp+6 clobbered.
+xr_byte:
+        pha
+        and mp+4
+        sta mp+6
+        pla
+        eor #$00FF
+        ora f:xr_k
+        M8
+        and [p2],y
+        eor mp+6
+        sta [p2],y
+        M16
+xr_sx:  rts
+
+; The sides: rows y0 + 1 .. y1 - 1 in the clip, x0 and x1 (when it isn't
+; x0) where the clip has them, in each row's mode; a pixel at a time as
+; (b & k) ^ v, a row in ~60 cycles (DBR $E1 inside: (dp),y), the clock
+; sampled every 64 rows.
+; Entry A16 I16; exit A16 I16. A, X, Y, t0, m0, m1, p0, p1, mp clobbered.
+XR_ROWS    = 64
+xr_sides:
+        lda t3+2                ; m0+2: past the last = min(y1, bottom + 1)
+        bmi xr_sx
+        cmp f:cl_ye
+        bcc @e
+        lda f:cl_ye
+@e:     sta m0+2
+        lda t1+2                ; m0: the first = max(y0 + 1, top)
+        inc a
+        bmi @t
+        cmp f:cl_y0
+        bcs @a
+@t:     lda f:cl_y0
+@a:     sta m0
+        cmp m0+2
+        bcs xr_sx
+        ldx #0                  ; each mode's sides: p0, p0+2 320's left
+        ldy #0                  ; and right; p1, p1+2 640's
+        lda t1
+        jsr xr_side
+        ldy #1
+        lda t3
+        jsr xr_side
+        ldx #2
+        ldy #2
+        lda t1
+        jsr xr_side
+        ldy #3
+        lda t3
+        jsr xr_side
+        lda t3                  ; one column: its right side nothing
+        cmp t1
+        bne @go
+        M8
+        lda #$FF                ; (k: all kept, v: none)
+        sta mp+1
+        sta mp+3
+        stz m1+1
+        stz m1+3
+        M16
+@go:    lda m0                  ; Y: the first row's offset; X: the row
+        tax
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta t0
+        asl a
+        asl a
+        clc
+        adc t0
+        tay
+        phb
+        pea (^CL_E1) * $0101
+        plb
+        plb
+@chunk: txa                     ; t0: this run's end (the clock between)
+        clc
+        adc #XR_ROWS
+        cmp m0+2
+        bcc @ce
+        lda m0+2
+@ce:    sta t0
+        M8
+@row:   lda a:$9D00,x           ; the row's SCB: its mode
+        bmi @r6
+        lda (p0),y              ; 320's left
+        and mp
+        eor m1
+        sta (p0),y
+        lda (p0+2),y            ; and right
+        and mp+1
+        eor m1+1
+        sta (p0+2),y
+        bra @nx
+@r6:    lda (p1),y              ; 640's
+        and mp+2
+        eor m1+2
+        sta (p1),y
+        lda (p1+2),y
+        and mp+3
+        eor m1+3
+        sta (p1+2),y
+@nx:    rep #$21                ; (clc: Y + 160 never carries)
+        .a16
+        tya
+        adc #160
+        tay
+        sep #$20
+        .a8
+        inx
+        cpx t0
+        bcc @row
+        M16
+        jsr xr_tick
+        cpx m0+2
+        bcc @chunk
+        plb
+        rts
+
+; One side's place in one mode: x A, the mode's place X (0 320, 2 640),
+; slot Y (0-3: 320's left, right, 640's left, right): its byte ($E1:2000
+; + its column, at p0 + 2Y), v (m1 + Y) the colour's bits of its pixel, k
+; (mp + Y) the rest; outside the clip (in that mode), $E1:2000 with v 0
+; and k $FF (each row's byte rewritten as it is).
+; Entry A16 I16; exit A16 I16. A, Y, t0, p2 clobbered (X kept).
+xr_side:
+        sta t0
+        sty t0+2
+        lda t0                  ; in the clip: left <= x < right + 1
+        bmi @out
+        cmp f:cl_x0
+        bcc @out
+        cmp f:cl_xe,x
+        bcs @out
+        txa                     ; its pixel's bits: xr_pm by (x & pixels - 1)
+        inc a                   ; + 4 * the mode
+        and t0
+        sta p2                  ; (p2: scratch)
+        txa
+        asl a
+        clc
+        adc p2
+        tay
+        lda xr_pm,y
+        and #$00FF
+        pha
+        lda f:xr_c3             ; v: the colour's of those bits
+        cpx #0
+        beq @c
+        lda f:xr_c6
+@c:     and 1,s
+        phx                     ; (the mode)
+        ldx t0+2
+        M8
+        sta m1,x
+        lda 3,s                 ; k: the rest
+        eor #$FF
+        sta mp,x
+        M16
+        plx
+        pla
+        lda t0                  ; its byte
+        jsr xr_sh
+        clc
+        adc #$2000
+        bra @p
+@out:   phx
+        ldx t0+2
+        M8
+        stz m1,x
+        lda #$FF
+        sta mp,x
+        M16
+        plx
+        lda #$2000
+@p:     phx                     ; at p0 + 2 * the slot
+        pha
+        lda t0+2
+        asl a
+        tax
+        pla
+        sta p0,x
+        plx
+        rts
+
+; A pixel's bits in its byte, by its place + 4 * the mode (0 320, 1 640).
+xr_pm:   .byte $F0, $0F, 0, 0, $C0, $30, $0C, $03
+
+; A >> 1 (X 0: 320's bytes), >> 2 (X 2: 640's) (text.s cl_sh's).
+; Entry A16 I16; exit A16 I16.
+xr_sh:  lsr a
+        cpx #0
+        beq @x
+        lsr a
+@x:     rts
+
+; A sample of the frame clock while iigs is in use (text.s tx_tick's).
+; Entry A16 I16; exit A16 I16. A clobbered.
+xr_tick:
+        lda f:ig_mon
+        beq @x
+        jsl ig_gtick_l
+@x:     rts

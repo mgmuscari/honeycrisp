@@ -13,13 +13,12 @@ iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clippe
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
 (x, y), clipped; key's colour shows through. iigs.sprite(w, h, data, key=None, mask=None) compiles
 those (mask: nonzero shows); iigs.draw(s, x, y): 3x+ faster. iigs.copy(x0, y0, x1, y1, dx, dy) moves
-that box by (dx, dy) (scrolling); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames
+that box by (dx, dy); iigs.vbl() waits for the next vertical blank; iigs.ticks() counts frames
 the VM sees (a builtin over a frame loses some; vbl() pacing is exact).
 iigs.text_at(x, y, s, fg=15, bg=None, font=None): 8x8 text, bg None see-through; returns x after s.
 font: 95 glyphs ' '..'~' of h bytes (bit 7 left), as iigs.font(). iigs.grab(x, y, w, h): the box's
 bytes for blit (save-under).
-iigs.clip(x0, y0, x1, y1): drawing after it changes only that box (corners inclusive); with no arguments
-the whole screen; each returns the clip before, a tuple to pass back.
+iigs.clip(x0, y0, x1, y1): draw only in that box; no args: all; returns the old.
 Animate: redraw only what moves (a blit with a black margin erases its last place). Colour techniques:
 per-line palettes: scb(y, v) bits 0-3 pick one of 16 palettes for line y, so 256 colours on screen;
 palette cycling: rotate entries with one poke to $E19E00 + 32n (16 $0RGB words) to animate, no redraw.
