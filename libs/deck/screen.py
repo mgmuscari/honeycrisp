@@ -38,7 +38,9 @@ MAX_DIRTY = 8
 _layers = []
 _dirty = []
 _repainting = [False]
-cursor = None  # deck.cursor's, when shown: has .rect and .hide()
+# The pointer (deck.cursor's): [shown, x0, y0, w, h, x, y], and its hide.
+_cur = [False, 0, 0, 0, 0, 0, 0]
+_hide = [None]
 
 
 def start(mode=320, theme='neon'):
@@ -232,9 +234,9 @@ def _over(layer, r):
 
 
 def _cursor_off(r):
-    c = cursor
-    if c is not None and c.rect is not None and inter(c.rect, r) is not None:
-        c.hide()
+    cu = _cur
+    if cu[0] and cu[1] < r[0] + r[2] and r[0] < cu[1] + cu[3] and cu[2] < r[1] + r[3] and r[1] < cu[2] + cu[4]:
+        _hide[0]()
 
 
 def _clipped(layer, r, draw):
@@ -271,11 +273,13 @@ def fill(x, y, w, h, c, layer=None):
     desktop's) under the drawing rule."""
     if w <= 0 or h <= 0:
         return
-    if cursor is None and (not _layers or _layers[-1] is layer):
+    cu = _cur
+    if cu[0] and cu[1] < x + w and x < cu[1] + cu[3] and cu[2] < y + h and y < cu[2] + cu[4]:
+        _hide[0]()
+    if not _layers or _layers[-1] is layer:
         _fill(x, y, x + w - 1, y + h - 1, c)
         return
     r = (x, y, w, h)
-    _cursor_off(r)
     over = _over(layer, r)
     if not over:
         _fill(x, y, x + w - 1, y + h - 1, c)
@@ -312,14 +316,16 @@ def text_size(s, font=None):
 def text(x, y, s, fg, bg=None, font=None, layer=None):
     """Draw s at (x, y) in fg on bg (None: see-through), in font (None:
     the built-in), as layer's under the drawing rule; x after s."""
-    if cursor is None and (not _layers or _layers[-1] is layer):
-        return _text_at(x, y, s, fg, bg, font)
     if '\n' in s:
         w, h = text_size(s, font)
     else:
         w, h = 8 * len(s), 8 if font is None else len(font) // 95
+    cu = _cur
+    if cu[0] and cu[1] < x + w and x < cu[1] + cu[3] and cu[2] < y + h and y < cu[2] + cu[4]:
+        _hide[0]()
+    if not _layers or _layers[-1] is layer:
+        return _text_at(x, y, s, fg, bg, font)
     r = (x, y, w, h)
-    _cursor_off(r)
     over = _over(layer, r)
     if not over:
         return _text_at(x, y, s, fg, bg, font)

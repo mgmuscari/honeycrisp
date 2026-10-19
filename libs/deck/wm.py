@@ -182,7 +182,8 @@ class Window(screen.Layer):
                     pw = wx + ww - px
                 if py + ph > wy + wh:
                     ph = wy + wh - py
-            free = screen.cursor is None
+            screen._cursor_off((px, py, pw, ph))
+            free = True
             if free:
                 for l in above:
                     lx, ly, lw, lh = l.rect
@@ -301,11 +302,31 @@ def expose(r):
 
 
 # ---- dragging ------------------------------------------------------------------
+#
+# A drag's every step is drag_to: it is written as one flat function over
+# a list of what the drag holds constant (worked out once by drag_start),
+# because on the machine each Python bytecode costs ~1/120 of a frame and
+# the copy alone is ~1.3 frames of a 120 x 64 window (measured).
+
+# _drag[0]: None, or [win, offx, offy, maxx, maxy, xmask, x, y, w, h,
+#                     below (the other layers' rects), desk colour, carry]
+# win.rect is brought up to date before an exposure and at drag_end.
+_drag = [None]
+
 
 def drag_start(win, x, y):
-    """Start dragging win by the point (x, y) (raising it)."""
+    """Start dragging win by the point (x, y) (raising it). The pointer,
+    if wholly on the window, rides along with its copy all the drag (its
+    place on the window doesn't change); if not, it is hidden."""
     raise_(win)
-    _drag[0] = (win, x - win.rect[0], y - win.rect[1])
+    wx, wy, w, h = win.rect
+    below = [l.rect for l in screen._layers if l is not win]
+    cu = screen._cur
+    carry = cu[0] and wx <= cu[1] and cu[1] + cu[3] <= wx + w and wy <= cu[2] and cu[2] + cu[4] <= wy + h
+    if cu[0] and not carry:
+        screen._hide[0]()
+    _drag[0] = [win, x - wx, y - wy, screen.W - w, screen.H - h,
+                ~(screen.PPB - 1), wx, wy, w, h, below, screen.DESK, carry]
 
 
 def dragging():
@@ -314,74 +335,99 @@ def dragging():
     return None if d is None else d[0]
 
 
-def drag_to(x, y):
-    """Move the dragged window so the point it was taken by is at (x, y)
-    (x snapped to a byte, the window kept on the screen)."""
-    d = _drag[0]
-    if d is None:
-        return
-    win = d[0]
-    r = win.rect
-    nx = x - d[1]
-    ny = y - d[2]
-    t = screen.W - r[2]
-    if nx > t:
-        nx = t
-    if nx < 0:
-        nx = 0
-    t = screen.H - r[3]
-    if ny > t:
-        ny = t
-    if ny < 0:
-        ny = 0
-    move(win, nx - nx % screen.PPB, ny)
-
-
 def drag_end():
+    d = _drag[0]
+    if d is not None:
+        d[0].rect = (d[6], d[7], d[8], d[9])
     _drag[0] = None
 
 
-def move(win, nx, ny):
-    """Move the top window win to (nx, ny) (x a whole byte): its bytes by
-    copy, then the strips it uncovered repainted (over the bare desk, a
-    fill each; else expose)."""
-    ox, oy, w, h = win.rect
+def drag_to(x, y):
+    """Move the dragged window so the point it was taken by is at (x, y)
+    (x snapped to a byte, the window kept on the screen): its bytes by
+    copy (the pointer, if wholly on it, rides along), then the strips it
+    uncovered repainted: a fill each over the bare desk, else expose."""
+    d = _drag[0]
+    if d is None:
+        return
+    nx = x - d[1]
+    if nx > d[3]:
+        nx = d[3]
+    elif nx < 0:
+        nx = 0
+    nx = nx & d[5]
+    ny = y - d[2]
+    if ny > d[4]:
+        ny = d[4]
+    elif ny < 0:
+        ny = 0
+    ox = d[6]
+    oy = d[7]
     dx = nx - ox
     dy = ny - oy
     if dx == 0 and dy == 0:
         return
-    c = screen.cursor
-    if c is not None and c.rect is not None:
-        c.hide()
+    w = d[8]
+    h = d[9]
+    if d[12]:
+        cu = screen._cur
+        cu[1] += dx
+        cu[2] += dy
     _copy(ox, oy, ox + w - 1, oy + h - 1, dx, dy)
-    win.rect = (nx, ny, w, h)
-    # The uncovered strips: the rows the window left (its old width), and
-    # the columns it left on the rows it still spans.
-    strips = []
-    if dy > 0:
-        strips.append((ox, oy, w, dy if dy < h else h))
-    elif dy < 0:
-        k = -dy if -dy < h else h
-        strips.append((ox, oy + h - k, w, k))
-    y0 = oy if oy > ny else ny
-    y1 = oy + h if oy < ny else ny + h
-    if y1 > y0:
-        if dx > 0:
-            strips.append((ox, y0, dx if dx < w else w, y1 - y0))
-        elif dx < 0:
-            k = -dx if -dx < w else w
-            strips.append((ox + w - k, y0, k, y1 - y0))
-    below = screen._layers
-    n = len(below) - 1
-    for r in strips:
-        rx, ry, rw, rh = r
-        bare = True
-        for i in range(n):
-            lx, ly, lw, lh = below[i].rect
-            if lx < rx + rw and rx < lx + lw and ly < ry + rh and ry < ly + lh:
-                bare = False
-                break
-        if bare:
-            _fill(rx, ry, rx + rw - 1, ry + rh - 1, screen.DESK)
+    d[6] = nx
+    d[7] = ny
+    below = d[10]
+    if below:
+        d[0].rect = (nx, ny, w, h)
+    # the rows left (the old width), then the columns left (on the rows
+    # the window still spans)
+    if dy:
+        if dy > 0:
+            sy = oy
+            sh = dy if dy < h else h
         else:
-            expose(r)
+            sh = -dy if -dy < h else h
+            sy = oy + h - sh
+        if below:
+            _strip(below, ox, sy, w, sh, d[11])
+        else:
+            _fill(ox, sy, ox + w - 1, sy + sh - 1, d[11])
+    if dx:
+        if dy > 0:
+            sy = ny
+            sh = oy + h - ny
+        else:
+            sy = oy
+            sh = ny + h - oy
+        if sh > 0:
+            if dx > 0:
+                sx = ox
+                sw = dx if dx < w else w
+            else:
+                sw = -dx if -dx < w else w
+                sx = ox + w - sw
+            if below:
+                _strip(below, sx, sy, sw, sh, d[11])
+            else:
+                _fill(sx, sy, sx + sw - 1, sy + sh - 1, d[11])
+
+
+def _strip(below, rx, ry, rw, rh, desk):
+    """Repaint a strip the top window uncovered: a fill if no other layer
+    meets it, else expose."""
+    for r in below:
+        if r[0] < rx + rw and rx < r[0] + r[2] and r[1] < ry + rh and ry < r[1] + r[3]:
+            expose((rx, ry, rw, rh))
+            return
+    _fill(rx, ry, rx + rw - 1, ry + rh - 1, desk)
+
+
+def move(win, nx, ny):
+    """Move the top window win to (nx, ny) (x a whole byte), as a drag's
+    step does."""
+    wx, wy, w, h = win.rect
+    keep = _drag[0]
+    drag_start(win, wx, wy)
+    drag_to(nx, ny)
+    drag_end()
+    _drag[0] = keep

@@ -20,7 +20,10 @@ def start(mode=320, theme='neon', pointer=True):
     screen.start(mode, theme)
     events.reset()
     wm.desktop()
-    screen.cursor = cursor.Cursor() if pointer else None
+    if pointer:
+        cursor.init()
+    else:
+        cursor.off()
     _started[0] = True
 
 

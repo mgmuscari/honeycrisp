@@ -386,3 +386,122 @@ fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
     let share = idle_share();
     assert!(share <= 0.10, "idle loop {:.1}% of a frame", 100.0 * share);
 }
+
+/// A deck app whose window `w` (W x H) is dragged by its title through
+/// the ADB for 120 frames, the pointer moving (dx, dy) a frame; the
+/// window's moves a second, counted by the app in ticks.
+fn drag_rate(w: i32, h: i32, dx: i32, dy: i32, lower: bool) -> f64 {
+    let src = format!("import deck, iigs
+from deck import wm
+deck.start(320)
+{}w = deck.Window('DRAG', 20, 20, {w}, {h})
+n = [0, 0, 0]
+orig = wm.drag_to
+def counted(x, y):
+    d = wm._drag[0]
+    r = d[6] + 1000 * d[7]
+    orig(x, y)
+    if d[6] + 1000 * d[7] != r:
+        t = iigs.ticks()
+        if n[0] == 0:
+            n[1] = t
+        n[0] += 1
+        n[2] = t
+wm.drag_to = counted
+deck.after(1, lambda: print('ready'))
+deck.run()
+print(n[0], n[2] - n[1])
+", if lower { "low = deck.Window('LOW', 100, 60, 180, 120)\n" } else { "" });
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains("ready") { break; }
+        r.frames(1);
+    }
+    // onto the title bar, press, then move steadily
+    point(&mut r, 60, 24, false, 60);
+    point(&mut r, 60, 24, true, 4);
+    let (mut x, mut y) = (60, 24);
+    for _ in 0..120 {
+        x += dx;
+        y += dy;
+        point(&mut r, x, y, true, 1);
+    }
+    point(&mut r, x, y, false, 10);
+    key(&mut r, 27, 30);
+    let out = until_prompt(&mut r, tx0, 600).replace('\r', "");
+    let last = out.lines().filter(|l| !l.is_empty() && *l != "ready" && !l.starts_with(">>>")).last().unwrap_or("").to_string();
+    let v: Vec<u64> = last.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    assert_eq!(v.len(), 2, "{out}");
+    assert!(v[0] >= 10, "the window hardly moved: {out}");
+    let rate = (v[0] - 1) as f64 * 60.0 / v[1] as f64;
+    eprintln!("drag {w}x{h} by ({dx}, {dy}) a frame{}: {} moves in {} frames: {rate:.1} a second", if lower { " across a lower window" } else { "" }, v[0], v[1]);
+    rate
+}
+
+/// The drag as it stands, pinned against creeping back down: a 120 x 64
+/// window over the bare desk, moved by the pointer through the ADB
+/// (measured 2026-10-18: 16.5 a second; was 9.1 before the cursor rode
+/// the copy and drag_to went flat).
+#[test]
+fn deck_drag_rate_is_pinned() {
+    let rate = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 16.0, "{rate:.1} a second");
+}
+
+/// The design's drag target: at least 20 updates a second. Not met: a
+/// step is ~2 frames of Python whatever the size (80 x 48: 19.7 a second)
+/// plus the copy (1.4 frames at 120 x 64). Mailbox #13 (deck-impl).
+#[test]
+#[ignore = "unmet: ~2 frames of Python a step plus the copy (mailbox #13 (deck-impl))"]
+fn deck_drag_holds_20_updates_a_second() {
+    let rate = drag_rate(120, 64, 2, 1, false);
+    assert!(rate >= 20.0, "{rate:.1} a second");
+}
+
+/// A probe for development (not a pin): DECK_PROFILE=FILE runs FILE on
+/// the machine and prints where the time went, by the ROM symbol each
+/// instruction is under (clock ticks, so slow-RAM waits count).
+#[test]
+#[ignore]
+fn deck_profile() {
+    let Ok(f) = std::env::var("DECK_PROFILE") else { return };
+    let src = std::fs::read_to_string(f).unwrap();
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let mut syms: Vec<(u32, String)> = img.symbols.iter().filter(|(k, v)| !k.contains('@') && !k.contains('.') && **v >= 0xFC0000).map(|(k, &v)| (v, k.clone())).collect();
+    syms.sort();
+    let name = |pc: u32| -> String {
+        if pc < 0xFC0000 { return format!("ram{:02X}", pc >> 16); }
+        match syms.binary_search_by_key(&pc, |s| s.0) { Ok(i) => syms[i].1.clone(), Err(0) => "?".into(), Err(i) => syms[i - 1].1.clone() }
+    };
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    // setup: everything up to a line '# go'; profiled: the rest
+    let (setup, body) = src.split_once("# go\n").unwrap();
+    r.load_program(setup).unwrap();
+    r.exec("run()", 12_000).unwrap();
+    let body = body.to_string();
+    r.exec(&format!("exec({:?})", body), 12_000).ok();
+    let mut flat: std::collections::HashMap<String, u64> = Default::default();
+    let mut last: Option<(u32, u64)> = None;
+    let mut total = 0;
+    let o = r.exec_hook(&format!("exec({body:?})"), 12_000, honeycrisp::threadsnake::EVERY, &mut |m| {
+        let t = m.sys.ticks;
+        if let Some((pc, t0)) = last { *flat.entry(name(pc)).or_default() += t - t0; total += t - t0; }
+        last = Some(((m.cpu.pbr as u32) << 16 | m.cpu.pc as u32, t));
+    }).unwrap();
+    eprintln!("{}total {:.2} frames", o.text, total as f64 / TICKS_A_FRAME as f64);
+    let mut v: Vec<_> = flat.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, t) in v.iter().take(std::env::var("DECK_PROFILE_N").ok().and_then(|n| n.parse().ok()).unwrap_or(30)) { eprintln!("{:8.3} f {:5.1}% {k}", *t as f64 / TICKS_A_FRAME as f64, 100.0 * *t as f64 / total as f64); }
+}
+
+/// A probe (not a pin): the drag rate at several window sizes.
+#[test]
+#[ignore]
+fn deck_drag_rates() {
+    for (w, h) in [(80, 48), (96, 56), (112, 60), (120, 64), (160, 80), (200, 100)] {
+        drag_rate(w, h, 2, 1, false);
+    }
+    drag_rate(120, 64, 2, 1, true);
+}

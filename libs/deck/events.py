@@ -27,7 +27,7 @@ step() runs one frame of all this; deck.run() loops it.
 import iigs
 from iigs import mouse as _mouse, ticks as _ticks, vbl as _vbl
 
-from deck import screen, wm
+from deck import screen, wm, cursor
 
 MASK = 0x3FFFFFFF
 HALF = 0x20000000
@@ -43,6 +43,7 @@ _keys = []             # on_key handlers
 _timers = []           # by deadline, soonest first
 _dropped = [0]
 _running = [False]
+_sprites = cursor._sprites  # (empty: no pointer)
 
 
 def use_adapter(on):
@@ -217,7 +218,7 @@ def _move(x, y):
         if hasattr(g, 'on_move'):
             g.on_move(x, y)
         return
-    if wm.dragging() is not None:
+    if wm._drag[0] is not None:
         wm.drag_to(x, y)
         return
     p = _press[0]
@@ -257,7 +258,7 @@ def dispatch(e):
 
 def step():
     """One frame: the input, the pointer's move, the timers due, the
-    cursor last, then wait for the vertical blank. (Idle, it is a few
+    cursor last; with nothing to do, wait for the vertical blank. (Idle, it is a few
     lines: each Python line costs ~1% of a frame on the machine.)"""
     m = _mouse()
     if _native[0]:
@@ -268,26 +269,36 @@ def step():
         evs = None
     t = _timers
     if evs or m[0] != _last[0] or m[1] != _last[1] or t and due(_ticks(), t[0].at):
+        # (no vbl() after work: its wait would round each busy step up
+        # to whole frames; an idle step waits)
         _work(m, evs)
-    _vbl()
+    else:
+        _vbl()
 
 
 def _work(m, evs):
-    c = screen.cursor
-    if c is not None:
-        c.hide()
-    if m[0] != _last[0] or m[1] != _last[1]:
-        _last[0] = m[0]
-        _last[1] = m[1]
-        _move(m[0], m[1])
+    x = m[0]
+    y = m[1]
+    if x != _last[0] or y != _last[1]:
+        _last[0] = x
+        _last[1] = y
+        if wm._drag[0] is not None:
+            # (the drag's copy carries the pointer: wm.drag_to)
+            wm.drag_to(x, y)
+        else:
+            cursor.hide()
+            _move(x, y)
     if evs:
         for e in evs:
             dispatch(e)
-    now = _ticks()
-    if _timers and due(now, _timers[0].at):
-        _fire(now)
-    if c is not None and _running[0]:
-        c.show(_last[0], _last[1])
+    if _timers:
+        now = _ticks()
+        if due(now, _timers[0].at):
+            _fire(now)
+    # the pointer last: shown again if a move or a draw under it took it
+    # off (deck.screen hides it for a draw it overlaps)
+    if not screen._cur[0] and _running[0] and _sprites:
+        cursor.show(_last[0], _last[1])
 
 
 def run(text=True):
@@ -295,19 +306,18 @@ def run(text=True):
     back to the text screen."""
     _running[0] = True
     capture(True)
-    c = screen.cursor
-    if c is not None:
+    if _sprites:
         m = _mouse()
-        c.show(m[0], m[1])
+        _last[0] = m[0]
+        _last[1] = m[1]
+        cursor.show(m[0], m[1])
     try:
         while _running[0]:
             step()
     finally:
         _running[0] = False
         capture(False)
-        c = screen.cursor
-        if c is not None:
-            c.hide()
+        cursor.hide()
         if text:
             iigs.text()
 
