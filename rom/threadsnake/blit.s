@@ -163,7 +163,7 @@ bl_core:
         ldx #ef_bllen & $FFFF
         jml ts_raise_ff_l
 @key:   jsr bl_getkey
-        jsl cl_blit_l           ; (text.s) carry set: nothing to draw
+        jsl cl_blit_l           ; (modules.s) carry set: nothing to draw
         bcc @draw
         jmp ig_none
 @draw:  lda f:sp_mk             ; a sprite's mask (sprite.s, graphics U8):

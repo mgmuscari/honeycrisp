@@ -558,7 +558,13 @@ ig_box:
         bcs @slow
         sta f:ig_v
         rts
-@slow:  ldx #ig_sbox & $FFFF
+@slow:  lda err_name            ; rect's xor= (modules.s xr_args): taken off,
+        cmp #BI_RECT+KW_N       ; then its five as ever
+        bne @s
+        jsl xr_args_l
+        bcs @s
+        jmp ig_box
+@s:     ldx #ig_sbox & $FFFF
         jmp ig_args
 ig_sbox: .word 5, 5, 0
         .word 0, 0, 0, IGK_XYR, ef_igxy & $FFFF
@@ -3382,15 +3388,16 @@ ig_fkv: pha
         ora ig_x
         rts
 
-; rect(x0, y0, x1, y1, c): the outline, corners inclusive, clipped.
-; Carry set: refused, nothing drawn. With a clip set, text.s's (xr_rect).
+; rect(x0, y0, x1, y1, c, xor=False): the outline, corners inclusive,
+; clipped. Carry set: refused, nothing drawn. With a clip set or xor,
+; modules.s's (xr_rect).
 ; Entry A16 I16; exit A16 I16. A, X, Y, the drawing's direct page clobbered.
 ig_rect:
         jsr ig_args4
         jsr ig_ccheck
         bcc @go
         rts
-@go:    lda f:cl_on             ; (a clip set: text.s's rect, iigs.clip)
+@go:    lda f:cl_on             ; (a clip set, or xor=: modules.s's rect)
         beq @own
         jsl xr_rect_l
         clc

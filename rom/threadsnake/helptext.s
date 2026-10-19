@@ -173,7 +173,7 @@ hl_text:
         .byte 87,"plot(x, y, c) -- set the pixel at (x, y) to colour c (0-15; 0-3 on a 640 line), clipped"
         .byte 35,"pixel(x, y) -- the colour at (x, y)"
         .byte 80,"line(x0, y0, x1, y1, c) -- a line from (x0, y0) to (x1, y1) in colour c, clipped"
-        .byte 90,"rect(x0, y0, x1, y1, c) -- the outline of the box with those corners, in colour c, clipped"
+        .byte 137,"rect(x0, y0, x1, y1, c, xor=False) -- the outline of the box with those corners, in colour c, clipped; xor: c xored in, so twice restores"
         .byte 83,"fill(x0, y0, x1, y1, c) -- the box with those corners filled with colour c, clipped"
         .byte 34,"hgr() -- hi-res page 1 on, cleared"
         .byte 70,"hplot(x, y, c) -- a hi-res dot at (x, y) in Applesoft's HCOLOR c (0-7)"

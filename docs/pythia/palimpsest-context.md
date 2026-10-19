@@ -9,7 +9,7 @@ os.listdir('/') lists a disk; a saved program NAME.py runs by `import NAME` (the
 iigs, the machine's own (not CPython's): iigs.shr(mode=320, clear=True) super hi-res on (320 or 640;
 clear=False keeps the picture), iigs.text(), iigs.palette(n, i, rgb) ($0RGB), iigs.scb(y, v), iigs.clear(c=0),
 iigs.plot(x, y, c), iigs.pixel(x, y), iigs.line(x0, y0, x1, y1, c),
-iigs.rect(...) (the outline), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
+iigs.rect(...) (the outline; xor=True: twice undoes), iigs.fill(...): c 0-15 (0-3 on a 640 line), clipped.
 iigs.blit(x, y, w, h, data, key=None): data's bytes, packed as the screen's (x, w even; on 640, 4s), at
 (x, y), clipped; key's colour shows through. iigs.sprite(w, h, data, key=None, mask=None) compiles
 those (mask: nonzero shows); iigs.draw(s, x, y): 3x+ faster. iigs.copy(x0, y0, x1, y1, dx, dy) moves

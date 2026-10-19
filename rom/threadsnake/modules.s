@@ -3283,12 +3283,14 @@ ig_kwnone: .word 0
 ig_kwblit: .word MT_FIRST+J_KEY, 0  ; (blit's: graphics U5)
 ig_kwsprite: .word MT_FIRST+J_KEY, MT_FIRST+J_MASK, 0 ; (sprite's: graphics U8)
 ig_kwtext: .word MT_FIRST+J_FG, MT_FIRST+J_BG, MT_FIRST+J_FONT, 0 ; (text_at's: text.s)
+ig_kwrect: .word MT_FIRST+J_XOR, 0  ; (rect's xor=: xr_args, below)
 
 ; ---- iigs.clip's drawing in bank $FE (here for $FD's and $FF's room; the
 ; clip's state and the rest of its code: text.s) ---------------------------
         LONG cl_blit_l, cl_blit
         LONG cl_spfit_l, cl_spfit
         LONG xr_rect_l, xr_rect
+        LONG xr_args_l, xr_args
 
 ; blit's (blit.s bl_core): the bitmap at (x, y)
 ; clipped to the clip (iigs.clip: the screen unless one is set; its byte
@@ -3488,20 +3490,79 @@ cl_spfit:
 @no:    sec
         rts
 
-; ---- rect in a clip (iigs.rect) ------------------------------------------
+; ---- rect in a clip, and rect's xor (iigs.rect) ---------------------------
 
-; rect(x0, y0, x1, y1, c) with a clip set (iigs.s ig_rect, past its colour
-; check): the outline in the clip, each of its pixels once: the top and
-; bottom rows (one row when they're the same), then the sides between
-; (one column when x0 = x1). Its pixels are ig_rect's. A byte's pixel is
-; (b & k) ^ v: k the bits kept (the pixel's cleared), v the colour's.
+; rect(x0, y0, x1, y1, c, xor=False): xor= (deck MAILBOX #13, a drag's
+; outline) taken off the call: a sixth argument, or by name (no other
+; name: kw_only's TypeError); true, cl_on's CL_XOR bit for ig_rect, and the
+; five left for ig_box (iigs.s ig_box's slow way, rect's only). Carry
+; clear: taken (ig_box again); set: none given.
+; Entry A16 I16, DBR = $FE; exit A16 I16. A, X, Y, t0 clobbered.
+xr_args:
+        lda bi_argc
+        cmp #7
+        bcc @n
+        ldx #5                  ; (rect expected at most 6 arguments)
+        ldy #6
+        jsl bi_nargs_l
+@n:     lda f:bi_kwc
+        beq @pos
+        ldx #ig_kwrect & $FFFF  ; xor= alone
+        jsl kw_only_l
+        lda #MT_FIRST+J_XOR
+        jsl kw_get_l            ; t0: its value
+        lda bi_argc
+        cmp #6
+        bcc @kw
+        lda #MT_FIRST+J_XOR
+        sta err_n
+        ldx #ed_txmulti & $FFFF
+        jml ts_raise_fd_l
+@kw:    lda #$0000              ; (taken: rect's five are positional)
+        sta f:bi_kwc
+        bra @t
+@pos:   lda bi_argc             ; a sixth, positional
+        cmp #6
+        bne @no
+        ldy #20
+        lda [bi_args],y
+        sta t0
+        ldy #22
+        lda [bi_args],y
+        sta t0+2
+        lda #5
+        sta bi_argc
+@t:     jsl ts_truth_l          ; A: 0 or 1
+        beq @f
+        lda f:cl_on
+        ora #CL_XOR
+        sta f:cl_on
+@f:     clc
+        rts
+@no:    sec
+        rts
+
+; rect(x0, y0, x1, y1, c, xor) with a clip set or xor= true (iigs.s
+; ig_rect, past its colour check): the outline in the clip, each of its
+; pixels once: the top and bottom rows (one row when they're the same),
+; then the sides between (one column when x0 = x1). Its pixels are
+; ig_rect's; with xor each is its colour ^ c, so a second draw puts every
+; byte back. A byte's pixel is (b & k) ^ v: k the bits kept (all with
+; xor; else all but the pixel's), v the colour's.
 ; ig_x, ig_y, ig_x1, ig_y1 (t1, t1+2, t3, t3+2: iigs.s names them after
 ; this file) the corners, mp the colour's forms (ig_prep).
 ; Entry A16 I16, DBR = $FE; exit A16 I16. A, X, Y, the direct page's
 ; scratch clobbered.
 xr_rect:
-        lda #$0000              ; the bytes between a row's ends: keep none
-        sta f:xr_k
+        lda f:cl_on             ; the bytes between a row's ends: keep none,
+        bit #CL_XOR             ; or with xor all ($FFFF)
+        beq @k
+        and #$FFFF-CL_XOR       ; (xor=: this call's alone)
+        sta f:cl_on
+        lda #$FFFF
+        bra @kk
+@k:     lda #$0000
+@kk:    sta f:xr_k
         lda mp+6                ; the colour's bytes (320's, 640's)
         and #$00FF
         sta f:xr_c3
@@ -3816,8 +3877,9 @@ xr_side:
         ldx t0+2
         M8
         sta m1,x
-        lda 3,s                 ; k: the rest
+        lda 3,s                 ; k: the rest (with xor, all)
         eor #$FF
+        ora f:xr_k
         sta mp,x
         M16
         plx

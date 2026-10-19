@@ -107,6 +107,7 @@ J_MASK     = 85             ; iigs.sprite's (graphics U8)
 J_FG       = 86             ; iigs.text_at's (text.s: in this order)
 J_BG       = 87
 J_FONT     = 88
+J_XOR      = 89             ; iigs.rect's (modules.s xr_args)
 J_FORMAT   = 78             ; str.format (T5 U3): named "format", the builtin's
                             ; name, which mt_find and mu_name map to it
 ; type rows

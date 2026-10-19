@@ -92,7 +92,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0           ; hex, bin, oct
         .byte 0                 ; bytearray
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
-        .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
+        .byte 0, 0, 0, 1, 0     ; <plot> .. <fill> (<rect>: xor=)
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
         .byte 1, 1, 0, 1        ; <note> (frames=), <instrument> (wave=, vol=), <wavetable>, <stop> (v=)
         .byte 1, 1              ; <play> (v=, loop=), <playing> (v=)

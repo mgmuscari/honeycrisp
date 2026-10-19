@@ -645,7 +645,7 @@ sp_draw:
         jml ts_raise_ff_l
 @isit:  lda f:cl_on             ; a clip set: wholly in it, whole bytes, on
         beq @scr                ; a line of its mode: its code (bx), else
-        jsl cl_spfit_l          ; blit's (text.s cl_spfit)
+        jsl cl_spfit_l          ; blit's (modules.s cl_spfit)
         bcs @blit
         pha
         brl @run
@@ -766,7 +766,7 @@ sp_dspec: .word 3, 3, 0
         .word 0, 0, 0, IGK_ANY, 0
         .word 0, 0, 0, IGK_ANY, 0
 
-; blit's rows (bl_dp, bl_nx: clipped by text.s cl_blit, in line y's mode) for a
+; blit's rows (bl_dp, bl_nx: clipped by modules.s cl_blit, in line y's mode) for a
 ; sprite with a mask sp_mk bytes after its data: the screen's bits kept
 ; where the mask's pixel is 0 (bl_keep for key 0: bl_core makes them), the
 ; data's elsewhere.

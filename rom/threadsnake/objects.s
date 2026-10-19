@@ -403,6 +403,7 @@ mt_names:
         .byte 1,"v", 4,"loop"   ; (iigs.play's: U6b)
         .byte 4,"mask"          ; (iigs.sprite's: graphics U8)
         .byte 2,"fg", 2,"bg", 4,"font" ; (iigs.text_at's: text.s)
+        .byte 3,"xor"                   ; (iigs.rect's: modules.s xr_args)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)

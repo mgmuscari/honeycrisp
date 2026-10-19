@@ -95,7 +95,9 @@ TX_END     = tx_hs + 2
 cl_x0      = TX_END         ; its left, in pixels (either mode)
 cl_y0      = cl_x0 + 2      ; its top
 cl_ye      = cl_y0 + 2      ; its bottom + 1 (0: empty)
-cl_on      = cl_ye + 2      ; nonzero: not the whole screen
+cl_on      = cl_ye + 2      ; nonzero: not the whole screen; | CL_XOR: rect's
+CL_XOR     = $8000          ; xor= pending (modules.s xr_args, till its draw:
+                            ; xr_rect, ts_clear_native and cl_put clear it)
 cl_xe      = cl_on + 2      ; per mode: its right + 1 (0: empty)
 cl_b0      = cl_xe + 4      ; its first byte column,
 cl_b1      = cl_b0 + 4      ; and past its last

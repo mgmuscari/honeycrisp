@@ -262,7 +262,7 @@ mod tests {
         let objs = include_str!("../rom/threadsnake/objects.s");
         let mut lines = objs.lines().skip_while(|l| !l.starts_with("mt_names:"));
         let first = lines.next().expect("mt_names");
-        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop", "mask", "fg", "bg", "font"];
+        let kw = ["sep", "end", "key", "default", "maxsplit", "flush", "strict", "base", "mode", "frames", "wave", "vol", "v", "loop", "mask", "fg", "bg", "font", "xor"];
         let want: std::collections::BTreeSet<String> = std::iter::once(first).chain(lines.take_while(|l| l.starts_with(char::is_whitespace)))
             .map(|l| l.split(';').next().unwrap())
             .flat_map(|l| l.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>())
@@ -2455,6 +2455,135 @@ S = (100, 50, 4, 64)\n";
         }
     }
 
+    /// rect's xor (deck MAILBOX #13, the drag outline): each pixel of the
+    /// outline, once, gets its colour ^ c (c's bits in its byte: a nibble
+    /// on a 320 line, 2 bits on a 640 one), in the clip and on the screen.
+    #[allow(clippy::too_many_arguments)]
+    fn xor_rect_model(pix: &mut [u8], scb: &[u8], (x0, y0, x1, y1): (i32, i32, i32, i32), c: u8, (cx0, cy0, cx1, cy1): (i32, i32, i32, i32)) {
+        let (xa, xb, ya, yb) = (x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1));
+        let mut pts = Vec::new();
+        for x in xa..=xb {
+            pts.push((x, ya));
+            if yb != ya { pts.push((x, yb)); }
+        }
+        for y in ya + 1..yb {
+            pts.push((xa, y));
+            if xb != xa { pts.push((xb, y)); }
+        }
+        for (x, y) in pts {
+            if !(0..200).contains(&y) || y < cy0 || y > cy1 || x < cx0 || x > cx1 { continue; }
+            let row = y as usize * 160;
+            if scb[y as usize] & 0x80 != 0 {
+                if !(0..640).contains(&x) { continue; }
+                pix[row + x as usize / 4] ^= (c & 3) << (6 - 2 * (x & 3));
+            } else {
+                if !(0..320).contains(&x) { continue; }
+                pix[row + x as usize / 2] ^= if x & 1 == 0 { c << 4 } else { c };
+            }
+        }
+    }
+
+    /// iigs.rect(x0, y0, x1, y1, c, xor=True) xors c into the outline's
+    /// pixels, each once, so drawing it again puts back every byte: in
+    /// 320, 640 and a 320 screen with 640 lines, at odd and even corners,
+    /// corners either way round, one row, one column, one pixel, two
+    /// columns in a byte, off every edge, with and without a clip at odd
+    /// x; the sixth argument positional too. xor=False is rect.
+    #[test]
+    fn iigs_rect_xor_draws_and_erases_exactly() {
+        fn shr(r: &crate::threadsnake::Repl) -> Vec<u8> { r.m.sys.mem.slow[0x1_2000..0x1_2000 + 200 * 160].to_vec() }
+        let rects = [(5, 10, 90, 60), (90, 60, 5, 10), (13, 21, 70, 50), (20, 30, 20, 40), (20, 30, 60, 30), (25, 25, 25, 25),
+                     (-10, -10, 700, 250), (1, 1, 318, 198), (12, 40, 13, 45), (14, 22, 73, 49), (3, 199, 635, 0)];
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        for (mode, scbs, c) in [("iigs.shr(320)", "", 13u8), ("iigs.shr(640)", "", 3), ("iigs.shr(320)", "_ = [iigs.scb(y, 0x80) for y in range(30, 36)]", 2)] {
+            assert_eq!(r.exec(&format!("import iigs; {mode}"), 600).unwrap().text, "");
+            if !scbs.is_empty() { assert_eq!(r.exec(scbs, 600).unwrap().text, ""); }
+            let scb = r.m.sys.mem.slow[0x1_9D00..0x1_9DC8].to_vec();
+            for clip in [(0, 0, 639, 199), (13, 21, 70, 50), (14, 22, 73, 49)] {
+                for (k, &(x0, y0, x1, y1)) in rects.iter().enumerate() {
+                    assert_eq!(r.exec(SHR_PATTERN, 2_000).unwrap().text, "");
+                    let before = shr(&r);
+                    let mut want = before.clone();
+                    xor_rect_model(&mut want, &scb, (x0, y0, x1, y1), c, clip);
+                    let xor = if k % 2 == 0 { "xor=True" } else { "True" };
+                    let call = format!("iigs.rect({x0}, {y0}, {x1}, {y1}, {c}, {xor})");
+                    let set = format!("_ = iigs.clip({}, {}, {}, {}); ", clip.0, clip.1, clip.2, clip.3);
+                    assert_eq!(r.exec(&format!("{set}{call}; _ = iigs.clip()"), 2_000).unwrap().text, "", "{call}");
+                    let got = shr(&r);
+                    if let Some(i) = (0..32000).find(|&i| got[i] != want[i]) {
+                        panic!("{mode} {scbs} clip {clip:?}: {call}: first difference at line {}, byte {}: got {:02X}, want {:02X} (before {:02X})",
+                            i / 160, i % 160, got[i], want[i], before[i]);
+                    }
+                    assert_eq!(r.exec(&format!("{set}{call}; _ = iigs.clip()"), 2_000).unwrap().text, "");
+                    let back = shr(&r);
+                    if let Some(i) = (0..32000).find(|&i| back[i] != before[i]) {
+                        panic!("{mode} {scbs} clip {clip:?}: {call} twice: line {}, byte {} is {:02X}, was {:02X}", i / 160, i % 160, back[i], before[i]);
+                    }
+                }
+            }
+            // xor=False is rect
+            assert_eq!(r.exec(SHR_PATTERN, 2_000).unwrap().text, "");
+            assert_eq!(r.exec("iigs.rect(5, 10, 90, 60, 1)", 600).unwrap().text, "");
+            let plain = shr(&r);
+            assert_eq!(r.exec(SHR_PATTERN, 2_000).unwrap().text, "");
+            assert_eq!(r.exec("iigs.rect(5, 10, 90, 60, 1, xor=False)", 600).unwrap().text, "");
+            assert!(shr(&r) == plain, "{mode}: xor=False");
+        }
+    }
+
+    /// rect's xor= refusals: given twice, another keyword, too many
+    /// arguments, a colour a 640 line can't hold (nothing drawn); after
+    /// any of them a plain rect is plain (the xor flag never outlives
+    /// its call).
+    #[test]
+    fn iigs_rect_xor_refusals_leave_rect_plain() {
+        fn shr(r: &crate::threadsnake::Repl) -> Vec<u8> { r.m.sys.mem.slow[0x1_2000..0x1_2000 + 200 * 160].to_vec() }
+        let mut r = crate::threadsnake::Repl::boot().unwrap();
+        assert_eq!(r.exec("import iigs; iigs.shr(640)", 600).unwrap().text, "");
+        assert_eq!(r.exec("iigs.rect(5, 10, 90, 60, 1)", 600).unwrap().text, "");
+        let plain = shr(&r);
+        for (line, err) in [
+            ("iigs.rect(0, 0, 9, 9, 1, True, xor=True)", "TypeError: rect() got multiple values for argument 'xor'"),
+            ("iigs.rect(0, 0, 9, 9, 1, xor=True, key=1)", "TypeError: rect() got an unexpected keyword argument 'key'"),
+            ("iigs.rect(0, 0, 9, 9, 1, 2, 3)", "TypeError: rect expected at most 6 arguments, got 7"),
+            ("iigs.rect(0, 0, 9, 9, 7, xor=True)", "ValueError: color must be in range(0, 4)"),
+            ("iigs.rect(0, 0, 9, 'a', 1, xor=True)", "TypeError: 'str' object cannot be interpreted as an integer"),
+        ] {
+            assert_eq!(r.exec("iigs.clear()", 600).unwrap().text, "");
+            let o = r.exec(line, 600).unwrap().text;
+            assert!(o.ends_with(&format!("{err}\n")), "{line}: {o}");
+            assert!(shr(&r).iter().all(|&b| b == 0), "{line}: nothing drawn");
+            assert_eq!(r.exec("iigs.rect(5, 10, 90, 60, 1); iigs.rect(5, 10, 90, 60, 1)", 600).unwrap().text, "");
+            assert!(shr(&r) == plain, "after {line}: rect is plain");
+        }
+    }
+
+    /// deck #13's case, measured: a 300 x 180 outline drawn and erased (two
+    /// xor rects, each a call from Python), cycles a pass net of the empty
+    /// loop's (the gfxprof method), in 320 and 640; ~46,700 cycles a frame.
+    /// Prints them, and pins each under 52,000 (the measured cost, ~1.04
+    /// frames in 320, with a little room), so a slower path shows. The
+    /// target was half a frame: each call is ~3,100 cycles before it draws
+    /// (~4,600 with xor= by name), a side row ~74 (two read-modify-writes
+    /// of slow RAM and the row's mode), a 150-byte row ~3,200.
+    #[test]
+    fn iigs_rect_xor_drag_outline_cost() {
+        const N: u64 = 30;
+        for mode in [320, 640] {
+            let cost = |body: &str| -> u64 {
+                let mut r = crate::threadsnake::Repl::boot().unwrap();
+                assert_eq!(r.exec(&format!("import iigs; iigs.shr({mode})"), 600).unwrap().text, "");
+                r.load_program(&format!("from iigs import rect\nfor i in range({N}):\n    {body}\n")).unwrap();
+                let c0 = r.m.cpu.cycles;
+                assert_eq!(r.exec("run()", 100_000).unwrap().text, "", "{body}");
+                r.m.cpu.cycles - c0
+            };
+            let c = (cost("rect(10, 10, 309, 189, 3, xor=True); rect(10, 10, 309, 189, 3, xor=True)") - cost("pass")) / N;
+            eprintln!("{mode}: a 300 x 180 outline drawn and erased: {c} cycles, {:.2} frames", c as f64 / 46_700.0);
+            assert!(c < 52_000, "{mode}: {c} cycles");
+        }
+    }
+
     /// draw's compiled code runs where the sprite is wholly inside the
     /// clip (and on whole bytes, on a line of its mode), and blit's rows
     /// otherwise: the clip changes the path, never the bytes (the model
@@ -3824,6 +3953,9 @@ pea0:   php
             ("iigs.shr(640); _ = iigs.clip(1, 0, 638, 199)", "iigs.copy(0, 0, 639, 191, 0, 8)", "sc_copy", 100),
             ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25; _ = iigs.clip(1, 1, 318, 198)", "x = iigs.text_at(0, 0, s, 1, 2)", "tx_text", 400),
             ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25; _ = iigs.clip(3, 1, 316, 198)", "x = iigs.text_at(1, 0, s, 1, 2)", "tx_text", 400),
+            // rect's xor (deck #13): the drag outline, a screen's size
+            ("iigs.shr(320)", "iigs.rect(0, 0, 319, 199, 5, xor=True)", "igb_rect", 40),
+            ("iigs.shr(640); _ = iigs.clip(1, 1, 637, 198)", "iigs.rect(0, 0, 639, 199, 3, True)", "igb_rect", 40),
             ("iigs.shr(320)", "g = iigs.grab(0, 0, 320, 200)", "gb_grab", 100),
             ("iigs.shr(640)", "g = iigs.grab(-320, -100, 1280, 160)", "gb_grab", 400),
         ] {
