@@ -194,4 +194,7 @@ hl_text:
         .byte 91,"draw(s, x, y) -- draw the sprite s at (x, y): its code where wholly on screen, else as blit"
         .byte 190,"show3200(pixels, palettes, frames=0) -- show a 3200-colour picture: 32000 bytes of 320 pixels, 6400 of palettes (16 $0RGB a line), for frames (0: until a key); uses $01:6000-$A00F as scratch"
         .byte 89,"listdir(path='/', /) -- the names in folder path, a list: each one open() and import take"
+        .byte 185,"text_at(x, y, s, fg=15, bg=None, font=None) -- draw s at (x, y), 8 pixels a character, clipped; bg None: see-through; font: 95 glyphs of h bytes, ' '..'~', bit 7 left; returns x after s"
+        .byte 101,"font() -- text_at's built-in 8x8 font, a new bytearray: 95 glyphs (' '..'~') of 8 bytes, a byte a row"
+        .byte 121,"grab(x, y, w, h) -- the box's screen bytes, a new bytearray packed as blit takes them (0 off screen): blit puts them back"
 hl_end:

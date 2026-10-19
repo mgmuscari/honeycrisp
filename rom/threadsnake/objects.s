@@ -372,6 +372,7 @@ ig_names:
         .byte 8,"<sprite>", 6,"<draw>"  ; (graphics U8)
         .byte 10,"<show3200>"           ; (graphics U9)
         .byte 9,"<listdir>"             ; (the os module: modules.s bi_listdir)
+        .byte 9,"<text_at>", 6,"<font>", 6,"<grab>" ; (text.s)
 ; ...then the names of methods and of the attributes and keyword arguments
 ; builtins know (methods.s: MT_FIRST + j is the j-th).
 mt_names:
@@ -400,6 +401,7 @@ mt_names:
         .byte 6,"frames", 4,"wave", 3,"vol" ; (iigs.note's, instrument's: U6a)
         .byte 1,"v", 4,"loop"   ; (iigs.play's: U6b)
         .byte 4,"mask"          ; (iigs.sprite's: graphics U8)
+        .byte 2,"fg", 2,"bg", 4,"font" ; (iigs.text_at's: text.s)
 ; ...then the names gens.s's helpers use (compiled on first use, prelude.s
 ; gl_src), interned at boot so a program's names can't crowd them out
 ; (mailbox #87)

@@ -97,6 +97,9 @@ bm_iigs:
         .byte "sprite = <sprite>",10
         .byte "draw = <draw>",10
         .byte "show3200 = <show3200>",10
+        .byte "text_at = <text_at>",10
+        .byte "font = <font>",10
+        .byte "grab = <grab>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).
