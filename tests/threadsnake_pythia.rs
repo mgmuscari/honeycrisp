@@ -2431,3 +2431,45 @@ fn a_served_session_hands_back_on_the_text_screen() {
     assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "super hi-res is off");
     assert!(r.m.sys.video.text, "the text screen is showing");
 }
+
+/// Track reads (trackread, lead's RAM ruling): bank $00 $7000-$910A, the
+/// disk reader's track buffer and its state, is nobody else's. Filled with a pattern
+/// after boot, it survives an agent's session (compiles, a collection-
+/// heavy loop, super hi-res drawing), the sprite demo and the show3200
+/// demo (bank $01's scratch, SHR shadowing) and hi-res: nothing but the
+/// disk reader writes there.
+#[test]
+fn bank_00_7000_to_910a_is_written_by_nothing_but_the_disk_reader() {
+    const LO: usize = 0x7000;
+    const HI: usize = 0x910B;
+    let pattern = |i: usize| (i * 7 + 3) as u8;
+    let (mut r, seen, _audit) = driving(vec![
+        exec("l = [str(i) * 3 for i in range(3000)]\nd = {s: len(s) for s in l}\nl = None"),
+        exec("def f(n):\n    return [f(n - 1), n] if n else []\nx = [f(40) for i in range(30)]"),
+        exec("import iigs\niigs.shr(320)\nfor i in range(16):\n    iigs.fill(i * 10, i * 6, i * 10 + 9, i * 6 + 5, i)\niigs.text()"),
+    ], "k = 1");
+    for i in LO..HI {
+        r.m.sys.mem.fast[i] = pattern(i);
+    }
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 6000, |_| results(&seen).len() >= 3);
+    assert!(results(&seen).iter().all(|x| x.1 == 0), "{:?}", results(&seen));
+    let src = include_str!("../examples/sprites.py").replace("UPDATES = 600 ", "UPDATES = 60 ");
+    let mut r2 = Repl::boot().unwrap();
+    for i in LO..HI {
+        r2.m.sys.mem.fast[i] = pattern(i);
+    }
+    r2.load_program(&src).unwrap();
+    r2.exec("run()", 3000).unwrap();
+    r2.load_program(include_str!("../examples/show3200.py")).unwrap();
+    r2.type_line("run()");
+    run_until(&mut r2, 6000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("any key ends it"));
+    r2.frames(120); // (show3200 running: its pushes through bank $01)
+    r2.press(b' ');
+    r2.exec("", 600).unwrap();
+    r2.exec("import iigs; iigs.hgr() if hasattr(iigs, 'hgr') else None; iigs.text()", 600).unwrap();
+    for (m, who) in [(&r.m, "the agent's session"), (&r2.m, "the demos")] {
+        let bad: Vec<usize> = (LO..HI).filter(|&i| m.sys.mem.fast[i] != pattern(i)).collect();
+        assert!(bad.is_empty(), "{who} wrote {} bytes of $00:7000-910A, first ${:04X}", bad.len(), bad[0]);
+    }
+}

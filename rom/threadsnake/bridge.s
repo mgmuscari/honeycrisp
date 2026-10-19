@@ -27,6 +27,7 @@ BR_RDKEYT = br_rdkeyt & $FFFF
 BR_WRBLK = br_wrblk & $FFFF
 BR_CLOCK = br_clock & $FFFF
 BR_WPCHK = br_wpchk & $FFFF
+BR_RDTRK = br_rdtrk & $FFFF
 
         .org $FFF000
 
@@ -43,31 +44,31 @@ br_cout:
         .i16
         sta f:br_a
         lda #$0000
-        bra br_go
+        brl br_go
 br_rdkey:
         php
         rep #$30
         sta f:br_a
         lda #$0002
-        bra br_go
+        brl br_go
 br_getln:
         php
         rep #$30
         sta f:br_a
         lda #$0004
-        bra br_go
+        brl br_go
 br_ramsize:                     ; returns A = the number of RAM banks
         php
         rep #$30
         sta f:br_a
         lda #$0006
-        bra br_go
+        brl br_go
 br_getlnp:                      ; GETLN at the REPL's prompt (br_atline)
         php
         rep #$30
         sta f:br_a
         lda #$0008
-        bra br_go
+        brl br_go
 br_rdblk:                       ; ProDOS block A into PD_BUF: A = 0, or the
         php                     ; ProDOS error (rdblk, T6a U5)
         rep #$30
@@ -103,6 +104,12 @@ br_wpchk:                       ; slot 6 drive 1 write-protected? A = 0, or
         rep #$30                ; T7b U8c, #56)
         sta f:br_a
         lda #$0014
+        bra br_go
+br_rdtrk:                       ; block A's track into the track buffer:
+        php                     ; A = 0, PD_BUSY, or rdblk's errors (rdtrk,
+        rep #$30                ; trackread)
+        sta f:br_a
+        lda #$0016
 ; A16 I16 here; the caller's P is on the stack.
 br_go:  sta f:br_fn
         phy
@@ -145,7 +152,7 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk, wpchk
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk, wpchk, rdtrk
 
 ; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
@@ -582,7 +589,6 @@ pd_rcs   = $6A1E            ; a recal's half-track steps still to take (0:
 pd_rph   = $6A1F            ; none under way), and its phase (U11d)
 pd_res   = $6A20            ; nonzero: rdblk's next call goes on with the
                             ; block it returned PD_BUSY from
-pd_spin  = $6A21            ; spin-up waits still to take (U11d)
 pd_wr    = $6A22            ; the block under way: 0 read (rdblk), 1 written
                             ; (wrblk); a continuation (pd_res) is for the
 pd_lbl   = $6A23            ; same direction and the same block (pd_lbl,
@@ -593,13 +599,22 @@ pd_wt    = $6A27            ; and the nibbling's running value
 pd_wpt   = $6A28            ; nonzero: this block has had a store (prodos.s
                             ; pd_wblk polls KILL and Ctrl-C only before one)
 pd_clk   = $6A2C            ; br_clk: the clock's seconds (4 bytes)
+pd_tf    = $6A30            ; nonzero: the read under way is rdtrk's, a
+                            ; track's fill into the track buffer (track.s)
+pd_mt    = $6A31            ; the spin-up still owed, in 100 us units (16
+                            ; bits): set as the motor goes on, paid by every
+                            ; wait after (track.s tf_ms), the seek's steps
+                            ; included, the rest waited before the first
+                            ; address search (trackread: was 8 x wait($40)
+                            ; before the seek, U11d)
 pd_ack   = $6A29            ; pd_addr, for a write: the address field's
 pd_ep    = $6A2A            ; checksum, and the two nibbles after it (DE AA)
 pd_wn    = $6EAA            ; wrblk: the half's 86 two-bit groups, as nibbles
                             ; (ending at a page's end: pd_wdat's loop)
 pd_wm    = $6F00            ; and its 256 six-bit values, as nibbles
-PD_SPINS = 8                ; (8 x wait($40), as the 2 x wait($FF) before:
-                            ; about 80 ms each)
+PD_MT    = 6222             ; (8 x wait($40), the spin-up U11d waited:
+                            ; 659,456 cycles at 1 MHz, in tf_ms's units of
+                            ; 106)
 PD_BUSY  = $01              ; rdblk: more to do (a recal's steps, or the
                             ; block's second sector); prodos.s polls (KILL,
                             ; Ctrl-C) and calls again (no ProDOS error is $01)
@@ -617,11 +632,26 @@ PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
                             ; (its timer's second, and half again)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
-        .assert rh_ag + 2 <= pd_ht && pd_ep + 2 <= pd_clk && pd_clk + 4 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert rh_ag + 2 <= pd_ht && pd_ep + 2 <= pd_clk && pd_clk + 4 <= pd_tf && pd_tf < pd_mt && pd_mt + 2 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
         .assert PD_BUF + 512 <= pd_wn && pd_wn + 86 = pd_wm && (pd_wm & $FF) = 0 && pd_wm + 256 <= $7000, "wrblk's nibbles in bank 0"
 rdblk:  php
         sei
         lda #$00                ; (a read)
+        bra pd_rd
+; rdtrk (trackread): rdblk's way to block br_a's track (the motor, the
+; seek, the recal, the address search, their busy returns), where each
+; address field of the track whose sector the track buffer lacks has its
+; data field taken there (track.s tf_take), until all 16 are in or
+; TF_FIELDS fields have passed. Busy at least every TF_YIELD fields.
+; A = 0 (the caller looks at tc_ok), or rdblk's errors.
+rdtrk:  php
+        sei
+        lda #$01
+pd_rd:  cmp pd_tf               ; (a fill and a block read: never one
+        beq @k                  ; another's continuation)
+        sta pd_tf
+        stz pd_res
+@k:     lda #$00
         bra pd_go
 ; wrblk (T7b U6): PD_BUF to block br_a of slot 6 drive 1, rdblk's way
 ; (the same motor, seek, recal and address search, and the same budgets
@@ -637,6 +667,7 @@ rdblk:  php
 ; pd_wblk).
 wrblk:  php
         sei
+        stz pd_tf
         lda #$01
         bra pd_go
 ; wpchk (T7b U8c, #56): rdblk's way to the drive (the motor, the spin-up
@@ -644,6 +675,7 @@ wrblk:  php
 ; $2B. No seek, no store.
 wpchk:  php
         sei
+        stz pd_tf
         lda #$02
 pd_go:  cmp pd_wr               ; a continuation is for the same direction
         beq @dir                ; and block only
@@ -712,15 +744,17 @@ pd_go:  cmp pd_wr               ; a continuation is for the same direction
         lda $C089,x             ; motor on
         lda #PD_ON
         sta pd_on
-        lda #PD_SPINS           ; spin up: PD_SPINS waits, one a call
-        sta pd_spin             ; (U11d)
+        lda #<PD_MT             ; spin up: PD_MT units owed (U11d's wait,
+        sta pd_mt               ; paid by the seek's steps too)
+        lda #>PD_MT
+        sta pd_mt+1
 @on:    lda $C08E,x             ; read mode
-        lda pd_spin             ; (spinning up: one more wait, then back
-        beq @spun               ; for KILL and Ctrl-C)
-        lda #$40
-        jsr wait
-        ldx #$60
-        dec pd_spin
+        lda pd_wr               ; (a read seeks first: pd_sector waits
+        beq @spun               ; what is still owed after)
+        lda pd_mt               ; (a write, wpchk: the spin-up first, a
+        ora pd_mt+1             ; piece a call, then back for KILL and
+        beq @spun               ; Ctrl-C)
+        jsr tf_spin
         lda #PD_BUSY
         brl @out
 @spun:
@@ -770,6 +804,9 @@ pd_go:  cmp pd_wr               ; a continuation is for the same direction
         bra @half
 @fresh: stz pd_half
         stz pd_rc
+        lda #TF_FIELDS          ; (a fill's budget: track.s)
+        sta tf_n
+        stz tf_since
         lda #PD_TRIES
         sta pd_try
         lda #PD_FIELDS
@@ -797,7 +834,9 @@ pd_go:  cmp pd_wr               ; a continuation is for the same direction
         bne @out
         sta pd_res
         bra @out
-@sok:   inc bufh
+@sok:   lda pd_tf               ; (a fill: done)
+        bne @whole
+        inc bufh
         inc pd_half
         lda pd_half
         cmp #2
@@ -825,7 +864,8 @@ pd_off: lda pd_on
         stz pd_on
         stz pd_rcs              ; (a recal cut short: begun again, and a
         stz pd_res              ; block left half read: read again)
-        stz pd_spin
+        stz pd_mt
+        stz pd_mt+1
 @x:     rts
 
 ; Sector pd_want of track pd_tgt into (bufl): carry clear; carry set, A =
@@ -846,15 +886,23 @@ pd_sector:
         rts
 @known: lda pd_ht               ; (where it was: a read that moved the head
         pha                     ; goes back for KILL and Ctrl-C after the
-        jsr pd_seek             ; seek, before the search)
-        pla
-        cmp pd_ht
-        beq @try
+        jsr tf_seek             ; seek, before the search; a seek longer
+        pla                     ; than a piece, any direction, after each
+        cmp pd_ht               ; piece: track.s)
+        beq @still
+        lda pd_ht
+        cmp pd_tgt
+        bne @busy
         lda pd_wr
         bne @try
-        lda #PD_BUSY
+@busy:  lda #PD_BUSY
         sec
         rts
+@still: lda pd_mt               ; (there: the spin-up still owed, a piece
+        ora pd_mt+1             ; a call, before the search)
+        beq @try
+        jsr tf_spin
+        bra @busy
 @try:   jsr pd_addr
         bcc @addr
         lda pd_hok              ; no address field: no disk, or a head
@@ -883,8 +931,16 @@ pd_sector:
 @again: inc pd_rc
         lda #$FF
         sta pd_ht
-        bra @seek
-@trk:   lda pd_sec
+        brl @seek
+@trk:   lda pd_tf               ; a fill: any sector the buffer lacks
+        beq @one                ; (track.s)
+        jsr tf_take
+        bcc @tfx                ; (done)
+        cmp #PD_BUSY
+        beq @tfx
+        jmp @try
+@tfx:   rts
+@one:   lda pd_sec
         cmp pd_want
         beq @hit
 @nxt:   dec pd_fld              ; (a sector that never comes: bounded)
@@ -967,8 +1023,10 @@ pd_recal:
         ora #$60
         tax
         lda $C081,x             ; phase on
-        lda #$20
-        jsr wait
+        lda #195                ; (wait($20)'s 41,216 cycles, as 2 x 195
+        jsr tf_ms               ; units of 106: the spin-up's debt paid
+        lda #195                ; too, track.s)
+        jsr tf_ms
         lda pd_rph
         asl a
         ora #$60
@@ -991,33 +1049,6 @@ pd_recal:
 @done:  pla
         ldx #$60
         clc
-        rts
-
-; Step the head from pd_ht to pd_tgt, a half track at a time.
-pd_seek:
-@l:     lda pd_ht
-        cmp pd_tgt
-        beq @x
-        bcc @up
-        dec a
-        bra @go
-@up:    inc a
-@go:    sta pd_ht
-        and #$03
-        asl a
-        ora #$60
-        tax
-        lda $C081,x             ; that phase on
-        lda #$20
-        jsr wait
-        lda pd_ht
-        and #$03
-        asl a
-        ora #$60
-        tax
-        lda $C080,x             ; and off
-        bra @l
-@x:     ldx #$60
         rts
 
 ; The next address field: carry clear, its track and sector in pd_trk,

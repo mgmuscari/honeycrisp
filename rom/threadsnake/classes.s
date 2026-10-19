@@ -223,6 +223,26 @@ bi_mkclass:
         lda #2
         ldx #TY_DICT
         jsr t3_check
+        lda bi_argc             ; the namespace copied, as CPython's
+        pha                     ; type.__new__ does: the body's dict (its
+        lda bi_args             ; locals()) is not the class's, so no
+        pha                     ; write reaches the class but through it
+        clc                     ; (cl_bumpk: the attribute cache,
+        adc #8                  ; ts-attrhash)
+        sta bi_args
+        lda #1
+        sta bi_argc
+        jsl dm_copy_l
+        pla
+        sta bi_args
+        pla
+        sta bi_argc
+        ldy #8                  ; (in the dict's place: rooted)
+        lda r0
+        sta [bi_args],y
+        ldy #10
+        lda r0+2
+        sta [bi_args],y
         lda #1                  ; the bases: each a class, or object
         jsr fc_arg
         ldy #4
@@ -372,6 +392,8 @@ bi_mkclass:
         lda #1
         jsr cl_dictprop
         jsr fc_hd_t1_class
+        lda #$0000              ; (a class made: the attribute cache
+        sta f:ca_ok             ; empties: nothing it held at its making)
         lda t1                  ; r0 = the class
         sta r0
         lda t1+2
@@ -1517,9 +1539,15 @@ cl_find:
         plp
         rts
 ; ...with the key the newest hold already (cl_method: one key for the
-; whole lookup). t0 kept.
+; whole lookup; it is err_name's str). t0 kept. A (class, err_name) the
+; attribute cache has (ca_*) is answered without the walk; a walk's
+; answer goes in it.
 cl_findk:
-        lda t0+2
+        jsr ca_look
+        beq @walk
+        lsr a                   ; (1: found, r0 the value; 2: none)
+        rts
+@walk:  lda t0+2
         pha
         lda t0
         pha                     ; 5,s: the class
@@ -1576,6 +1604,99 @@ cl_findk:
         sta t0
         pla
         sta t0+2
+        jmp ca_put
+
+; The attribute cache's slot for (the class t0, err_name): X, 4 bytes a
+; slot; emptied first when a class's namespace was written, a class made
+; or a collection run since it was filled.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ca_slot:
+        lda f:ca_ok
+        beq @new
+        lda f:gc_count
+        cmp f:ca_gc
+        bne @new
+        lda f:gc_count+2
+        cmp f:ca_gc+2
+        bne @new
+@s:     lda t0
+        lsr a
+        lsr a
+        eor t0+2
+        eor err_name
+        and #CA_N-1
+        asl a
+        asl a
+        tax
+        rts
+@new:   lda f:gc_count
+        sta f:ca_gc
+        lda f:gc_count+2
+        sta f:ca_gc+2
+        lda #$0001
+        sta f:ca_ok
+        ldx #(CA_N-1)*4
+        lda #$0000
+@z:     sta f:ca_cls+2,x        ; (high word 0: no class's)
+        dex
+        dex
+        dex
+        dex
+        bpl @z
+        bra @s
+
+; A = 1 and r0 = what the walk for (t0, err_name) found, 2 when it found
+; none, as the cache has it; 0 (Z set) when the cache hasn't it.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ca_look:
+        jsr ca_slot
+        lda f:ca_cls+2,x
+        cmp t0+2
+        bne @no
+        lda f:ca_cls,x
+        cmp t0
+        bne @no
+        lda f:ca_nm,x
+        and #$7FFF
+        cmp err_name
+        bne @no
+        lda f:ca_nm,x
+        bmi @yes
+        lda #$0002
+        rts
+@yes:   lda f:ca_val,x
+        sta r0
+        lda f:ca_val+2,x
+        sta r0+2
+        lda #$0001
+        rts
+@no:    lda #$0000
+        rts
+
+; The walk's answer for (t0, err_name) into the cache: carry set and r0
+; (found), or carry clear (none); both kept.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+ca_put:
+        php
+        jsr ca_slot
+        lda t0
+        sta f:ca_cls,x
+        lda t0+2
+        sta f:ca_cls+2,x
+        lda err_name
+        plp
+        php
+        bcc @none
+        ora #$8000
+        sta f:ca_nm,x
+        lda r0
+        sta f:ca_val,x
+        lda r0+2
+        sta f:ca_val+2,x
+        plp
+        rts
+@none:  sta f:ca_nm,x
+        plp
         rts
 
 ; r0 = the attribute err_name of the class t0 (methods.s mt_data):
@@ -2908,6 +3029,8 @@ cl_isdkey:
 ; t3 kept.
 ; Entry A16 I16; exit A16 I16. A, X, Y, r0, p2 clobbered.
 cl_bumpk:
+        lda #$0000              ; (any write: the attribute cache empties,
+        sta f:ca_ok             ; ts-attrhash)
         ldy #4                  ; __*__?
         lda [p0],y
         cmp #4
