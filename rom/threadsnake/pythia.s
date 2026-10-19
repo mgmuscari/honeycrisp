@@ -1340,11 +1340,17 @@ py_driver:
         .byte "\t\tif <py>(13) and not <py>(13)[4]:",10
         .byte "\t\t\t<py>(15, 255, 0)",10
         .byte "\t\t<py>(4)",10
+        .byte "\tdef front():",10
+        .byte "\t\tif peek(0xC029) & 128 or not peek(0xC01A) & 128:",10
+        .byte "\t\t\tpoke(0xC029, peek(0xC029) & 127)",10
+        .byte "\t\t\tpoke(0xC051, 0)",10
         .byte "\tdef serve():",10
         .byte "\t\t<py>(3)",10
         .byte "\t\tpoke(0xC0CA, 0)",10
         .byte "\t\twhile True:",10
         .byte "\t\t\tf = <py>(8)",10
+        .byte "\t\t\tif f[1] == 129 and f[2] & 1:",10
+        .byte "\t\t\t\tfront()",10
         .byte "\t\t\thandle(f)",10
         .byte "\t\t\tif f[1] == 131 or f[1] == 129 and f[2] & 1:",10
         .byte "\t\t\t\tif f[1] == 129:",10
@@ -1373,6 +1379,7 @@ py_driver:
         .byte "\t\twhile True:",10
         .byte "\t\t\tf = <py>(8)",10
         .byte "\t\t\tif f[1] == 129 and f[2] & 1:",10
+        .byte "\t\t\t\tfront()",10
         .byte "\t\t\t\tprint(f[3])",10
         .byte "\t\t\t\tbreak",10
         .byte "\t\t\tif f[1] == 131:",10

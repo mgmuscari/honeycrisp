@@ -2294,3 +2294,42 @@ fn an_agent_looks_around_and_saves_a_program_it_wrote() {
     let v = Volume::new(&now);
     assert_eq!(v.read(&v.lookup("mine.py").unwrap()), b"def twice(n):\r    return n * 2\r");
 }
+
+/// Maddy, 2026-10-18: a session that ended in super hi-res left her
+/// looking at graphics, not the prompt or how to run what the agent made.
+/// Whatever mode the agent left, its hand-back is on the text screen: the
+/// final words, then >>>.
+#[test]
+fn an_agent_hands_back_on_the_text_screen() {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(exec("import iigs\niigs.shr(320)\niigs.fill(0, 0, 319, 199, 3)")),
+        Event::Tokens { text: b"Made it. Run it: import art".to_vec(), last: true }].into_iter().collect(),
+        answer: b"".to_vec(), seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.type_line("pythia().agent('draw')");
+    run_until(&mut r, 20000, |r| screen(&r.m).iter().any(|l| l.contains("Run it: import art")));
+    r.frames(30);
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "super hi-res is off");
+    assert!(r.m.sys.video.text, "the text screen is showing");
+    let s = screen(&r.m);
+    let at = s.iter().position(|l| l.contains("Run it: import art")).unwrap();
+    assert!(s[at + 1..].iter().any(|l| l.starts_with(">>>")), "{}", s.join("\n"));
+}
+
+/// The same through serve(), the driver the desktop's and the page's
+/// Palimpsest sessions run.
+#[test]
+fn a_served_session_hands_back_on_the_text_screen() {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(exec("import iigs\niigs.shr(320)")),
+        Event::Tokens { text: b"Run it: import art".to_vec(), last: true }].into_iter().collect(),
+        answer: b"".to_vec(), seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 20000, |r| screen(&r.m).iter().any(|l| l.contains("Run it: import art")));
+    r.frames(30);
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "super hi-res is off");
+    assert!(r.m.sys.video.text, "the text screen is showing");
+}
