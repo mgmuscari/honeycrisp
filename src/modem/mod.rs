@@ -15,7 +15,6 @@ mod rom_natives;
 pub mod policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tcp;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
 
 use crate::scc::Channel;

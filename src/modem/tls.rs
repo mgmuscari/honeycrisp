@@ -28,9 +28,17 @@ use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureSch
 
 use super::{Event, Failure, Scheme, Target, Transport};
 
-/// The crypto underneath: one place to choose it per platform.
+/// The crypto underneath, chosen here per platform: ring on the desktop;
+/// in the browser rustls-rustcrypto (pure Rust: ring needs a C compiler
+/// with a wasm backend; Maddy, mailbox #L3), an alpha the /audit covers.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls_rustcrypto::provider())
 }
 
 /// Pinned certificates by host name (lower case).
@@ -120,7 +128,12 @@ impl Trust {
 
     /// Other roots (a test's own CA).
     pub fn with_roots(roots: rustls::RootCertStore, pins: Pins) -> Trust {
-        let provider = provider();
+        Trust::with_provider(roots, pins, provider())
+    }
+
+    /// And another provider (the tests run the desktop's pins against the
+    /// web's provider too: the same roots, pins and failures).
+    pub fn with_provider(roots: rustls::RootCertStore, pins: Pins, provider: Arc<CryptoProvider>) -> Trust {
         let roots = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().expect("a root store");
         Trust { roots, pins, provider }
     }
@@ -599,6 +612,102 @@ mod tests {
         assert!(!after.contains("INJECT"), "pre-TLS plaintext delivered after the upgrade: {after:?}");
         let notes = m.take_notes();
         assert!(notes.iter().any(|n| n.contains("6 plaintext bytes discarded before TLS")), "{notes:?}");
+    }
+
+    /// #L3: the web's provider (rustls-rustcrypto) checks certificates as
+    /// the desktop's (ring) does: the same roots and pins, the same
+    /// answers, against the same servers. Run natively, the provider
+    /// passed in.
+    #[test]
+    fn the_web_provider_checks_as_the_desktops_does() {
+        let roots = || rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let (cert, key, issuer) = self_signed(true);
+        let ca_port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_port = tls_echo(server_cfg(vec![leaf.der().clone(), cert.der().clone()], &leaf_key), false);
+        let mut answers = Vec::new();
+        for (name, p) in [("ring", Arc::new(rustls::crypto::ring::default_provider())), ("rustcrypto", Arc::new(rustls_rustcrypto::provider()))] {
+            let dial = |port: u16, pins: Pins, verify: bool| -> String {
+                let mut t = Tls::new(Tcp::new(allow(port)), Trust::with_provider(roots(), pins, p.clone()));
+                t.dial(&tls_target(port, verify));
+                match wait(&mut t) {
+                    Some(Event::Connected(_)) => {
+                        t.send(b"ping");
+                        match wait(&mut t) { Some(Event::Data(d)) => String::from_utf8_lossy(&d).into_owned(), e => format!("{e:?}") }
+                    }
+                    Some(Event::Failed(Failure::Failed(why))) => why,
+                    e => format!("{e:?}"),
+                }
+            };
+            let got = [
+                dial(ca_port, pinned(&cert), true),
+                dial(ca_port, Pins::default(), true),
+                dial(ca_port, Pins::default(), false),
+                dial(leaf_port, pinned(&cert), true),
+            ];
+            assert_eq!(got[0], "ping", "{name}: pinned");
+            assert!(got[1].starts_with("certificate:"), "{name}: refused, with a certificate reason: {}", got[1]);
+            assert_eq!(got[2], "ping", "{name}: CERT_NONE");
+            assert!(got[3].contains("pinned"), "{name}: a leaf the pin signed: {}", got[3]);
+            answers.push(got);
+        }
+        assert_eq!(answers[0], answers[1], "the same answers from both providers");
+    }
+
+    /// The web's path, natively: the modem, TLS on the web's provider,
+    /// the page's pipe; the test plays the page and the relay (bytes
+    /// between the pipe and a TCP socket to a localhost TLS server). The
+    /// carrier sees a ClientHello first, never the request.
+    #[test]
+    fn tls_over_the_pages_pipe() {
+        use crate::modem::{pipe::pipe, Modem};
+        use crate::scc::Scc;
+        let (cert, key, _) = self_signed(false);
+        let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
+        let (p, host) = pipe();
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let trust = Trust::with_provider(roots, pinned(&cert), Arc::new(rustls_rustcrypto::provider()));
+        let mut m = Modem::new(Box::new(Tls::new(p, trust)));
+        let mut scc = Scc::new();
+        let (mut now, mut got) = (0u64, Vec::new());
+        let mut sock: Option<(u64, std::net::TcpStream)> = None;
+        let mut first: Option<u8> = None;
+        for b in format!("ATE0\rATDT tls://localhost:{port}\r").bytes() { scc.a.tx.push(b); now += crate::timing::TICKS_LINE * 20; m.step(&mut scc.a, now); }
+        let start = Instant::now();
+        let mut sent = false;
+        while !String::from_utf8_lossy(&got).contains("pong") {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", String::from_utf8_lossy(&got));
+            // The page: take a dial (a plain TCP one: TLS is the core's).
+            if let Some((id, t)) = host.take_dial() {
+                assert_eq!((t.scheme, t.port), (Scheme::Tcp, port));
+                let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.set_nonblocking(true).unwrap();
+                host.connected(id, &s.peer_addr().unwrap().to_string());
+                sock = Some((id, s));
+            }
+            if let Some((id, s)) = sock.as_mut() {
+                let out = host.take_out(*id);
+                if !out.is_empty() {
+                    first.get_or_insert(out[0]);
+                    s.set_nonblocking(false).unwrap();
+                    s.write_all(&out).unwrap();
+                    s.set_nonblocking(true).unwrap();
+                }
+                let mut b = [0u8; 4096];
+                if let Ok(n) = s.read(&mut b) { if n > 0 { host.data(*id, &b[..n]); } }
+            }
+            if !sent && String::from_utf8_lossy(&got).contains("CONNECT") {
+                for b in b"pong" { scc.a.tx.push(*b); }
+                sent = true;
+            }
+            now += crate::timing::TICKS_LINE * 20;
+            m.step(&mut scc.a, now);
+            while let Some(b) = scc.a.rx.pop_front() { got.push(b); }
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        assert_eq!(first, Some(0x16), "the carrier's first byte: a TLS handshake record");
+        assert!(m.log()[0].addr.as_deref() == Some(&format!("127.0.0.1:{port}")[..]));
     }
 
     #[test]

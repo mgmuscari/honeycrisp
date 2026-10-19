@@ -126,7 +126,6 @@ export class ModemLink {
     const id = d.id;
     const live = () => this.sockets.has(id) ? current() : null;
     const fail = (refused, why) => { const e = live(); this.sockets.delete(id); e?.modem_failed(id, refused, why); };
-    if (d.scheme === "tls") return current().modem_failed(id, false, "tls:// isn't available on the web yet");
     const direct = d.scheme === "ws";
     const url = direct ? d.url : this.relay();
     if (!direct) {

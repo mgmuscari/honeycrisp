@@ -214,8 +214,11 @@ impl Emulator {
     pub fn set_modem(&mut self, on: bool) {
         if on == self.modem.is_some() { return; }
         if on {
+            // TLS in the core (design Part 2b): the page and the relay only
+            // ever carry ciphertext for a tls:// call.
             let (pipe, host) = honeycrisp::modem::pipe::pipe();
-            self.m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(pipe)));
+            let tls = honeycrisp::modem::tls::Tls::new(pipe, honeycrisp::modem::tls::Trust::new(Default::default()));
+            self.m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tls)));
             self.modem = Some(host);
         } else {
             if let Some(m) = self.m.sys.modem.as_mut() { m.power_cycle("modem off"); }
@@ -729,6 +732,25 @@ mod tests {
         let log: serde_json::Value = serde_json::from_str(&e.modem_log()).unwrap();
         assert_eq!(log[0]["addr"], "93.184.215.14:23", "the address the relay reported is in the log");
         assert_eq!((log[0]["result"].as_str(), log[0]["sent"].as_u64(), log[0]["received"].as_u64()), (Some("CONNECT"), Some(2), Some(7)));
+    }
+
+    /// A tls:// call reaches the page as a plain TCP dial whose first
+    /// bytes are a TLS ClientHello: the TLS is the core's.
+    #[test]
+    fn a_tls_call_reaches_the_page_as_ciphertext() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_types(&mut e, "ATDT tls://example.org\r");
+        let d: serde_json::Value = serde_json::from_str(&e.modem_dial()).unwrap();
+        assert_eq!((d["scheme"].as_str(), d["host"].as_str(), d["port"].as_u64()), (Some("tcp"), Some("example.org"), Some(443)));
+        let id = d["id"].as_f64().unwrap();
+        e.modem_connected(id, "93.184.215.14:443");
+        e.run(2);
+        let out = e.modem_out(id);
+        assert!(out.len() > 100 && out[0] == 0x16, "a ClientHello: {:02X?}", &out[..out.len().min(8)]);
+        assert!(!String::from_utf8_lossy(&out).contains("GET "), "never plaintext");
     }
 
     #[test]
