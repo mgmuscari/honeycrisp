@@ -50,9 +50,11 @@ test("the token is kept only when asked, and only under its own name", () => {
 });
 
 test("a call's line names where it went and how", () => {
-  assert.equal(M.callLine({ target: "example.org:443", addr: "93.184.215.14:443", result: "CONNECT", sent: 40, received: 900, ended: "remote", cert_none: false }),
+  assert.equal(M.callLine({ target: "example.org:443", addr: "93.184.215.14:443", result: "CONNECT", sent: 40, received: 900, ended: "remote", trust: null }),
     "example.org:443 (93.184.215.14:443): CONNECT; sent 40, received 900, ended: remote");
-  assert.equal(M.callLine({ target: "tls://h:443,0", addr: null, result: "", sent: 0, received: 0, ended: null, cert_none: true }),
+  assert.equal(M.callLine({ target: "tls://bbs:443", addr: "10.0.0.2:443", result: "CONNECT", sent: 1, received: 2, ended: null, trust: "pin" }),
+    "tls://bbs:443 (10.0.0.2:443): CONNECT, pinned certificate; sent 1, received 2");
+  assert.equal(M.callLine({ target: "tls://h:443,0", addr: null, result: "", sent: 0, received: 0, ended: null, trust: "none" }),
     "tls://h:443,0: dialling, certificate NOT checked; sent 0, received 0");
 });
 

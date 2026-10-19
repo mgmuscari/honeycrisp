@@ -106,9 +106,36 @@ pub enum Failure {
     Failed(String),
 }
 
+/// How a TLS call's server was trusted (mailbox #12, modem-reviewer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustBasis {
+    /// Its certificate checked out against the webpki roots.
+    Roots,
+    /// It presented the certificate pinned for its name.
+    Pin,
+    /// Not checked: CERT_NONE, asked for by the guest.
+    Unchecked,
+}
+
+impl TrustBasis {
+    pub fn words(self) -> &'static str {
+        match self {
+            TrustBasis::Roots => "checked against the roots",
+            TrustBasis::Pin => "pinned certificate",
+            TrustBasis::Unchecked => "certificate not checked",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self { TrustBasis::Roots => "roots", TrustBasis::Pin => "pin", TrustBasis::Unchecked => "none" }
+    }
+}
+
 /// What a transport reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A TLS call's handshake is done, and this is how its server was
+    /// trusted (just before its Connected).
+    Trusted(TrustBasis),
     /// The call is up; the peer's resolved address, when the transport
     /// knows it (mailbox #9 R1: with no destination policy, the log of
     /// where calls went is the record).
@@ -169,8 +196,9 @@ pub struct Call {
     /// Where it connected: the resolved address (None: not connected, or
     /// the transport couldn't say).
     pub addr: Option<String>,
-    /// Certificate verification was turned off for this call.
-    pub cert_none: bool,
+    /// A TLS call: how its server was trusted (Unchecked from the dial
+    /// when the guest asked for CERT_NONE). None: not TLS.
+    pub trust: Option<TrustBasis>,
     /// `CONNECT`, `BUSY`, `NO ANSWER`, `NO CARRIER: reason`, ...
     pub result: String,
     pub sent: u64,
@@ -660,7 +688,7 @@ impl Modem {
     fn dial(&mut self, number: &str) -> Result<(), ()> {
         if self.connected { return Err(()); }
         let Some(target) = Target::parse(number) else { return Err(()) };
-        self.log.push(Call { at: self.now, target: target.describe(), addr: None, cert_none: false, result: String::new(), sent: 0, received: 0, ended: None });
+        self.log.push(Call { at: self.now, target: target.describe(), addr: None, trust: None, result: String::new(), sent: 0, received: 0, ended: None });
         if target.scheme == Scheme::Tls && !target.verify { self.mark_cert_none(); }
         self.reason = None;
         self.telnet = Telnet::Data;
@@ -673,7 +701,7 @@ impl Modem {
     /// This call doesn't check the certificate: the log says so.
     fn mark_cert_none(&mut self) {
         if let Some(call) = self.log.last_mut() {
-            call.cert_none = true;
+            call.trust = Some(TrustBasis::Unchecked);
             let note = format!("modem: {}: certificate NOT checked (CERT_NONE, asked for by the guest)", call.target);
             self.notes.push(note);
         }
@@ -727,10 +755,6 @@ impl Modem {
                 self.state = State::Online;
                 self.esc = 0;
                 self.last_tx = self.now;
-                if let Some(call) = self.log.last_mut() {
-                    let note = format!("modem: {}: TLS up", call.target);
-                    self.notes.push(note);
-                }
                 self.connect_result();
             }
             (Event::Failed(f), State::Securing { .. }) => {
@@ -738,6 +762,13 @@ impl Modem {
                 self.reason = Some(why.clone());
                 self.drop_call(&format!("TLS: {why}"));
                 self.result(Code::NoCarrier);
+            }
+            (Event::Trusted(b), _) => {
+                if let Some(call) = self.log.last_mut() {
+                    call.trust = Some(b);
+                    let note = format!("modem: {}: TLS up ({})", call.target, b.words());
+                    self.notes.push(note);
+                }
             }
             (Event::Data(d), _) if self.connected => {
                 if let Some(call) = self.log.last_mut() { call.received += d.len() as u64; }
@@ -1013,16 +1044,16 @@ mod tests {
         let mut r = Rig::loopback();
         r.send("ATE0\r");
         r.send("ATDT tls://example.test,0\r");
-        assert!(r.m.log()[0].cert_none);
+        assert_eq!(r.m.log()[0].trust, Some(TrustBasis::Unchecked));
         assert!(r.m.take_notes().iter().any(|n| n.contains("certificate NOT checked")));
         r.m.hangup("host");
         r.send("ATDT tls://example.test\r");
-        assert!(!r.m.log()[1].cert_none, "the next call checks again");
+        assert_eq!(r.m.log()[1].trust, None, "the next call checks again (the loopback isn't TLS: no basis)");
     }
 
     #[test]
     fn upgrade_in_place() {
-        let t = Script { on_dial: vec![Event::Connected(None)], on_tls: Some(vec![Event::Connected(None), Event::Data(b"secret".to_vec())]), ..Default::default() };
+        let t = Script { on_dial: vec![Event::Connected(None)], on_tls: Some(vec![Event::Trusted(TrustBasis::Pin), Event::Connected(None), Event::Data(b"secret".to_vec())]), ..Default::default() };
         let asked = t.tls_asked.clone();
         let mut r = Rig::new(Box::new(t));
         r.set_dtr(true);
@@ -1037,7 +1068,8 @@ mod tests {
         let got = r.take();
         assert!(got.starts_with("\r\nCONNECT") && got.ends_with("secret"), "{got:?}");
         assert_eq!(*asked.lock().unwrap(), [("example.test".to_string(), true)]);
-        assert!(r.m.take_notes().iter().any(|n| n.ends_with("TLS up")));
+        assert!(r.m.take_notes().iter().any(|n| n == "modem: example.test:443: TLS up (pinned certificate)"));
+        assert_eq!(r.m.log()[0].trust, Some(TrustBasis::Pin));
     }
 
     /// Mailbox #9 R2: plaintext arriving while the call is being secured
@@ -1076,7 +1108,7 @@ mod tests {
         r.send("AT+TLS=example.test,0\r");
         assert_eq!(r.take(), "\r\nNO CARRIER\r\n");
         assert!(!r.m.connected() && !r.dcd());
-        assert!(r.m.log()[0].cert_none, "CERT_NONE asked for on the upgrade is logged too");
+        assert_eq!(r.m.log()[0].trust, Some(TrustBasis::Unchecked), "CERT_NONE asked for on the upgrade is logged too");
         r.send("ATI\r");
         assert!(r.take().contains("LAST: certificate: UnknownIssuer"));
     }

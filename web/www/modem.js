@@ -70,7 +70,7 @@ export function unreachable(url, permission) {
 /** A call, as the Modem window lists it. */
 export function callLine(c) {
   const at = c.addr ? ` (${c.addr})` : "";
-  const flags = c.cert_none ? ", certificate NOT checked" : "";
+  const flags = { none: ", certificate NOT checked", pin: ", pinned certificate", roots: ", certificate checked" }[c.trust] ?? "";
   const end = c.ended ? `, ended: ${c.ended}` : "";
   return `${c.target}${at}: ${c.result || "dialling"}${flags}; sent ${c.sent}, received ${c.received}${end}`;
 }

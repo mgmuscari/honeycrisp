@@ -176,7 +176,8 @@ fn ssl_round_trip_with_a_pinned_certificate() {
     let o = run(&mut r, &format!("ctx = ssl.create_default_context()\ns = ctx.wrap_socket(socket.create_connection(('127.0.0.1', {port})), server_hostname='localhost')\ns.sendall('GET / HTTP/1.0\\r\\n\\r\\n')\nprint(repr(s.recv(100)))\ns.close()\n"));
     assert_eq!(o, "'GET / HTTP/1.0\\r\\n\\r\\n'\n");
     let notes = r.m.sys.modem.as_mut().unwrap().take_notes();
-    assert!(notes.iter().any(|n| n.ends_with("TLS up")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.ends_with("TLS up (pinned certificate)")), "{notes:?}");
+    assert_eq!(r.m.sys.modem.as_ref().unwrap().log().last().unwrap().trust, Some(honeycrisp::modem::TrustBasis::Pin), "the log says how it was trusted");
 }
 
 #[test]
@@ -188,7 +189,9 @@ fn ssl_refuses_an_unknown_certificate_and_cert_none_is_logged() {
     let o = run(&mut r, &format!("ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE\ns = ctx.wrap_socket(socket.create_connection(('127.0.0.1', {port})), server_hostname='localhost')\ns.sendall('hi'); print(s.recv(10)); s.close()\n"));
     assert_eq!(o, "hi\n");
     let m = r.m.sys.modem.as_ref().unwrap();
-    assert!(m.log().last().unwrap().cert_none, "CERT_NONE is in the dial log");
+    assert_eq!(m.log().last().unwrap().trust, Some(honeycrisp::modem::TrustBasis::Unchecked), "CERT_NONE is in the dial log");
+    let notes = r.m.sys.modem.as_mut().unwrap().take_notes();
+    assert!(notes.iter().any(|n| n.ends_with("TLS up (certificate not checked)")), "{notes:?}");
 }
 
 

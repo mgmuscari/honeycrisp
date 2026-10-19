@@ -77,9 +77,11 @@ test("a pinned tls:// call from the built wasm, through the relay", { skip: miss
     await until("the TLS server to hear the guest", () => heard.includes("pinned-hello"));
     const call = JSON.parse(emu.modem_log()).at(-1);
     assert.equal(call.result, "CONNECT");
-    assert.equal(call.cert_none, false, "verified, not CERT_NONE");
+    assert.equal(call.trust, "pin", "trusted by the pinned certificate, and the log says so");
     assert.match(call.addr ?? "", /^(127\.0\.0\.1|::1|\[::1\]):\d+$/, "the address the relay reached");
-    assert.match(emu.modem_notes(), /pinned a certificate for localhost/);
+    const notes = emu.modem_notes();
+    assert.match(notes, /pinned a certificate for localhost/);
+    assert.match(notes, /TLS up \(pinned certificate\)/);
     link.closeAll();
     emu.free();
   } finally {

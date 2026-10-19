@@ -284,11 +284,12 @@ impl Emulator {
     }
 
     /// Every call this visit, oldest first, as JSON: [{target, addr,
-    /// result, sent, received, ended, cert_none}] (mailbox #9 R1: the
+    /// result, sent, received, ended, trust: "roots"|"pin"|"none"|null}]
+    /// (mailbox #9 R1, #12: the
     /// page lists them; the log is the record of where calls went).
     pub fn modem_log(&self) -> String {
         let calls: Vec<serde_json::Value> = self.m.sys.modem.as_ref().map_or(Vec::new(), |m| m.log().iter().map(|c| serde_json::json!({
-            "target": c.target, "addr": c.addr, "result": c.result, "sent": c.sent, "received": c.received, "ended": c.ended, "cert_none": c.cert_none,
+            "target": c.target, "addr": c.addr, "result": c.result, "sent": c.sent, "received": c.received, "ended": c.ended, "trust": c.trust.map(|t| t.name()),
         })).collect());
         serde_json::Value::Array(calls).to_string()
     }

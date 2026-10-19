@@ -26,7 +26,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 
-use super::{Event, Failure, Scheme, Target, Transport};
+use super::{Event, Failure, Scheme, Target, Transport, TrustBasis};
 
 /// The crypto underneath, chosen here per platform: ring on the desktop;
 /// in the browser rustls-rustcrypto (pure Rust: ring needs a C compiler
@@ -78,6 +78,8 @@ struct Verifier {
     pins: Pins,
     check: bool,
     provider: Arc<CryptoProvider>,
+    /// Which way this connection's server was trusted, once it was.
+    seen: Arc<std::sync::Mutex<Option<TrustBasis>>>,
 }
 
 fn name_of(n: &ServerName<'_>) -> String {
@@ -90,15 +92,22 @@ fn name_of(n: &ServerName<'_>) -> String {
 
 impl ServerCertVerifier for Verifier {
     fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>, ocsp: &[u8], now: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
-        if !self.check { return Ok(ServerCertVerified::assertion()); }
+        let saw = |b| { *self.seen.lock().unwrap() = Some(b); };
+        if !self.check {
+            saw(TrustBasis::Unchecked);
+            return Ok(ServerCertVerified::assertion());
+        }
         if let Some(pinned) = self.pins.get(&name_of(server_name)) {
             return if pinned.iter().any(|p| p.as_ref() == end_entity.as_ref()) {
+                saw(TrustBasis::Pin);
                 Ok(ServerCertVerified::assertion())
             } else {
                 Err(rustls::Error::General("not the certificate pinned for this host".into()))
             };
         }
-        self.roots.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+        let ok = self.roots.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+        saw(TrustBasis::Roots);
+        Ok(ok)
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
@@ -139,13 +148,18 @@ impl Trust {
         Trust { roots, pins, provider }
     }
 
-    fn client(&self, check: bool) -> Arc<ClientConfig> {
-        let v = Verifier { roots: self.roots.clone(), pins: self.pins.clone(), check, provider: self.provider.clone() };
-        let cfg = ClientConfig::builder_with_provider(self.provider.clone())
+    /// A connection's config, and the cell its verifier records how the
+    /// server was trusted in. No session resumption: every call's server
+    /// is checked afresh, so every call has a basis to log.
+    fn client(&self, check: bool) -> (Arc<ClientConfig>, Arc<std::sync::Mutex<Option<TrustBasis>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let v = Verifier { roots: self.roots.clone(), pins: self.pins.clone(), check, provider: self.provider.clone(), seen: seen.clone() };
+        let mut cfg = ClientConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions().expect("the provider's protocols")
             .dangerous().with_custom_certificate_verifier(Arc::new(v))
             .with_no_client_auth();
-        Arc::new(cfg)
+        cfg.resumption = rustls::client::Resumption::disabled();
+        (Arc::new(cfg), seen)
     }
 }
 
@@ -169,16 +183,20 @@ pub struct Tls<T: Transport> {
     announced: bool,
     /// The carrier's peer address, for the secured Connected.
     addr: Option<String>,
+    /// How this connection's server was trusted (the verifier's record).
+    seen: Arc<std::sync::Mutex<Option<TrustBasis>>>,
 }
 
 impl<T: Transport> Tls<T> {
     pub fn new(inner: T, trust: Trust) -> Self {
-        Tls { inner, trust, mode: Mode::Plain, ready: Default::default(), announced: false, addr: None }
+        Tls { inner, trust, mode: Mode::Plain, ready: Default::default(), announced: false, addr: None, seen: Default::default() }
     }
 
     fn begin(&mut self, host: &str, check: bool) -> Result<(), String> {
         let name = ServerName::try_from(host.to_string()).map_err(|_| format!("{host}: not a host name for TLS"))?;
-        let conn = ClientConnection::new(self.trust.client(check), name).map_err(|e| e.to_string())?;
+        let (cfg, seen) = self.trust.client(check);
+        self.seen = seen;
+        let conn = ClientConnection::new(cfg, name).map_err(|e| e.to_string())?;
         self.mode = Mode::Tls(Box::new(conn));
         self.announced = false;
         self.flush();
@@ -233,6 +251,9 @@ impl<T: Transport> Tls<T> {
         self.flush();
         if up && !self.announced {
             self.announced = true;
+            // A handshake can't finish unverified, so the verifier said how.
+            let basis = self.seen.lock().unwrap().unwrap_or(TrustBasis::Unchecked);
+            self.ready.push_back(Event::Trusted(basis));
             self.ready.push_back(Event::Connected(self.addr.clone()));
         }
         if !plain.is_empty() { self.ready.push_back(Event::Data(plain)); }
@@ -365,13 +386,23 @@ mod tests {
         Policy::parse(&format!("127.0.0.1:{port}")).unwrap()
     }
 
+    /// The next event but a TLS call's Trusted (see `trusted`).
     fn wait(t: &mut impl Transport) -> Option<Event> {
+        trusted(t).1
+    }
+
+    /// The next event but Trusted, and the Trusted basis seen before it.
+    fn trusted(t: &mut impl Transport) -> (Option<TrustBasis>, Option<Event>) {
+        let mut basis = None;
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
-            if let Some(e) = t.poll() { return Some(e); }
-            std::thread::sleep(Duration::from_millis(2));
+            match t.poll() {
+                Some(Event::Trusted(b)) => basis = Some(b),
+                Some(e) => return (basis, Some(e)),
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
         }
-        None
+        (basis, None)
     }
 
     fn tls_target(port: u16, verify: bool) -> Target {
@@ -390,7 +421,9 @@ mod tests {
         let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::new(pinned(&cert)));
         t.dial(&tls_target(port, true));
-        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))));
+        let (basis, e) = trusted(&mut t);
+        assert!(matches!(e, Some(Event::Connected(Some(_)))));
+        assert_eq!(basis, Some(TrustBasis::Pin), "trusted by its pin");
         t.send(b"GET / HTTP/1.0\r\n\r\n");
         assert_eq!(wait(&mut t), Some(Event::Data(b"GET / HTTP/1.0\r\n\r\n".to_vec())));
         t.close();
@@ -414,7 +447,9 @@ mod tests {
         let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::new(Pins::default()));
         t.dial(&tls_target(port, false));
-        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))));
+        let (basis, e) = trusted(&mut t);
+        assert!(matches!(e, Some(Event::Connected(Some(_)))));
+        assert_eq!(basis, Some(TrustBasis::Unchecked));
     }
 
     /// Mailbox #4/#6: openssl's default self-signed certificate is CA:TRUE.
@@ -458,7 +493,9 @@ mod tests {
         roots.add(ca.der().clone()).unwrap();
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::with_roots(roots, Pins::default()));
         t.dial(&tls_target(port, true));
-        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))));
+        let (basis, e) = trusted(&mut t);
+        assert!(matches!(e, Some(Event::Connected(Some(_)))));
+        assert_eq!(basis, Some(TrustBasis::Roots), "checked against the roots");
     }
 
     #[test]
