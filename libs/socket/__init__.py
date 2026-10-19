@@ -234,17 +234,29 @@ class socket:
 
     def _starttls(self, host, verify):
         # ssl's wrap_socket: command mode (DTR down, &D1), AT+TLS, back online.
+        # Nothing from before the TLS boundary may come out after it (#L6):
+        # bytes pending here (buffered, or arriving as the line drops to
+        # command mode) refuse the wrap, as CPython refuses to wrap a socket
+        # with data pending, and the call is hung up.
+        global _owner
         self._check()
         _dtr(False)
-        _result(60)
+        r, rest = _result(60)
+        pending = self._buf or rest or _said
+        self._buf = ''
         _dtr(True)
+        if pending:
+            _at('H')
+            self._up = False
+            self._closed = True
+            _owner = None
+            return 'plaintext arrived before the TLS handshake: refused'
         r, rest = _at('+TLS=' + host + ('' if verify else ',0'), 60 * 60)
         if r is not None and r.startswith('CONNECT'):
-            self._buf = self._buf + rest
+            self._buf = rest
             return
         self._up = False
         self._closed = True
-        global _owner
         _owner = None
         return _reason() if r is not None else 'TLS handshake timed out'
 

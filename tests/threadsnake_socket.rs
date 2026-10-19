@@ -92,7 +92,7 @@ fn machine(pins: Pins) -> Repl {
 
 /// Run `code` as a program (run()), with socket and ssl imported.
 fn run(r: &mut Repl, code: &str) -> String {
-    r.load_program(&format!("import socket, ssl\n{code}\n")).unwrap();
+    r.load_program(&format!("import socket, ssl, iigs\n{code}\n")).unwrap();
     r.exec("run()", 30_000).unwrap().text
 }
 
@@ -280,3 +280,40 @@ fn the_https_demo_from_its_disk() {
     assert_eq!(o, format!("Dialling localhost:{port} over TLS...\nHTTP/1.0 200 OK\n  Content-Type: text/html\n  Server: test\nTitle: Hello, IIgs\n965 bytes of page, verified TLS\n"));
 }
 
+
+/// #L6 (reviewer #10): bytes the library buffered before wrap_socket (the
+/// server spoke in the clear first) never come out of the wrapped socket.
+/// As CPython refuses to wrap with data pending, wrap_socket raises
+/// SSLError and hangs up.
+#[test]
+fn plaintext_before_wrap_socket_is_refused_not_delivered() {
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = ck.cert.der().clone();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+    let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert.clone()], key).unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let cfg = cfg.clone();
+            std::thread::spawn(move || {
+                s.write_all(b"INJECT").unwrap();
+                let mut t = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg).unwrap(), s);
+                let mut b = [0u8; 256];
+                while let Ok(n) = t.read(&mut b) {
+                    if n == 0 || t.write_all(&b[..n]).is_err() { break; }
+                    let _ = t.flush();
+                }
+            });
+        }
+    });
+    let mut pins = Pins::default();
+    pins.add("localhost", cert);
+    let mut r = machine(pins);
+    let o = run(&mut r, &format!("raw = socket.create_connection(('127.0.0.1', {port}))\niigs.serial('', 0, 30)\ntry:\n    s = ssl.create_default_context().wrap_socket(raw, server_hostname='localhost')\n    s.sendall('x')\n    print('got', repr(s.recv(64)))\nexcept ssl.SSLError as e:\n    print('refused:', e)\nprint('closed' if raw._closed else 'open')\n"));
+    assert!(!o.contains("INJECT"), "pre-TLS bytes came out of the wrapped socket: {o}");
+    assert!(o.starts_with("refused: "), "{o}");
+    assert!(o.ends_with("closed\n"), "{o}");
+}
