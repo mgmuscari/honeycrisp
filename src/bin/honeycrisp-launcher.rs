@@ -74,6 +74,13 @@ struct AgentSettings {
     /// logged. On by default, saved settings included.
     #[serde(default = "default_log_dir")]
     log_dir: Option<String>,
+    /// The agent's context size in tokens (`--agent-context`).
+    #[serde(default = "default_context_tokens")]
+    context_tokens: usize,
+}
+
+fn default_context_tokens() -> usize {
+    honeycrisp::slot::pythia::budget::DEFAULT_TOKENS
 }
 
 fn default_user_name() -> String {
@@ -93,7 +100,7 @@ impl AgentSettings {
             goal, input: AgentInput::Applesoft, dma: false, notes: None,
             endpoint: LMSTUDIO.0.into(), model: LMSTUDIO.1.into(), key_var: String::new(),
             reasoning: String::new(), max_tokens: Some(4000), steps: 40, revise: false, debug: false, user_name: default_user_name(),
-            log_dir: default_log_dir(), temperature: None, top_p: None, seed: None,
+            log_dir: default_log_dir(), temperature: None, top_p: None, seed: None, context_tokens: default_context_tokens(),
         }
     }
 }
@@ -132,6 +139,7 @@ fn agent_launch(a: &AgentSettings, tokens: &str) -> Result<(Vec<String>, Vec<(St
     if a.revise { args.push("--agent-revise".into()); }
     if let Some(n) = &a.notes { args.push("--agent-notes".into()); args.push(n.clone()); }
     if let Some(d) = a.log_dir.as_deref().filter(|d| !d.trim().is_empty()) { args.extend(["--agent-log".to_string(), d.to_string()]); }
+    args.extend(["--agent-context".to_string(), a.context_tokens.to_string()]);
     // Unset parameters aren't sent; max_tokens, which the CLI defaults to
     // 4000, is unset by saying so.
     if let Some(t) = a.temperature { args.extend(["--agent-temperature".to_string(), t.to_string()]); }
@@ -1033,6 +1041,9 @@ impl App {
                     ui.label("Step limit");
                     if ui.add(egui::DragValue::new(&mut a.steps).range(1..=5000).speed(10)).changed() { changed = true; }
                     ui.end_row();
+                    ui.label("Context size (tokens)").on_hover_text("What the agent sees each turn: the model's window less Max tokens");
+                    if ui.add(egui::DragValue::new(&mut a.context_tokens).range(8_000..=1_000_000).speed(1000)).changed() { changed = true; }
+                    ui.end_row();
                 });
             });
             ui.end_row();
@@ -1136,11 +1147,11 @@ mod tests {
             goal: "write an OS".into(), input: AgentInput::Keyboard, dma: true,
             notes: Some("/n/palimpsest.txt".into()), endpoint: "https://openrouter.ai/api/v1".into(),
             model: "deepseek/deepseek-v4.1-flash-1017".into(), key_var: "OPENROUTER_TOKEN".into(),
-            reasoning: "medium".into(), max_tokens: Some(32000), steps: 400, revise: true, debug: false, user_name: default_user_name(), log_dir: None,
+            reasoning: "medium".into(), max_tokens: Some(32000), steps: 400, revise: true, debug: false, user_name: default_user_name(), log_dir: None, context_tokens: 32_000,
             temperature: None, top_p: None, seed: None,
         };
         let (args, env) = agent_launch(&a, "OPENROUTER_TOKEN=sk-or-secret\n").unwrap();
-        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt", "--agent-max-tokens", "32000"]);
+        assert_eq!(args, ["--agent", "write an OS", "--agent-steps", "400", "--agent-user", "User", "--agent-keyboard", "--agent-dma", "--agent-revise", "--agent-notes", "/n/palimpsest.txt", "--agent-context", "32000", "--agent-max-tokens", "32000"]);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PYTHIA_URL"), Some("https://openrouter.ai/api/v1"));
         assert_eq!(get("PYTHIA_MODEL"), Some("deepseek/deepseek-v4.1-flash-1017"));
@@ -1214,6 +1225,16 @@ mod tests {
         assert!(agent_launch(&ada, "").unwrap().0.windows(2).any(|w| w == ["--agent-user", "Ada"]));
         let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
         assert_eq!(serde_json::from_str::<AgentSettings>(old).unwrap().user_name, "User", "saved settings load with the default");
+    }
+
+    #[test]
+    fn the_agents_context_size_is_a_setting_that_defaults_to_32000() {
+        let a = AgentSettings::new("g".into());
+        assert_eq!(a.context_tokens, 32_000);
+        let big = AgentSettings { context_tokens: 100_000, ..AgentSettings::new("g".into()) };
+        assert!(agent_launch(&big, "").unwrap().0.windows(2).any(|w| w == ["--agent-context", "100000"]));
+        let old = r#"{"goal":"g","input":"Palimpsest","dma":false,"notes":null,"endpoint":"e","model":"m","key_var":"","reasoning":"","max_tokens":1,"steps":1}"#;
+        assert_eq!(serde_json::from_str::<AgentSettings>(old).unwrap().context_tokens, 32_000, "saved settings load with the default");
     }
 
     #[test]

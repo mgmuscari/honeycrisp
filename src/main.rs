@@ -48,6 +48,10 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     (implies --pythia; Http backend via PYTHIA_URL/_MODEL/
                     _MAX_TOKENS/_API_KEY/_REASONING; CAP_INPUT granted at start = code-equivalent)
   --agent-steps N   agent step cap (default 80)
+  --agent-context N the agent's context size in tokens (default 32000, or
+                    PYTHIA_CONTEXT): what it sees each turn, its history,
+                    notebook and sources a share each; the model's window
+                    less --agent-max-tokens
   --agent-temperature X  sampling temperature, 0-2 (default: the provider's)
   --agent-top-p X   nucleus sampling, 0-1 (default: the provider's)
   --agent-max-tokens N  tokens per model call (default 16000, or
@@ -118,6 +122,8 @@ struct Args {
     agent_log: Option<String>,
     /// --agent-temperature, -top-p, -max-tokens, -seed, as given.
     agent_params: [Option<String>; 4],
+    /// --agent-context, as given.
+    agent_context: Option<String>,
     crt: honeycrisp::crt::Monitor,
     crt_age: honeycrisp::crt::Age,
     crt_faults: Vec<(honeycrisp::crt::Fault, f32)>,
@@ -149,12 +155,26 @@ fn agent_params(flags: [Option<&str>; 4], env_max: Option<&str>) -> Result<honey
         .map_err(|e| format!("--agent-{}", e.replacen('_', "-", 1)))
 }
 
+/// The agent's context size in tokens: `--agent-context`, else
+/// PYTHIA_CONTEXT, else 32000.
+fn agent_context(flag: Option<&str>, env: Option<&str>) -> Result<usize, String> {
+    let (v, name) = match (flag, env) {
+        (Some(f), _) => (f, "--agent-context"),
+        (None, Some(e)) => (e, "PYTHIA_CONTEXT"),
+        (None, None) => return Ok(honeycrisp::slot::pythia::budget::DEFAULT_TOKENS),
+    };
+    match v.trim().parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!("{name}: {v:?} is not a number of tokens")),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
     parse_from(std::env::args().skip(1))
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -187,6 +207,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--agent-top-p" => a.agent_params[1] = Some(val()?),
             "--agent-max-tokens" => a.agent_params[2] = Some(val()?),
             "--agent-seed" => a.agent_params[3] = Some(val()?),
+            "--agent-context" => a.agent_context = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--self-test" => a.self_test = true,
             "--adb-rom" => a.adb_rom = Some(val()?),
@@ -616,7 +637,9 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
         let flags = [0, 1, 2, 3].map(|i| args.agent_params[i].as_deref());
         let params = agent_params(flags, std::env::var("PYTHIA_MAX_TOKENS").ok().as_deref())?;
+        let context = agent_context(args.agent_context.as_deref(), std::env::var("PYTHIA_CONTEXT").ok().as_deref())?;
         let mut backend = honeycrisp::slot::pythia::http::Http::new(&url, &model).with_vision().with_params(params).with_max_steps(args.agent_steps)
+            .with_context_tokens(context)
             .with_conversation();
         backend = if args.agent_palimpsest { backend.with_palimpsest() }
             else if args.agent_keyboard { backend.with_line_mode() } else { backend.with_applesoft_listing() };
@@ -1231,6 +1254,18 @@ mod tests {
         let e = agent_params([Some("3"), None, None, None], None).unwrap_err();
         assert!(e.contains("--agent-temperature"), "names the flag: {e}");
         assert!(agent_params([None, None, None, Some("-1")], None).unwrap_err().contains("--agent-seed"));
+    }
+
+    #[test]
+    fn the_agents_context_size_comes_from_the_flag_else_pythia_context_else_32000() {
+        assert_eq!(agent_context(None, None), Ok(32_000));
+        assert_eq!(agent_context(None, Some(" 64000 ")), Ok(64_000), "PYTHIA_CONTEXT");
+        assert_eq!(agent_context(Some("16000"), Some("64000")), Ok(16_000), "the flag wins");
+        assert!(agent_context(Some("lots"), None).unwrap_err().contains("--agent-context"));
+        assert!(agent_context(None, Some("0")).unwrap_err().contains("PYTHIA_CONTEXT"));
+        let a = parse_from(["--agent-context", "100000"].iter().map(|s| s.to_string())).unwrap();
+        assert_eq!(a.agent_context.as_deref(), Some("100000"));
+        assert!(USAGE.contains("--agent-context N"));
     }
 
     #[test]

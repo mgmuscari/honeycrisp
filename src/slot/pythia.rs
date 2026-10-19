@@ -37,6 +37,8 @@ use crate::slot::SlotCard;
 pub mod applesoft;
 pub mod backend;
 pub mod history;
+/// The context size, and each part of the prompt's share of it.
+pub mod budget;
 /// TcpStream + rustls on a worker thread: not in the browser.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
