@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build "Honeycrisp.app": the launcher plus the emulator in one bundle.
+# Build "Honeycrisp.app": the launcher, the emulator and the web relay in one bundle.
 # Usage: scripts/make-app.sh [destination dir, default: ~/Applications]
 set -e
 cd "$(dirname "$0")/.."
@@ -8,7 +8,7 @@ DEST="${1:-$HOME/Applications}"
 APP="$DEST/Honeycrisp.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-cp target/release/honeycrisp-launcher target/release/honeycrisp "$APP/Contents/MacOS/"
+cp target/release/honeycrisp-launcher target/release/honeycrisp target/release/honeycrisp-relay "$APP/Contents/MacOS/"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

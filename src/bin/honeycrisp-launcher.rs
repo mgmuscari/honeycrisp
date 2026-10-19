@@ -309,6 +309,28 @@ fn settings_path() -> PathBuf {
 
 /// The emulator binary: next to this launcher (cargo puts both in the same
 /// target directory), else whatever `honeycrisp` is on PATH.
+/// The web relay: next to this launcher, else on PATH.
+fn relay_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("honeycrisp-relay")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("honeycrisp-relay"))
+}
+
+/// Start the relay on localhost with the launcher's token file; its log
+/// goes beside the machines' logs.
+fn start_relay() -> Result<Child, String> {
+    let log = support_dir().join("logs").join("relay.log");
+    if let Some(dir) = log.parent() { std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?; }
+    let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    Command::new(relay_path())
+        .args(["--token-file", &honeycrisp::relay::token_path().to_string_lossy()])
+        .stdout(out).stderr(err)
+        .spawn().map_err(|e| format!("could not start {}: {e}", relay_path().display()))
+}
+
 fn emulator_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -560,6 +582,8 @@ struct Running {
 struct App {
     saved: Saved,
     running: Vec<Running>,
+    /// The web relay, when started here.
+    relay: Option<Child>,
     status: String,
     renaming: Option<String>,
 }
@@ -572,7 +596,7 @@ impl App {
             .unwrap_or_default();
         let mut saved = saved;
         migrate(&mut saved);
-        let mut app = App { saved, running: vec![], status: String::new(), renaming: None };
+        let mut app = App { saved, running: vec![], relay: None, status: String::new(), renaming: None };
         if app.saved.configs.is_empty() {
             app.saved.configs.push(Config::new("Palimpsest (built-in ROM)"));
         }
@@ -599,6 +623,43 @@ impl App {
         });
         if let Some(f) = finished.pop() {
             self.status = f;
+        }
+    }
+
+    /// The web relay: start and stop it, and show the token the web page's
+    /// settings need. Only on localhost; it carries the web modem's calls.
+    fn relay_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Web relay");
+        if let Some(c) = self.relay.as_mut() {
+            if let Ok(Some(st)) = c.try_wait() {
+                self.status = format!("relay stopped ({st}); see logs/relay.log");
+                self.relay = None;
+            }
+        }
+        match self.relay.is_some() {
+            false => {
+                if ui.button("Start relay").on_hover_text("Lets Honeycrisp on the web dial out through this Mac (ws://127.0.0.1:6502). Only pages with the token can use it.").clicked() {
+                    match start_relay() {
+                        Ok(c) => { self.relay = Some(c); self.status = "relay on ws://127.0.0.1:6502".into(); }
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+            true => {
+                ui.label("ws://127.0.0.1:6502");
+                ui.horizontal(|ui| {
+                    if ui.button("Copy token").on_hover_text("Paste it into the web page's modem settings.").clicked() {
+                        match honeycrisp::relay::load_or_create_token(&honeycrisp::relay::token_path()) {
+                            Ok(t) => { ui.ctx().copy_text(t); self.status = "relay token copied".into(); }
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    if ui.button("Stop").clicked() {
+                        if let Some(mut c) = self.relay.take() { let _ = c.kill(); let _ = c.wait(); }
+                        self.status = "relay stopped".into();
+                    }
+                });
+            }
         }
     }
 
@@ -1136,7 +1197,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.reap();
         egui::Panel::left("machines").resizable(true).default_size(220.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("machines").auto_shrink([false, false]).show(ui, |ui| self.config_list(ui));
+            egui::ScrollArea::vertical().id_salt("machines").auto_shrink([false, false]).show(ui, |ui| {
+                self.config_list(ui);
+                ui.add_space(16.0);
+                self.relay_panel(ui);
+            });
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1157,6 +1222,13 @@ impl eframe::App for App {
         if !self.running.is_empty() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
+    }
+}
+
+impl Drop for App {
+    /// The relay started here stops with the launcher.
+    fn drop(&mut self) {
+        if let Some(mut c) = self.relay.take() { let _ = c.kill(); let _ = c.wait(); }
     }
 }
 
@@ -1184,11 +1256,6 @@ mod tests {
         assert_eq!(back.configs[0].changes, Changes::Original);
     }
 
-    /// deck (docs/design/deck-library.md U7): "Deck library" writes the
-    /// app's deck disk (800K, volume DECK) to the support folder and puts
-    /// it in drive 2 (an 800K image there is the 3.5" drive 2, which
-    /// Threadsnake's import reads); it refuses a drive 2 already holding
-    /// a disk; old settings have it off.
     #[test]
     fn the_modem_is_off_by_default_and_passes_its_allow_list() {
         let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
@@ -1203,6 +1270,11 @@ mod tests {
         assert!(modem_args(&Config { modem: false, ..lan }).is_empty(), "the list alone doesn't turn it on");
     }
 
+    /// deck (docs/design/deck-library.md U7): "Deck library" writes the
+    /// app's deck disk (800K, volume DECK) to the support folder and puts
+    /// it in drive 2 (an 800K image there is the 3.5" drive 2, which
+    /// Threadsnake's import reads); it refuses a drive 2 already holding
+    /// a disk; old settings have it off.
     #[test]
     fn the_deck_library_goes_in_drive_2() {
         let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;

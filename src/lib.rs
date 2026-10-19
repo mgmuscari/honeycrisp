@@ -17,6 +17,8 @@ pub mod board;
 pub mod sound;
 pub mod scc;
 pub mod modem;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod relay;
 pub mod iwm;
 pub mod drive35;
 pub mod slot;
