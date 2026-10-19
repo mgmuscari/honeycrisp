@@ -886,7 +886,8 @@ const REVISE: &str = "- do \"revise\": input is your goal restated, sharper or n
 next turn; the user's ORIGINAL GOAL stays shown and is what you answer to.\n";
 
 const RULES: &str = "- do \"done\": input says in a sentence what was achieved. It ends the session for good: only \
-when the goal is fully reached.\n\n\
+when the goal is fully reached. If you made a program, say how the user runs it (e.g. `import NAME` then \
+`NAME.main()`): your words are left on the text screen at the >>> prompt.\n\n\
 A long-running loop holds the machine until it ends: keep loops bounded. The REFERENCE at the end says what \
 Threadsnake and Palimpsest are and aren't.\n\n\
 Rules: one action per turn. Prefer exec and eval to typing keys. Check results in STATE and in what came back \

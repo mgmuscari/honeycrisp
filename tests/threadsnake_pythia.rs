@@ -1674,6 +1674,45 @@ fn kill_stops_a_long_disk_read_within_a_block() {
     kill_resets(&mut r, &audit, 30);
 }
 
+/// KILL lands anywhere in a long 5.25" read, not only where the test
+/// above happens to put it: KeyboardInterrupt comes before the card's
+/// own reset (KILL_RESET_TICKS, 15 frames) at every phase of the disk.
+/// A block is a seek and up to a revolution's search per sector (12
+/// frames and more), so polls only between sectors left some phases
+/// to the reset (a KILL 292 frames in on main, 300 with a line more in
+/// serve()'s loop). Swept over 18 frames: a block's cadence and more.
+#[test]
+fn kill_stops_a_long_disk_read_before_the_cards_reset_at_any_phase() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..30_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
+    let mut late = vec![];
+    for w in 290..308 {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = Script { out: [exec("k = 1"), exec("t = open('big.txt').read()")].into_iter().map(Event::Propose).collect(),
+            answer: vec![], seen };
+        let card = Pythia::with_backend(4, Box::new(script));
+        let audit = card.audit();
+        r.m.sys.insert_card(4, Box::new(card));
+        r.type_line("pythia().serve()");
+        run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+        r.frames(w);
+        assert!(r.m.sys.iwm.motor_on(), "mid-read at {w}");
+        r.m.sys.write(0x00_C0C9, KILL_KEY);
+        let mut n = 0;
+        while !screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")) && n < 30 {
+            r.m.run_frame();
+            n += 1;
+        }
+        if n >= 30 || audit.entries().contains(&AuditEntry::KillReset) {
+            late.push((w, n));
+        }
+    }
+    assert!(late.is_empty(), "the card's reset first (KILL at frame, frames waited): {late:?}");
+}
+
 /// T7a U5: KILL during an agent's long read from the 3.5" stops it within
 /// a block, as T6a's 5.25" read does: KeyboardInterrupt, the drive's
 /// motor and the IWM's enable off, nothing written, and the card resets
@@ -2293,4 +2332,43 @@ fn an_agent_looks_around_and_saves_a_program_it_wrote() {
     assert!(check(&now).ok());
     let v = Volume::new(&now);
     assert_eq!(v.read(&v.lookup("mine.py").unwrap()), b"def twice(n):\r    return n * 2\r");
+}
+
+/// Maddy, 2026-10-18: a session that ended in super hi-res left her
+/// looking at graphics, not the prompt or how to run what the agent made.
+/// Whatever mode the agent left, its hand-back is on the text screen: the
+/// final words, then >>>.
+#[test]
+fn an_agent_hands_back_on_the_text_screen() {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(exec("import iigs\niigs.shr(320)\niigs.fill(0, 0, 319, 199, 3)")),
+        Event::Tokens { text: b"Made it. Run it: import art".to_vec(), last: true }].into_iter().collect(),
+        answer: b"".to_vec(), seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.type_line("pythia().agent('draw')");
+    run_until(&mut r, 20000, |r| screen(&r.m).iter().any(|l| l.contains("Run it: import art")));
+    r.frames(30);
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "super hi-res is off");
+    assert!(r.m.sys.video.text, "the text screen is showing");
+    let s = screen(&r.m);
+    let at = s.iter().position(|l| l.contains("Run it: import art")).unwrap();
+    assert!(s[at + 1..].iter().any(|l| l.starts_with(">>>")), "{}", s.join("\n"));
+}
+
+/// The same through serve(), the driver the desktop's and the page's
+/// Palimpsest sessions run.
+#[test]
+fn a_served_session_hands_back_on_the_text_screen() {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(exec("import iigs\niigs.shr(320)")),
+        Event::Tokens { text: b"Run it: import art".to_vec(), last: true }].into_iter().collect(),
+        answer: b"".to_vec(), seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 20000, |r| screen(&r.m).iter().any(|l| l.contains("Run it: import art")));
+    r.frames(30);
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0, "super hi-res is off");
+    assert!(r.m.sys.video.text, "the text screen is showing");
 }

@@ -547,7 +547,11 @@ rh_keep:
 ; search. Interrupts are masked throughout, here as everywhere in
 ; Threadsnake (palimpsest.s reset; its native IRQ vector is the BRK
 ; path): KILL and Ctrl-C are polled (vm_poll), and prodos.s polls before
-; each block, so one block's time is how long a stop waits. The budget
+; each block and at each PD_BUSY: a read is back after each sector, each
+; seek and every PD_FYIELD address fields, so a stop waits a seek or a
+; quarter revolution, well inside the card's 0.25 s reset (a block is a
+; seek and up to a revolution per sector: polled only between sectors,
+; some KILLs met the reset first). The budget
 ; is RWTS's patience (#23: worn real disks), and Ctrl-C between blocks
 ; makes it cheap. Its worst case: two recals and seeks, and PD_FIELDS
 ; address fields (15 revolutions, 3 s). Measured: open() on a disk whose
@@ -605,6 +609,9 @@ pd_hok   = $6A1D            ; PD_ON: pd_ht has been proven since boot (an
                             ; ts_init clears it (U11c)
 PD_TRIES = 16               ; (bad checksums, the block's: RWTS's patience)
 PD_FIELDS = 240             ; (15 revolutions' worth: the block's)
+PD_FYIELD = 4               ; a read's address fields between polls (a
+                            ; quarter revolution, 3 frames)
+        .assert (PD_FYIELD & (PD_FYIELD - 1)) = 0 && PD_FIELDS % PD_FYIELD = 0, "PD_FYIELD: a power of two"
 PD_RECALS = 2               ; (wrong tracks found again, the block's)
 PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
                             ; (its timer's second, and half again)
@@ -837,7 +844,17 @@ pd_sector:
         lda #PD_BUSY
         sec
         rts
-@known: jsr pd_seek
+@known: lda pd_ht               ; (where it was: a read that moved the head
+        pha                     ; goes back for KILL and Ctrl-C after the
+        jsr pd_seek             ; seek, before the search)
+        pla
+        cmp pd_ht
+        beq @try
+        lda pd_wr
+        bne @try
+        lda #PD_BUSY
+        sec
+        rts
 @try:   jsr pd_addr
         bcc @addr
         lda pd_hok              ; no address field: no disk, or a head
@@ -861,8 +878,9 @@ pd_sector:
         beq @trk
         lda pd_rc
         cmp #PD_RECALS
-        bcs @io
-        inc pd_rc
+        bcc @again
+        jmp @io
+@again: inc pd_rc
         lda #$FF
         sta pd_ht
         bra @seek
@@ -870,8 +888,15 @@ pd_sector:
         cmp pd_want
         beq @hit
 @nxt:   dec pd_fld              ; (a sector that never comes: bounded)
+        beq @io
+        lda pd_wr               ; a read: back every PD_FYIELD fields for
+        bne @try                ; KILL and Ctrl-C (a revolution's search
+        lda pd_fld              ; is 12 frames, the card's reset 15), the
+        and #PD_FYIELD-1        ; budgets kept (pd_res)
         bne @try
-        bra @io
+        lda #PD_BUSY
+        sec
+        rts
 @hit:   lda pd_wr               ; a write (wrblk): this field's data field
         beq @rd                 ; written (T7b U6)
         jsr pd_wdat
