@@ -824,7 +824,7 @@ under one of these lines. CPython calls the dunder in every case.
 - (NOPL argument truth) The truth of a keyword argument that is an
   instance whose class has `__bool__` or `__len__` (`zip()`'s `strict=`,
   `str.splitlines()`'s `keepends`, `iigs.shr()`'s `clear`, `iigs.play()`'s
-  `loop`): the SystemError, loud rather than a
+  `loop`, `iigs.events()`'s `on`): the SystemError, loud rather than a
   wrong answer. (A sort's `reverse=` runs in bytecode, U13.)
 - (NOPL result truth) A dunder's answer taken as a truth, when it is such
   an instance: `__contains__`'s for `in`, `__eq__`'s for a `!=` made

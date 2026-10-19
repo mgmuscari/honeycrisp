@@ -1,7 +1,7 @@
-# Honeycrisp disk library (web), served from Cloudflare R2
+# Honeycrisp disk library (web), packed here, served by the website
 
 **Status:** DRAFT · **Weight:** design (a public manifest format; a
-publish path with credentials) · **Companion:** `deck-library.md` (deck's
+pack script; serving and uploads belong to the website session) · **Companion:** `deck-library.md` (deck's
 disk is the first library entry).
 
 ## Situation
@@ -13,6 +13,8 @@ retrocomputer. Her calls:
 - **The bucket:** the website session owns Cloudflare and R2, so its
   details come from there.
 - **Publishing:** only Maddy, by script; nothing uploads from the page.
+  Honeycrisp packs a disk and its list; the website session uploads and
+  serves them (her call, 2026-10-19).
 - **Platforms:** web only for now; the desktop launcher later.
 
 ## Proposal
@@ -29,31 +31,77 @@ retrocomputer. Her calls:
   - `file` is relative to the manifest.
   - Versions are immutable: a new version is a new file, and the manifest
     points at the latest.
-- **The page:** a Disk Library window (Special ▸ Disk Library…):
+  - **Evolution:** fields the format doesn't name are ignored; the format
+    goes up only for a breaking change; an unknown format refuses the
+    whole list, naming it. An unknown `kind`, or a `needs` not met or not
+    understood, still lists the disk, disabled, with the reason, and the
+    client refuses to fetch it whoever asks.
+- **The page:** a Disk Library window (File ▸ Disk Library…; the page has
+  no Special menu, lead #L1.2):
   - lists the disks (name, kind, version, description, size); Insert puts
     one in drive 1 or 2;
-  - a download is verified against `sha256` before use (a mismatch is
-    refused and shown), then cached in IndexedDB by `sha256`, so it works
-    offline;
-  - the library URL is a setting with Maddy's library as the default (no
-    secrets in it);
+  - a download (or a cached copy, re-hashed on every read) is verified
+    against `bytes` and `sha256` before use (a mismatch is refused and
+    shown), then cached by `sha256` in IndexedDB, so it works offline;
+  - the cache is the library's own database, `honeycrisp-library`, not a
+    store in the page's `honeycrisp` one: upgrading that would make an
+    older page's v1 open fail and silently stop remembering ROMs and
+    disks (lead #L5). It is used only when files are remembered
+    (Preferences); otherwise nothing is kept. Forget Remembered Files
+    empties it (cached disks and the last-seen list) with the rest;
+  - the last good list is kept too. Any failure to get a good list (no
+    network, a non-2xx status, a body that isn't JSON such as a captive
+    portal's page, an unknown format, a bad entry) shows the list as last
+    seen, with its date and the reason; with none kept, the failure is
+    the answer;
+  - the library URL is a setting. The default is the website session's
+    library, `https://disks.ontologi.dev/library.json`. A typed URL may be
+    a path on this site or http(s), nothing else;
+  - **the bucket's layout** (settled by the website session): images at
+    `disks/<id>-<version>.po` (immutable), and `library.json` at the root,
+    the only mutable object. An entry's `file` is that relative path,
+    `disks/<id>-<version>.po`; a disk goes into the drive under its last
+    part, `<id>-<version>.po`;
   - nothing is fetched until the window is opened (privacy: no beacon
     on page load).
-- **The publish script,** `scripts/publish-disk.sh <folder|.po> <id> <version>`:
+- **Packing, not publishing** (Maddy, 2026-10-19: Cloudflare ops,
+  meaning serving, uploads and credentials, belong to the website
+  session, not Honeycrisp). `scripts/pack-disk.sh [options] <folder|.po> <id> <version>`:
   1. builds the `.po` with honeycrisp-disk (for a folder);
-  2. runs prodos::check on it;
+  2. checks it with `honeycrisp-disk --check` (prodos::check);
   3. hashes it;
-  4. uploads the image;
-  5. then updates library.json, fetch, edit, upload, as the last step,
-     so a failure never points the manifest at a missing file.
-  - Credentials come from `~/.tokens` (the names the website session
-    uses). The script refuses to run if any would land in the repo.
+  4. plans the new `library.json` with `scripts/library-manifest.mjs`,
+     against `--from FILE|URL` (the list now served), else the staging
+     folder's own list (so packs accumulate), else none. The planner
+     validates with the page's own parser, keeps fields it doesn't know,
+     and refuses a version already listed with other bytes, or an older
+     one;
+  5. writes `<staging>/disks/<id>-<version>.po` and
+     `<staging>/library.json`, the bucket's layout (default
+     `dist/library/`, ignored by git). An image already staged
+     with other bytes is refused, and nothing in the folder changes
+     unless the whole pack succeeds.
+  - The website session uploads the image first, then `library.json`, so
+    the list never names a missing file. Suggested headers: the image
+    `Cache-Control: public, max-age=31536000, immutable`, the list
+    `no-cache`. This account's edge caches a 404 for hours, so nothing
+    should request a disk's URL before its upload.
+  - The script uploads nothing and reads no credentials. As hygiene it
+    refuses to run if the repo holds a `.env` or `.tokens` file.
+  - (An earlier D3 uploaded through wrangler. The verifier's finding that
+    it overwrote a version when its existence check errored is moot: the
+    upload, and its existence check, are no longer here.)
 - **Integrity and safety:**
   - a disk is data: the emulator mounts it, and nothing on it runs
     outside the guest;
-  - the SHA-256 check guards against a tampered or truncated file;
-  - CORS on the bucket allows GET from the site's origin, plus localhost
-    for testing.
+  - the SHA-256 check guards against a truncated or corrupted file and a
+    stale edge cache. It is not a signature: the manifest is unsigned and
+    is served beside the disks, which is enough for guest data;
+  - disks.ontologi.dev is another origin from the page: its CORS allows
+    GET and HEAD from esoterica.ontologi.social and localhost:8765 (as
+    Termavision's does). The e2e's stand-in is another origin too, with
+    CORS for the page's; Chrome blocks the real host there, so no test
+    reaches it.
 
 ## Verification
 
@@ -61,11 +109,12 @@ retrocomputer. Her calls:
 - **The sha256 check:** a refusal on a mismatch; a cache hit with no
   network.
 - **Web end to end:** headless Chrome, muted, against a local static
-  server standing in for R2 (a manifest plus two disks): open the window,
-  insert, boot, `os.listdir('/')` shows the disk's files, reload, served
-  from the cache.
-- **The publish script, dry run:** it builds, checks and hashes, and
-  prints the planned uploads without credentials.
+  server standing in for the website (a manifest plus two disks): open
+  the window, insert, boot, `os.listdir('/')` shows the disk's files,
+  reload, served from the cache.
+- **Packing:** it builds, checks and hashes, stages the image and the
+  list, refuses other bytes for a listed version and an older version,
+  and leaves the repo as it was.
 
 ## Units
 
@@ -73,5 +122,5 @@ retrocomputer. Her calls:
    cache), with tests.
 2. **D2:** the Disk Library window, insertion, and the e2e with a local
    stand-in server.
-3. **D3:** `publish-disk.sh` (with a dry run), and publishing deck once
-   it exists.
+3. **D3:** `pack-disk.sh`, and packing deck once it exists. The website
+   session uploads.
