@@ -2402,6 +2402,39 @@ mod tests {
         }
     }
 
+    /// The window manager's text (lead, 2026-10-19): every x mod 4, both
+    /// modes, fonts of 8, 12 and 16 rows, opaque and transparent, byte for
+    /// byte as the pixel model (the byte-wise path's own pin), whole cells
+    /// on the screen (the fast runs) and over its edges.
+    #[test]
+    fn iigs_text_at_any_x_and_height_matches_the_model() {
+        let f8 = font8();
+        let f12: Vec<u8> = (0..95 * 12).map(|i| (i * 37 + i / 12 * 11 + 5) as u8).collect();
+        let f16: Vec<u8> = (0..95 * 16).map(|i| (i * 91 + i / 16 * 7 + 3) as u8).collect();
+        let list = |f: &[u8]| f.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
+        for torture in [false, true] {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            if torture { r.torture(); }
+            let b = if torture { 12_000 } else { 600 };
+            r.load_program(&format!("import iigs\nf12 = bytearray([{}])\nf16 = bytearray([{}])\n", list(&f12), list(&f16))).unwrap();
+            assert_eq!(r.exec("run()", 20 * b).unwrap().text, "");
+            for mode in [320, 640] {
+                assert_eq!(r.exec(&format!("iigs.shr({mode})"), b).unwrap().text, "");
+                let (fg, bg) = if mode == 320 { (13u8, 4u8) } else { (2, 1) };
+                for (font, name) in [(&f8, "None"), (&f12, "f12"), (&f16, "f16")] {
+                    let xs: &[i32] = if torture { &[41, 302] } else { &[40, 41, 42, 43, -3, mode as i32 - 13] };
+                    for &x in xs {
+                        for opaque in [false, true] {
+                            let (rest, bgv) = if opaque { (format!(", {fg}, {bg}, {name}"), Some(bg)) } else { (format!(", {fg}, font={name}"), None) };
+                            text_case(&mut r, x, 30, b"Win 1!\n~menu", &rest, fg, bgv, font, b);
+                        }
+                    }
+                }
+                text_case(&mut r, 7, 190, b"low", ", 1, 0, f16", 1, Some(0), &f16, b);
+            }
+        }
+    }
+
     /// text_at's refusals: its arguments' types and ranges, the colours on
     /// a 640 line; nothing drawn.
     #[test]
@@ -2514,7 +2547,6 @@ mod tests {
     /// and 320 (40 drawn, the rest clipped), transparent and opaque.
     #[test]
     fn iigs_text_at_costs_about_a_frame() {
-        let (entry, end) = (sym("tx_text"), sym("tx_end"));
         let line = "W".repeat(80);
         let mut bad = Vec::new();
         for (mode, call, most) in [
@@ -2522,21 +2554,68 @@ mod tests {
             (640, format!("iigs.text_at(0, 0, '{line}', 1, 2)"), 40_000),
             (320, format!("iigs.text_at(0, 0, '{line}', 1)"), 40_000),
             (320, format!("iigs.text_at(0, 0, '{line}', 1, 2)"), 40_000),
-            (320, format!("iigs.text_at(1, 0, '{}', 1, 2)", "W".repeat(40)), u64::MAX),
         ] {
-            let mut r = crate::threadsnake::Repl::boot().unwrap();
-            assert_eq!(r.exec(&format!("import iigs; iigs.shr({mode})"), 600).unwrap().text, "");
-            let (mut c0, mut c) = (None, None);
-            r.exec_hook(&call, 600, crate::threadsnake::EVERY, &mut |m| {
-                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
-                if pc == entry { c0 = Some(m.cpu.cycles); }
-                if pc == end && c.is_none() { c = Some(m.cpu.cycles - c0.unwrap()); }
-            }).unwrap();
-            let c = c.expect("tx_end reached");
+            let c = text_at_cycles(mode, &call);
             eprintln!("{mode}: {call:.40}...: {c} cycles");
             if c > most { bad.push(format!("{call}: {c} cycles, over {most}")); }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The window manager's cases (lead, 2026-10-19): text at any x, and
+    /// fonts of any height, cost at most about twice the whole-byte 8-row
+    /// path's per row: 40 'W's at x = 1 (320) and x = 1-3 (640) against
+    /// x = 0; 12- and 16-row fonts (every row lit) at x = 0 and 1 against
+    /// the 8-row font's cost scaled by h / 8. Opaque and transparent.
+    /// Measured (2026-10-19): transparent 1.4-1.7x (640 at x = 3, every
+    /// row's last 3 pixels lit: 2.15x); opaque 320 at an odd x 2.2x, its
+    /// first and last bytes shared with what's beside the cell; opaque 640
+    /// off a whole byte 2.7x, against an unrolled path of one store a row.
+    /// The bounds (tenths): 2.2 transparent, 2.3 opaque 320, 2.9 opaque
+    /// 640 off a byte; 2 for any height at a whole byte.
+    #[test]
+    fn iigs_text_at_any_x_and_height_cost_about_twice_the_fast_path() {
+        let w = "W".repeat(40);
+        let mut bad = Vec::new();
+        for (mode, xs) in [(320, &[1][..]), (640, &[1, 2, 3][..])] {
+            for bg in ["", ", 2"] {
+                let k = if bg.is_empty() { 22 } else if mode == 320 { 23 } else { 29 };
+                let base = text_at_cycles(mode, &format!("x = iigs.text_at(0, 0, '{w}', 1{bg})"));
+                eprintln!("{mode} bg '{bg}': x = 0: {base} cycles");
+                for &x in xs {
+                    let c = text_at_cycles(mode, &format!("x = iigs.text_at({x}, 0, '{w}', 1{bg})"));
+                    eprintln!("{mode} bg '{bg}': x = {x}: {c} cycles, {:.2}x", c as f64 / base as f64);
+                    if c * 10 > k * base { bad.push(format!("{mode}, x = {x}, bg '{bg}': {c} cycles, over {k}/10 x {base}")); }
+                }
+                for h in [12u64, 16] {
+                    for x in [0, 1] {
+                        let call = format!("f = bytearray([0x7E]) * {}; x = iigs.text_at({x}, 0, '{w}', 1{bg}, font=f)", 95 * h);
+                        let c = text_at_cycles(mode, &call);
+                        let most = if x == 0 { 20 } else { k } * base * h / 80;
+                        eprintln!("{mode} bg '{bg}': {h} rows, x = {x}: {c} cycles, {:.2}x the 8-row path scaled", c as f64 * 8.0 / (base * h) as f64);
+                        if c > most { bad.push(format!("{mode}, {h} rows, x = {x}, bg '{bg}': {c} cycles, over {most}")); }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// text_at's own cycles for `call` (a line at the prompt) on a fresh
+    /// machine in `mode`: from its entry to tx_end.
+    fn text_at_cycles(mode: u32, call: &str) -> u64 {
+        let (entry, end) = (sym("tx_text"), sym("tx_end"));
+        {
+            let mut r = crate::threadsnake::Repl::boot().unwrap();
+            assert_eq!(r.exec(&format!("import iigs; iigs.shr({mode})"), 600).unwrap().text, "");
+            let (mut c0, mut c) = (None, None);
+            let o = r.exec_hook(call, 600, crate::threadsnake::EVERY, &mut |m| {
+                let pc = (m.cpu.pbr as u32) << 16 | m.cpu.pc as u32;
+                if pc == entry { c0 = Some(m.cpu.cycles); }
+                if pc == end && c.is_none() { c = Some(m.cpu.cycles - c0.unwrap()); }
+            }).unwrap();
+            c.unwrap_or_else(|| panic!("{call}: tx_end not reached: {:?}", o.text))
+        }
     }
 
     /// Graphics U7: the acceptance demo, examples/sprites.py (8 balls by
@@ -3440,11 +3519,13 @@ pea0:   php
             // a long string clipped away; a full grab and a mostly-off one
             ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25", "x = iigs.text_at(0, 0, s, 1, 2)", "tx_text", 400),
             ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25", "x = iigs.text_at(0, 0, s, 1)", "tx_text", 400),
-            ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25", "x = iigs.text_at(1, 0, s, 1, 2)", "tx_text", 1500),
+            ("iigs.shr(320); s = ('W' * 40 + '\\n') * 25", "x = iigs.text_at(1, 0, s, 1, 2)", "tx_text", 400),
             ("iigs.shr(640); s = ('W' * 80 + '\\n') * 25", "x = iigs.text_at(0, 0, s, 1, 2)", "tx_text", 400),
-            ("iigs.shr(640); s = ('W' * 80 + '\\n') * 25", "x = iigs.text_at(3, 0, s, 1)", "tx_text", 2000),
+            ("iigs.shr(640); s = ('W' * 80 + '\\n') * 25", "x = iigs.text_at(3, 0, s, 1)", "tx_text", 700),
             ("iigs.shr(320); s = 'W' * 20000", "x = iigs.text_at(0, 0, s)", "tx_text", 400),
             ("iigs.shr(320); f = bytearray(95 * 40)", "x = iigs.text_at(0, 0, 'W' * 40, 1, 2, f)", "tx_text", 400),
+            ("iigs.shr(320); f = bytearray([0x7E]) * (95 * 32); s = ('W' * 40 + '\\n') * 6", "x = iigs.text_at(1, 0, s, 1, 2, f)", "tx_text", 400),
+            ("iigs.shr(640); f = bytearray([0x7E]) * (95 * 16); s = ('W' * 80 + '\\n') * 12", "x = iigs.text_at(3, 0, s, 1, 2, f)", "tx_text", 700),
             ("iigs.shr(320)", "g = iigs.grab(0, 0, 320, 200)", "gb_grab", 100),
             ("iigs.shr(640)", "g = iigs.grab(-320, -100, 1280, 160)", "gb_grab", 400),
         ] {

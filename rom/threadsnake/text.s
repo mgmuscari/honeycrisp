@@ -16,15 +16,18 @@
 ; returns x after the last character: x as given, plus 8 a character
 ; since the last newline.
 ;
-; Two paths. A whole-byte x (even on 320, a multiple of 4 on 640) with
-; an 8-row font, the cell wholly on the screen, is the fast one: per
-; row, the font byte indexes a table of its pixels' screen bytes as a
-; mask, M (tx_t3, tx_t6): opaque, bg ^ ((fg ^ bg) & M); transparent,
-; scr ^ ((scr ^ fg) & M); the 8 rows unrolled (TX_O3 and the rest).
-; Anything else (an odd x, a cell over an edge, another height) goes a
-; byte at a time (tx_slow): the mask shifted into the cell's bytes (mp),
-; each byte clipped by its column, and an opaque cell's own mask (tx_cm)
-; keeping what's beside it in a shared byte.
+; Three paths. Cells wholly on the screen, on a line wholly on it, go in
+; runs (tx_run) while the font is at most 32 rows: per row, the font byte
+; indexes a table of its pixels' screen bytes as a mask, M (tx_t3,
+; tx_t6): opaque, bg ^ ((fg ^ bg) & M); transparent, scr ^ ((scr ^ fg)
+; & M). A whole-byte x (even on 320, a multiple of 4 on 640) with 8 rows
+; has the 8 rows unrolled (TX_O3 and the rest); any other x or height a
+; row loop a cell (tx_rows: off a whole byte, the row b >> s is the
+; first bytes' mask and its low s bits the last byte's, that byte and the
+; first shared with what's beside the cell). Anything else (a cell over an
+; edge, a taller font) goes a byte at a time (tx_slow): the mask shifted
+; into the cell's bytes (mp), each byte clipped by its column, an opaque
+; cell's own mask (tx_cm) keeping what's beside it in a shared byte.
 ;
 ; grab(x, y, w, h): a new bytearray of the box's SHR bytes, packed as
 ; blit takes them (x and w whole bytes on line y's mode, as blit's
@@ -34,8 +37,9 @@
 ;
 ; The frame clock: a sync at entry (FRAME_ENTER), then a sample
 ; (ig_gtick_l) after about TX_TICK units of work: a character 1, a fast
-; row 1, a byte-wise one 12; a run of fast cells every TX_FT of them; a
-; line skipped every 128 characters; for grab a byte 1 (GB_TICK).
+; row 1, a byte-wise one 12; an unrolled run every TX_FT cells, a row
+; loop's every TX_FR rows; a line skipped every 128 characters; for grab
+; a byte 1 (GB_TICK).
 ; Bank $FD, runtime (rom.rs the_compile_never_polls); $FE keeps the
 ; THUNKs and text_at's keyword list (modules.s ig_kwtext).
 ; =====================================================================
@@ -53,7 +57,7 @@ tx_h       = tx_y0 + 2      ; a glyph's rows
 tx_m6      = tx_h + 2       ; 0: 320, 1: 640 (line y's mode)
 tx_wd      = tx_m6 + 2      ; the line's pixels, 320 or 640
 tx_op      = tx_wd + 2      ; nonzero: opaque (bg given)
-tx_fast    = tx_op + 2      ; nonzero: whole bytes and 8 rows (the fast path)
+tx_fast    = tx_op + 2      ; nonzero: runs of whole cells (h <= 32)
 tx_sh      = tx_fast + 2    ; the bits the pen is into its first byte
 tx_nb      = tx_sh + 2      ; the bytes a cell's row covers
 tx_n       = tx_nb + 2      ; s's length
@@ -73,7 +77,10 @@ gb_bw      = gb_y + 2       ; its bytes a row,
 gb_h       = gb_bw + 2      ; its rows,
 gb_lo      = gb_h + 2       ; a row's bytes on the screen: from,
 gb_hi      = gb_lo + 2      ; and to
-TX_END     = gb_hi + 2
+tx_un      = gb_hi + 2      ; nonzero: whole bytes and 8 rows (the unrolled runs)
+tx_sc      = tx_un + 2      ; the pixels the pen is into its first byte
+tx_hs      = tx_sc + 2      ; 160 * h: a cell's rows, in bytes
+TX_END     = tx_hs + 2
         .assert BL_END <= tx_av && TX_END <= fe_tab, "text_at's state, after blit's and before fill's ends"
 TX_TICK    = 100            ; units of work between samples (a unit is
                             ; ~60 cycles to the slow side: a sample every
@@ -98,7 +105,11 @@ tx_jlo     = m1+2           ; and from
 tx_fx      = m0             ; tx_run: the cell's first byte, from $E1:2000
 tx_fn      = m1             ; s's length
 tx_fc      = m1+2           ; the cells left wholly on the screen
-tx_ft      = mp             ; the cells till the next sample
+tx_ft      = mp             ; the cells (rows, in tx_rows' runs) till the next sample
+tx_xe      = m0+2           ; tx_rows: the cell's last row's first byte + 160
+tx_hq      = t3+2           ; h (tx_draw on)
+tx_f4      = mp+6           ; fg's high nibble ($00F0), a 320 odd cell's last byte
+; mp+2, mp+4: a row's scratch
 
 ; text_at(x, y, s, fg=15, bg=None, font=None).
 ; Entry A16 I16 (bi_args, bi_argc), DBR = $FD; exit A16 I16, r0 an int.
@@ -453,15 +464,47 @@ tx_draw:
         inx
 @nb:    txa
         sta f:tx_nb
-        lda f:tx_sh             ; fast: whole bytes, 8 rows
-        bne @slow
-        lda f:tx_h
-        cmp #8
-        bne @slow
+        lda f:tx_m6             ; the pixels into it: its bits / 4 on
+        tax                     ; 320, / 2 on 640
+        lda f:tx_sh
+        lsr a
+        cpx #0
+        bne @sc
+        lsr a
+@sc:    sta f:tx_sc
+        lda f:tx_h              ; h, 160 * h
+        sta tx_hq
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        pha
+        asl a
+        asl a
+        clc
+        adc 1,s
+        sta f:tx_hs
+        pla
+        lda tx_fq
+        and #$00F0
+        sta tx_f4
+        lda #0                  ; runs: up to 32 rows (unrolled: whole
+        sta f:tx_un             ; bytes and 8)
+        sta f:tx_fast
+        lda tx_hq
+        cmp #33
+        bcs @fst
         lda #1
-        bra @fst
-@slow:  lda #0
-@fst:   sta f:tx_fast
+        sta f:tx_fast
+        lda f:tx_sh
+        bne @fst
+        lda tx_hq
+        cmp #8
+        bne @fst
+        lda #1
+        sta f:tx_un
+@fst:
         lda f:tx_m6             ; an opaque cell's mask: its bytes' bits,
         tax                     ; shifted as the pen is
         lda #$FFFF
@@ -478,8 +521,6 @@ tx_draw:
         sta f:tx_cm+2
         lda mp+4
         sta f:tx_cm+4
-        lda #$00E1              ; (tx_row's bank)
-        sta tx_row+2
         jsr tx_line
 @next:  lda tx_i
         cmp f:tx_n
@@ -852,7 +893,26 @@ tx_run:
         sec
         sbc #$2000
         sta tx_fx
-        txa                     ; the mode's and kind's loop
+        lda f:tx_un             ; any x, any height: tx_rows' runs
+        bne @un
+        lda #TX_FR
+        sta tx_ft
+        txa                     ; X: (mode * 4 + s) * 4 + opaque * 2
+        asl a
+        asl a
+        ora f:tx_sc
+        asl a
+        ora f:tx_op
+        asl a
+        tax
+        jsr tx_rowsj
+        lda #TX_FR              ; the work since the last sample: 2 a row
+        sec
+        sbc tx_ft
+        asl a
+        sta f:tx_k
+        bra @cnt
+@un:    txa                     ; the mode's and kind's loop
         bne @n6
         lda f:tx_op
         bne @o3
@@ -875,7 +935,7 @@ tx_run:
         clc
         adc m1
         sta f:tx_k
-        pla                     ; how many: the pen 8 each, tx_col too
+@cnt:   pla                     ; how many: the pen 8 each, tx_col too
         eor #$FFFF
         sec
         adc tx_i
@@ -948,6 +1008,324 @@ tx_o6l: TX_HEAD tx_o6x
         TX_O6 7
         TX_TAIL 2, tx_o6l
 
+
+; ---- runs at any x, any height (h <= 32): a row loop a cell -----------
+
+TX_FR      = 24             ; rows between samples (~130 cycles a row:
+                            ; with a cell's 32 more, under 7,500)
+
+; tx_rows' entry X (tx_run's): its routine.
+tx_rowsj:
+        jmp (tx_rt,x)
+tx_rt:  .word tx_t3a, tx_o3a, tx_t3b, tx_o3b, tx_t3a, tx_o3a, tx_t3a, tx_o3a
+        .word tx_t6a, tx_o6a, tx_t61, tx_o61, tx_t62, tx_o62, tx_t63, tx_o63
+
+; A = glyph A's offset in the font: A * h (h <= 32).
+; Entry A16 I16; exit A16 I16. X clobbered.
+tx_gmul:
+        ldx tx_hq
+        cpx #8
+        bne @mul
+        asl a
+        asl a
+        asl a
+        rts
+@mul:   sta mp+2                ; A, shifted up; h, down
+        stx mp+4
+        lda #0
+@m:     lsr mp+4
+        bcc @z
+        clc
+        adc mp+2
+@z:     asl mp+2
+        ldx mp+4
+        bne @m
+        rts
+
+; A run's head (tx_rows): the character at tx_i, while there is one, it
+; is ' '..'~' and a cell of the run is left; its glyph into tx_gp, X its
+; first byte, tx_xe past its last row. `out`: the run's end.
+.macro TX_HEADH out
+        ldy tx_i
+        cpy tx_fn
+        bcs out
+        lda [tx_sp],y
+        and #$00FF
+        sec
+        sbc #32
+        cmp #95
+        bcs out
+        dec tx_fc
+        bmi out
+        jsr tx_gmul
+        clc
+        adc tx_fp
+        sta tx_gp
+        lda tx_fx
+        tax
+        clc
+        adc f:tx_hs
+        sta tx_xe
+.endmacro
+; ...a row's end: the next, to the cell's last (`top`: the row loop)...
+.macro TX_REND top
+        txa
+        clc
+        adc #160
+        tax
+        cpx tx_xe
+        bcc top
+.endmacro
+; ...and the cell's: the next (`step` bytes on), a sample after TX_FR rows.
+.macro TX_TAILH step, top
+        lda tx_fx
+        clc
+        adc #step
+        sta tx_fx
+        inc tx_i
+        lda tx_ft
+        sec
+        sbc tx_hq
+        sta tx_ft
+        bpl @more
+        jsr tx_rtick
+@more:  jmp top
+.endmacro
+
+; tx_rows' sample: the clock, and TX_FR rows to the next.
+; Entry A16 I16; exit A16 I16. A clobbered.
+tx_rtick:
+        jsr tx_tick
+        lda #TX_FR
+        sta tx_ft
+        rts
+
+; The runs, a routine each: 320 at a whole byte (t3a, o3a) and at an odd x
+; (t3b, o3b: the cell over 5 bytes, its first and last shared); 640 at a
+; whole byte (t6a, o6a) and s pixels in (t61-t63, o61-o63: over 3 bytes).
+; t: transparent, scr ^ ((scr ^ fg) & M), an empty row skipped; o:
+; opaque, bg ^ ((fg ^ bg) & M), a shared byte scr ^ ((scr ^ V) & K) with
+; the cell's own bits K. Entry A16 I16, DBR = $FD (tx_run); exit A16 I16.
+; A, X, Y clobbered.
+tx_t3ax: rts
+tx_t3a: TX_HEADH tx_t3ax
+@r:     lda [tx_gp]
+        inc tx_gp
+        and #$00FF
+        beq @nx
+        asl a
+        asl a
+        tay
+        lda f:$E12000,x
+        sta mp+2
+        eor tx_fq
+        and tx_t3,y
+        eor mp+2
+        sta f:$E12000,x
+        lda f:$E12002,x
+        sta mp+2
+        eor tx_fq
+        and tx_t3+2,y
+        eor mp+2
+        sta f:$E12002,x
+@nx:    TX_REND @r
+        TX_TAILH 4, tx_t3a
+
+tx_o3ax: rts
+tx_o3a: TX_HEADH tx_o3ax
+@r:     lda [tx_gp]
+        inc tx_gp
+        and #$00FF
+        asl a
+        asl a
+        tay
+        lda tx_t3,y
+        and tx_dq
+        eor tx_bq
+        sta f:$E12000,x
+        lda tx_t3+2,y
+        and tx_dq
+        eor tx_bq
+        sta f:$E12002,x
+        TX_REND @r
+        TX_TAILH 4, tx_o3a
+
+; (an odd x: the glyph's row b >> 1 is the first 4 bytes' mask, its bit
+; 0 the last byte's high pixel)
+tx_t3bx: rts
+tx_t3b: TX_HEADH tx_t3bx
+@r:     lda [tx_gp]
+        inc tx_gp
+        and #$00FF
+        beq @nx
+        asl a                   ; mp+4: 2b (bit 1: the last pixel)
+        sta mp+4
+        and #$01FC              ; (b >> 1) * 4
+        tay
+        lda f:$E12000,x
+        sta mp+2
+        eor tx_fq
+        and tx_t3,y
+        eor mp+2
+        sta f:$E12000,x
+        lda f:$E12002,x
+        sta mp+2
+        eor tx_fq
+        and tx_t3+2,y
+        eor mp+2
+        sta f:$E12002,x
+        lda mp+4
+        and #$0002
+        beq @nx
+        lda f:$E12004,x
+        and #$FF0F
+        ora tx_f4
+        sta f:$E12004,x
+@nx:    TX_REND @r
+        TX_TAILH 4, tx_t3b
+
+tx_o3bx: rts
+tx_o3b: TX_HEADH tx_o3bx
+@r:     lda [tx_gp]
+        inc tx_gp
+        and #$00FF
+        asl a
+        sta mp+4
+        and #$01FC
+        tay
+        lda tx_t3,y             ; byte 0 shared (its low pixel the cell's)
+        and tx_dq
+        eor tx_bq
+        eor f:$E12000,x
+        and #$FF0F
+        eor f:$E12000,x
+        sta f:$E12000,x
+        lda tx_t3+2,y
+        and tx_dq
+        eor tx_bq
+        sta f:$E12002,x
+        lda mp+4                ; byte 4 shared (its high pixel the cell's)
+        and #$0002
+        beq @bg
+        lda tx_fq
+        bra @p7
+@bg:    lda tx_bq
+@p7:    eor f:$E12004,x
+        and #$00F0
+        eor f:$E12004,x
+        sta f:$E12004,x
+        TX_REND @r
+        TX_TAILH 4, tx_o3b
+
+tx_t6ax: rts
+tx_t6a: TX_HEADH tx_t6ax
+@r:     lda [tx_gp]
+        inc tx_gp
+        and #$00FF
+        beq @nx
+        asl a
+        tay
+        lda f:$E12000,x
+        sta mp+2
+        eor tx_fq
+        and tx_t6,y
+        eor mp+2
+        sta f:$E12000,x
+@nx:    TX_REND @r
+        TX_TAILH 2, tx_t6a
+
+tx_o6ax: rts
+tx_o6a: TX_HEADH tx_o6ax
+@r:     lda [tx_gp]
+        inc tx_gp
+        and #$00FF
+        asl a
+        tay
+        lda tx_t6,y
+        and tx_dq
+        eor tx_bq
+        sta f:$E12000,x
+        TX_REND @r
+        TX_TAILH 2, tx_o6a
+
+; 640, s (1-3) pixels into the first byte: b >> s is the first 2 bytes'
+; mask (t6), b's low s bits the third's first pixels (tx_e6). `op` 1:
+; opaque. `ex`: the exit's label, before the routine's.
+.macro TX_R6 name, ex, s, op
+ex:     rts
+name:   TX_HEADH ex
+@r:     lda [tx_gp]
+        inc tx_gp
+        and #$00FF
+  .if op = 0
+        beq @nx
+  .endif
+        sta mp+4
+  .if s >= 2
+        lsr a
+  .endif
+  .if s >= 3
+        lsr a
+  .endif
+        and #$00FE              ; ((b >> s) * 2)
+        tay
+  .if op = 0
+        lda f:$E12000,x
+        sta mp+2
+        eor tx_fq
+        and tx_t6,y
+        eor mp+2
+        sta f:$E12000,x
+  .else
+        lda tx_t6,y
+        and tx_dq
+        eor tx_bq
+        eor f:$E12000,x
+        and #$FF00 | ($FF >> (2 * s))
+        eor f:$E12000,x
+        sta f:$E12000,x
+  .endif
+        lda mp+4                ; the low s bits: tx_e6's index, by 2
+        and #(1 << s) - 1
+  .if op = 0
+        beq @nx
+  .endif
+        asl a
+  .if s <= 2
+        asl a
+  .endif
+  .if s <= 1
+        asl a
+  .endif
+        tay
+  .if op = 0
+        lda f:$E12002,x
+        sta mp+2
+        eor tx_fq
+        and tx_e6,y
+        eor mp+2
+        sta f:$E12002,x
+  .else
+        lda tx_e6,y
+        and tx_dq
+        eor tx_bq
+        eor f:$E12002,x
+        and #($FF << (8 - 2 * s)) & $FF
+        eor f:$E12002,x
+        sta f:$E12002,x
+  .endif
+@nx:    TX_REND @r
+        TX_TAILH 2, name
+.endmacro
+        TX_R6 tx_t61, tx_t61x, 1, 0
+        TX_R6 tx_o61, tx_o61x, 1, 1
+        TX_R6 tx_t62, tx_t62x, 2, 0
+        TX_R6 tx_o62, tx_o62x, 2, 1
+        TX_R6 tx_t63, tx_t63x, 3, 0
+        TX_R6 tx_o63, tx_o63x, 3, 1
+; 3 pixels (bit 2 the leftmost) as a 640 byte's first 3: tx_e6[v]
+tx_e6:  .word $0000, $000C, $0030, $003C, $00C0, $00CC, $00F0, $00FC
+
 ; ---- the byte-wise path: any x, any height, clipped ---------------------
 
 ; The cell at the pen, its rows tx_r0 .. tx_r1 - 1 (those on the screen),
@@ -980,6 +1358,8 @@ tx_slow:
 @hi:    sta tx_jhi
         lda f:tx_rb0
         sta tx_row
+        lda #$00E1              ; (its bank: tx_xe shares the word)
+        sta tx_row+2
         lda f:tx_r0
         sta f:tx_r
 @row:   lda f:tx_r
