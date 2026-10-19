@@ -9,8 +9,8 @@ output and their screens byte for byte: where this model is wrong, that
 comparison says so.
 
 It also puts peek and poke in builtins (the machine's own builtins):
-the screen reads and writes this model; $C000/$C010 are a key queue the
-test feeds with key(); anything else is a plain dict of bytes.
+the screen reads and writes this model; $C000/$C010 are the keyboard's
+one-byte latch, which the test presses with key(); anything else is a plain dict of bytes.
 
 Test hooks (not on the machine; a case that uses them is CPython-only):
 key(c), set_mouse(x, y, down), MEM (the $E1 bank's model, a bytearray
@@ -24,7 +24,6 @@ PIX = 0x2000
 SCB = 0x9D00
 PAL = 0x9E00
 _other = {}
-_keys = []
 _strobe = [0]
 _mouse = [0, 0, False]
 frames = [0]
@@ -378,8 +377,10 @@ def mouse():
 # ---- test hooks (CPython only) ------------------------------------------
 
 def key(c):
-    """Queue a key (an int or a one-character str) for $C000."""
-    _keys.append(ord(c) if isinstance(c, str) else c)
+    """Press a key (an int or a one-character str): $C000 latches it,
+    over any key not yet read, as the machine's one-byte latch does
+    (verifier #8 (deck): no queue, so a burst between reads loses keys)."""
+    _strobe[0] = 0x80 | (ord(c) if isinstance(c, str) else c)
 
 
 def set_mouse(x, y, down=False):
@@ -392,8 +393,6 @@ def _rd(a):
     if 0xE10000 <= a <= 0xE1FFFF:
         return MEM[a - 0xE10000]
     if a == 0xC000:
-        if not _strobe[0] & 0x80 and _keys:
-            _strobe[0] = 0x80 | _keys.pop(0)
         return _strobe[0]
     if a == 0xC010:
         _strobe[0] &= 0x7F
