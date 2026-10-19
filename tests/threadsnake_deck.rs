@@ -522,3 +522,65 @@ fn deck_profile() {
     for (k, t) in v.iter().take(std::env::var("DECK_PROFILE_N").ok().and_then(|n| n.parse().ok()).unwrap_or(30)) { eprintln!("{:8.3} f {:5.1}% {k}", *t as f64 / TICKS_A_FRAME as f64, 100.0 * *t as f64 / total as f64); }
 }
 
+
+/// U5: the widgets (both modes), through the calls the loop makes, the
+/// screen compared with the machine's.
+#[test]
+fn deck_u5_widgets() {
+    let bad = run_cases(|n| n.starts_with("widgets_"));
+    assert!(bad.is_empty(), "{}", bad.join("\n\n"));
+}
+
+/// Frames one `body` costs on the machine, after `setup`: N runs of it
+/// in a loop, the empty loop's subtracted, by the clock (slow-RAM waits
+/// count).
+fn frames_each(setup: &str, body: &str, n: u64) -> f64 {
+    let lp = |b: &str| format!("for i in range({n}):\n    {}", b.replace('\n', "\n    "));
+    let (_, t) = cost_of(setup, &lp(body));
+    let (_, t0) = cost_of(setup, &lp("pass"));
+    (t - t0) as f64 / n as f64 / TICKS_A_FRAME as f64
+}
+
+const WIDGET_APP: &str = "import deck
+from deck.widgets import Label, Button, TextInput
+deck.start(320)
+w = deck.Window('UPLINK', 20, 20, 200, 100)
+log = w.add(Label('idle', 4, 4))
+t = w.add(TextInput(4, 20, 180, on_enter=lambda s: log.set('> ' + s)))
+b = w.add(Button('PING', 4, 40, on_click=lambda: log.set('pong')))
+w.set_focus(t)
+";
+
+/// A press's redraw, the click's (with the label it sets), and a key's
+/// echo, in frames (the machine's clock).
+fn press_click_echo() -> (f64, f64, f64) {
+    let press = frames_each(WIDGET_APP, "b.on_down(1, 1)\nb.on_up(1, 1, False)", 20) / 2.0;
+    let click = frames_each(WIDGET_APP, "b.on_down(1, 1)\nb.on_up(1, 1, True)", 20) / 2.0;
+    // (20 keys into the empty field: each typed at the end, in view)
+    let echo = frames_each(WIDGET_APP, "t.on_key(97, 0)", 20);
+    eprintln!("a press's redraw {press:.2} frames; with the click's label {click:.2}; a key's echo {echo:.2}");
+    (press, click, echo)
+}
+
+/// U5 as it stands, pinned against creeping back (measured 2026-10-18:
+/// a press 2.20 frames, an echo 2.65; the natives alone are 0.3 and 0.2:
+/// the rest is Python, mostly instance attributes, mailbox #17
+/// (deck-impl)).
+#[test]
+fn deck_u5_press_and_echo_are_pinned() {
+    let (press, _, echo) = press_click_echo();
+    assert!(press <= 2.5, "a press: {press:.2} frames");
+    assert!(echo <= 3.0, "an echo: {echo:.2} frames");
+}
+
+/// The design's targets: a button press redraws only the button inside
+/// one frame; a key typed into a TextInput echoes inside one frame. Not
+/// met: an instance attribute costs ~2.2K cycles plus ~230 a letter of
+/// its name, hashed at every access (mailbox #17 (deck-impl)).
+#[test]
+#[ignore = "needs cheaper attribute access in the VM (mailbox #17 (deck-impl))"]
+fn deck_u5_press_and_echo_inside_a_frame() {
+    let (press, _, echo) = press_click_echo();
+    assert!(press <= 1.0, "a press: {press:.2} frames");
+    assert!(echo <= 1.0, "an echo: {echo:.2} frames");
+}

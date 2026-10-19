@@ -319,7 +319,8 @@ def text(x, y, s, fg, bg=None, font=None, layer=None):
     if '\n' in s:
         w, h = text_size(s, font)
     else:
-        w, h = 8 * len(s), 8 if font is None else len(font) // 95
+        w = len(s) << 3
+        h = 8 if font is None else len(font) // 95
     cu = _cur
     if cu[0] and cu[1] < x + w and x < cu[1] + cu[3] and cu[2] < y + h and y < cu[2] + cu[4]:
         _hide[0]()
