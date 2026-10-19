@@ -379,9 +379,9 @@ fn idle_share_with(extra: &str) -> f64 {
 }
 
 /// U4's target (the design's): a settled idle deck loop costs at most 10%
-/// of a frame. Met with iigs.wait (main 2bb0847): after IDLE_AFTER quiet
-/// frames deck sleeps IDLE_WAIT frames at a time, an event waking it at
-/// once (stepping every frame it was 29.7%).
+/// of a frame. Met with iigs.wait: deck sleeps up to IDLE_WAIT frames or
+/// to the next timer, an event or a pointer move waking it at once
+/// (measured 1.3%; stepping every frame it was 29.7%).
 #[test]
 fn deck_u4_idle_loop_costs_at_most_a_tenth_of_a_frame() {
     let share = idle_share();
@@ -393,20 +393,11 @@ fn idle_with_a_clock() -> f64 {
     idle_share_with("from deck.widgets import Label\nl = w.add(Label('0', 4, 4))\nn = [0]\ndef tick():\n    n[0] += 1\n    l.set(str(n[0]))\ndeck.every(60, tick)\n")
 }
 
-/// Idle with a clock as it stands, pinned (the verifier's probe found
-/// 50.6%: a timer's firing restarted the busy spell; now only input
-/// does). Measured 19.4%: the base 9.5% and the clock's own second's
-/// work, a label's redraw and the timer's bookkeeping, ~2 frames of
-/// Python (attribute access).
+/// The lead's target for it: at most 10% with the demo's clock (the
+/// verifier's probe found 50.6%: a timer restarted the busy spell).
+/// Met once wait woke on pointer moves (main 6feb552) and deck could
+/// sleep to the next timer: measured 7.4% (1.3% with no clock).
 #[test]
-fn deck_u4_idle_with_a_clock_is_pinned() {
-    let share = idle_with_a_clock();
-    assert!(share <= 0.21, "idle loop with a clock {:.1}% of a frame", 100.0 * share);
-}
-
-/// The lead's target for it: at most 10% with the demo's clock.
-#[test]
-#[ignore = "the clock's label and timer are ~2 frames of attribute access a second (mailbox #22 (deck-impl))"]
 fn deck_u4_idle_with_a_clock_costs_at_most_a_tenth_of_a_frame() {
     let share = idle_with_a_clock();
     assert!(share <= 0.10, "idle loop with a clock {:.1}% of a frame", 100.0 * share);
@@ -878,4 +869,35 @@ fn deck_run() {
     let Ok(f) = std::env::var("DECK_RUN") else { return };
     let (out, _) = machine(&std::fs::read_to_string(f).unwrap(), &deck_disk(), 20_000).unwrap();
     eprintln!("{out}");
+}
+
+/// The pointer's first move after a quiet spell shows at once: iigs.wait
+/// wakes on a move (main 6feb552), so deck sleeps long and still follows.
+/// Frames from the ADB move to the screen's first change, after 200
+/// quiet frames, three times.
+#[test]
+fn deck_the_pointers_first_move_after_quiet_shows_at_once() {
+    let src = format!("{WIDGET_APP}deck.after(1, lambda: print('ready'))\ndeck.run()\n");
+    let mut r = running(&src);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    for _ in 0..3000 {
+        if String::from_utf8_lossy(&r.m.sys.scc.b.tx[tx0..]).contains("ready") { break; }
+        r.frames(1);
+    }
+    let shr = |r: &Repl| r.m.sys.mem.slow[0x1_2000..0x1_9D00].to_vec();
+    let mut times = Vec::new();
+    for k in 0..3 {
+        r.frames(200);
+        while !r.m.sys.adb.mouse_idle() { r.frames(1); }
+        let before = shr(&r);
+        r.m.sys.adb.mouse_move(if k % 2 == 0 { 6 } else { -6 }, 3, false);
+        let mut n = 0;
+        for f in 1..=30 {
+            r.frames(1);
+            if shr(&r) != before { n = f; break; }
+        }
+        times.push(n);
+    }
+    eprintln!("the pointer's first move after quiet: {times:?} frames");
+    assert!(times.iter().all(|&n| (1..=2).contains(&n)), "{times:?}");
 }

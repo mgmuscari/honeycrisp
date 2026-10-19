@@ -41,8 +41,10 @@ _wait = [hasattr(iigs, 'wait')]
 _events = iigs.events if _native[0] else None
 _sleep = iigs.wait if _wait[0] else None
 _idle = [0]        # frames since anything happened
-IDLE_AFTER = 30    # frames of quiet before the loop sleeps longer
-IDLE_WAIT = 4      # then it sleeps this many frames at a time
+IDLE_AFTER = 0     # frames of quiet before the loop sleeps longer
+IDLE_WAIT = 30     # then it sleeps up to this many frames at a time
+# (iigs.wait wakes on a pointer move as on an event (main 6feb552), so
+# a long sleep still follows the pointer: no busy spell is needed)
 DRAG_POINTER = True  # the pointer shown during a window's drag
 _btn = [False]
 _last = [-1, -1]
@@ -327,10 +329,8 @@ def step():
             _idle[0] = q + 1
             _sleep(1)
             return
-        # quiet: sleep a few frames, or to the next timer, whichever is
-        # sooner; an event still ends it at once, and the pointer's first
-        # move is seen within IDLE_WAIT frames (a Python step costs ~30 %
-        # of a frame; so idle costs about a quarter of that)
+        # quiet: sleep IDLE_WAIT frames, or to the next timer, whichever
+        # is sooner; an event or a pointer move ends it at once
         n = IDLE_WAIT
         if t:
             k = (t[0][0] - _ticks()) & MASK
