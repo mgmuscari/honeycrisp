@@ -1674,6 +1674,45 @@ fn kill_stops_a_long_disk_read_within_a_block() {
     kill_resets(&mut r, &audit, 30);
 }
 
+/// KILL lands anywhere in a long 5.25" read, not only where the test
+/// above happens to put it: KeyboardInterrupt comes before the card's
+/// own reset (KILL_RESET_TICKS, 15 frames) at every phase of the disk.
+/// A block is a seek and up to a revolution's search per sector (12
+/// frames and more), so polls only between sectors left some phases
+/// to the reset (a KILL 292 frames in on main, 300 with a line more in
+/// serve()'s loop). Swept over 18 frames: a block's cadence and more.
+#[test]
+fn kill_stops_a_long_disk_read_before_the_cards_reset_at_any_phase() {
+    use honeycrisp::prodos::{build, Node, BLOCKS_140K};
+    let text: Vec<u8> = (0..30_000).map(|i| if i % 50 == 49 { b'\n' } else { b'a' + (i % 26) as u8 }).collect();
+    let img = build(&[Node::File("big.txt".into(), text)], "LONG", BLOCKS_140K).unwrap();
+    let mut late = vec![];
+    for w in 290..308 {
+        let mut r = Repl::boot().unwrap();
+        r.insert_disk(&img).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = Script { out: [exec("k = 1"), exec("t = open('big.txt').read()")].into_iter().map(Event::Propose).collect(),
+            answer: vec![], seen };
+        let card = Pythia::with_backend(4, Box::new(script));
+        let audit = card.audit();
+        r.m.sys.insert_card(4, Box::new(card));
+        r.type_line("pythia().serve()");
+        run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
+        r.frames(w);
+        assert!(r.m.sys.iwm.motor_on(), "mid-read at {w}");
+        r.m.sys.write(0x00_C0C9, KILL_KEY);
+        let mut n = 0;
+        while !screen(&r.m).iter().any(|l| l.contains("KeyboardInterrupt")) && n < 30 {
+            r.m.run_frame();
+            n += 1;
+        }
+        if n >= 30 || audit.entries().contains(&AuditEntry::KillReset) {
+            late.push((w, n));
+        }
+    }
+    assert!(late.is_empty(), "the card's reset first (KILL at frame, frames waited): {late:?}");
+}
+
 /// T7a U5: KILL during an agent's long read from the 3.5" stops it within
 /// a block, as T6a's 5.25" read does: KeyboardInterrupt, the drive's
 /// motor and the IWM's enable off, nothing written, and the card resets
