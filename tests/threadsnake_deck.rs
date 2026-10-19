@@ -739,3 +739,26 @@ fn deck_the_getting_started_example_runs() {
     assert_eq!(got, want, "the machine");
     assert_eq!(screen_difference(&wscreen, &gscreen), None);
 }
+
+/// docs/deck.md's import note, measured by the program itself in ticks
+/// (frames), deck in 3.5" drive 2 and already imported once: a second
+/// `import deck` (and its widgets) at the prompt is instant (at most the
+/// one frame boundary its ticks may cross);
+/// a program started with run() (which clears the session first) brings
+/// them in again in about 3 seconds (measured 168 frames, against ~3,750
+/// the first time).
+#[test]
+fn deck_a_second_import_is_instant_at_the_prompt() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
+    assert_eq!(r.exec("import deck, iigs; from deck import widgets", 12_000).unwrap().text, "");
+    let o = r.exec("t = iigs.ticks(); import deck; from deck import widgets; print(iigs.ticks() - t)", 600).unwrap();
+    let n: u64 = o.text.trim().parse().unwrap();
+    assert!(n <= 1, "at the prompt: {n} frames");
+    r.load_program("import iigs\nt = iigs.ticks()\nimport deck\nfrom deck import widgets\nprint(iigs.ticks() - t)\n").unwrap();
+    let o = r.exec("run()", 12_000).unwrap();
+    let m: u64 = o.text.trim().parse().unwrap();
+    let n = m;
+    eprintln!("a second import under run(): {n} frames");
+    assert!(n <= 240, "under run(): {n} frames");
+}

@@ -14,7 +14,8 @@ launcher: tick "Deck library in drive 2".
 **2. Be patient once.** `import deck` reads about 60 KB from the
 emulated disk at the real machine's speed: expect **about 47 seconds**
 (about a minute with the widgets; measured) before the first window appears. It's the
-disk, not a hang. Later imports in the same session are instant.
+disk, not a hang. After that, `import deck` again at `>>>` is instant;
+a program you start with `run()` brings it in again in about 3 seconds.
 
 **3. Your first window.** Save this as `hello.py` on your disk (at
 Threadsnake's `>>>`: `save('hello', src)` with src the text), then type
