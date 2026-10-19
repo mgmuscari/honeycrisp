@@ -3263,6 +3263,7 @@ ig_textmode:
         THUNK bi_text_at, tx_text_l     ; (text.s)
         THUNK bi_font, tx_font_l
         THUNK bi_grab, gb_grab_l
+        THUNK bi_events, ev_events_l    ; (events.s)
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l
