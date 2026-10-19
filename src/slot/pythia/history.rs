@@ -4,10 +4,17 @@
 //! part is compacted into a running summary, and only recent steps stay
 //! verbatim.
 
-/// History over this many characters is compacted.
-pub const BUDGET: usize = 4000;
-/// Steps kept verbatim after a compaction.
-pub const KEEP: usize = 10;
+/// History over this many characters is compacted (the high mark)...
+pub const BUDGET: usize = 9000;
+/// ...down to recent steps of at most this many (the low mark), so the
+/// next compaction is several steps away, never the next step (Maddy's
+/// window-manager run, 2026-10-19: ten big steps alone were over a single
+/// mark, and the agent re-summarized, and lost its recent work, every step).
+pub const LOW: usize = 4500;
+/// Steps always kept verbatim, however big.
+pub const KEEP_MIN: usize = 6;
+/// The summary's most characters.
+pub const SUMMARY_MAX: usize = 1800;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
@@ -80,19 +87,28 @@ impl History {
     }
 
     pub fn needs_compaction(&self) -> bool {
-        self.render().len() > BUDGET && self.entries.len() > KEEP
+        self.render().len() > BUDGET && self.entries.len() > KEEP_MIN
     }
 
-    /// Fold all but the last KEEP entries into the summary. `summarize`
-    /// gets the old summary plus the aged-out steps and returns the new
-    /// summary; if it fails, the old steps are dropped with a count.
+    /// Fold the oldest entries into the summary until the recent ones fit
+    /// LOW (keeping at least KEEP_MIN). `summarize` gets the old summary
+    /// plus the aged-out steps and returns the new summary (cut to
+    /// SUMMARY_MAX); if it fails, the old steps are dropped with a count.
     pub async fn compact(&mut self, summarize: impl AsyncFnOnce(&str) -> Result<String, String>) {
-        if self.entries.len() <= KEEP { return; }
-        let old: Vec<Entry> = self.entries.drain(..self.entries.len() - KEEP).collect();
+        let mut keep = 0;
+        let mut size = 0;
+        for e in self.entries.iter().rev() {
+            let n = Self::line(e).len() + 1;
+            if keep >= KEEP_MIN && size + n > LOW { break; }
+            size += n;
+            keep += 1;
+        }
+        if keep >= self.entries.len() { return; }
+        let old: Vec<Entry> = self.entries.drain(..self.entries.len() - keep).collect();
         let steps: u32 = old.iter().map(|e| e.count).sum();
         let text = format!("{}\n{}", self.summary, old.iter().map(Self::line).collect::<Vec<_>>().join("\n"));
         self.summary = match summarize(text.trim()).await {
-            Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+            Ok(s) if !s.trim().is_empty() => s.trim().chars().take(SUMMARY_MAX).collect(),
             _ => format!("{}\n({steps} earlier steps omitted)", self.summary).trim().to_string(),
         };
     }
@@ -226,30 +242,63 @@ mod tests {
     }
 
     #[test]
-    fn over_budget_the_old_part_becomes_a_summary_and_recent_steps_stay() {
+    fn over_the_high_mark_the_old_part_becomes_a_summary_down_to_the_low_mark() {
         let mut h = History::default();
-        for i in 0..60 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
+        for i in 0..120 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
         assert!(h.needs_compaction());
         let mut seen = String::new();
-        block_once(h.compact(async |old: &str| { seen = old.to_string(); Ok("Went north fifty times.".into()) }));
-        assert!(seen.contains("GO 0") && seen.contains("GO 49") && !seen.contains("GO 50"));
+        block_once(h.compact(async |old: &str| { seen = old.to_string(); Ok("Went north a lot.".into()) }));
+        assert!(seen.contains("GO 0"));
         let r = h.render();
-        assert!(r.starts_with("Story so far (summary of earlier steps):\n  Went north fifty times."), "{r}");
-        assert!(r.contains("GO 50") && r.contains("GO 59") && !r.contains("GO 49"));
+        assert!(r.starts_with("Story so far (summary of earlier steps):\n  Went north a lot."), "{r}");
+        assert!(r.contains("GO 119"), "the latest steps stay verbatim");
+        let kept = r.split("Recent steps:\n").nth(1).unwrap();
+        assert!(kept.len() <= LOW && kept.lines().count() >= KEEP_MIN, "{}", kept.len());
         assert!(!h.needs_compaction());
         // The next compaction folds the previous summary in.
-        for i in 60..120 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
+        for i in 120..240 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
         let mut seen2 = String::new();
-        block_once(h.compact(async |old: &str| { seen2 = old.to_string(); Ok("Went north a lot.".into()) }));
-        assert!(seen2.starts_with("Went north fifty times."));
+        block_once(h.compact(async |old: &str| { seen2 = old.to_string(); Ok("Went north more.".into()) }));
+        assert!(seen2.starts_with("Went north a lot."));
+    }
+
+    #[test]
+    fn compaction_is_rare_when_steps_are_big() {
+        // Maddy's window-manager run (2026-10-19): ten big steps alone were
+        // over the old budget, so every step compacted again (a summary of
+        // a summary each time) and the agent never saw its own recent work.
+        let mut h = History::default();
+        let mut at = vec![];
+        for i in 0..80 {
+            h.push("t", format!("exec \"print(WS[{i}])\": printed \"{}\"", "y".repeat(500)));
+            if h.needs_compaction() {
+                at.push(i);
+                block_once(h.compact(async |_: &str| Ok("summary".into())));
+                let kept = h.render().split("Recent steps:\n").nth(1).unwrap().to_string();
+                assert!(kept.lines().count() >= KEEP_MIN, "at least {KEEP_MIN} recent steps stay verbatim");
+            }
+        }
+        assert!(!at.is_empty() && at.len() <= 80 / 6, "{at:?}");
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= 5), "never step after step: {at:?}");
+    }
+
+    #[test]
+    fn a_summary_is_capped() {
+        let mut h = History::default();
+        for i in 0..120 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
+        block_once(h.compact(async |_: &str| Ok("w ".repeat(5000))));
+        let r = h.render();
+        let summary = r.split("\n\nRecent steps:").next().unwrap();
+        assert!(summary.len() <= SUMMARY_MAX + 200, "{}", summary.len());
     }
 
     #[test]
     fn a_failed_summary_drops_old_steps_with_a_count() {
         let mut h = History::default();
-        for i in 0..15 { h.push("t", format!("typed \"GO {i}\": executed")); }
+        for i in 0..120 { h.push("t", format!("typed \"GO {i} {}\": executed", "x".repeat(100))); }
         block_once(h.compact(async |_: &str| Err("server down".into())));
-        assert!(h.render().starts_with("Story so far (summary of earlier steps):\n  (5 earlier steps omitted)"), "{}", h.render());
+        let r = h.render();
+        assert!(r.starts_with("Story so far (summary of earlier steps):\n  (") && r.contains("earlier steps omitted)"), "{r}");
     }
 
     #[test]
