@@ -403,14 +403,12 @@ fn idle_with_a_clock() -> f64 {
     idle_share_with("from deck.widgets import Label\nl = w.add(Label('0', 4, 4))\nn = [0]\ndef tick():\n    n[0] += 1\n    l.set(str(n[0]))\ndeck.every(60, tick)\n")
 }
 
-/// The demo's idle by the method the verifier and I agreed (mailbox #21,
-/// lead): the shipped demo.py on a disk, started by `import demo` (the
-/// real run()), deck's app disk in the 3.5" drive 2; a poke to $6000
-/// just before deck.run() (the test's copy only) says it is up; 600
-/// frames to settle, then a 600-frame window (its clock live, ten ticks;
-/// the pointer shown and still; no input); busy is the time outside
-/// vbl()'s and wait()'s sleeps. The share of a frame busy.
-fn demo_idle_agreed() -> f64 {
+/// The shipped demo.py as Maddy runs it: on its own disk in drive 1,
+/// started by `import demo` at the prompt (the real run()), deck's app
+/// disk (honeycrisp::deck::image: 800K, the sources stripped) in the
+/// 3.5" drive 2. A poke to $6000 just before deck.run() (the test's copy
+/// only) says it is up; returned then.
+fn demo_from_its_disk() -> Repl {
     let demo = std::fs::read_to_string(repo().join("examples/deck_demo/demo.py")).unwrap();
     assert!(demo.contains("\ndeck.run()\n"));
     let demo = demo.replace("\ndeck.run()\n", "\npoke(0x6000, 1)\ndeck.run()\n");
@@ -431,7 +429,54 @@ fn demo_idle_agreed() -> f64 {
         }
         r.frames(1);
     }
-    assert_eq!(r.m.sys.mem.fast[0x6000], 1, "the demo came up");
+    assert_eq!(r.m.sys.mem.fast[0x6000], 1, "the demo came up: {}", String::from_utf8_lossy(&r.m.sys.scc.b.tx));
+    r
+}
+
+/// SHR pixel (x, y) of a 320 screen: its colour number.
+fn pixel320(r: &Repl, x: usize, y: usize) -> u8 {
+    let b = r.m.sys.mem.slow[0x1_2000 + y * 160 + x / 2];
+    if x & 1 == 0 { b >> 4 } else { b & 15 }
+}
+
+/// What Maddy saw (2026-10-19): the demo from its disk, deck in the 3.5"
+/// drive 2, drew window frames but no text and no fills, and the pointer
+/// left a trail. The 3.5" driver's sector buffers (sony.s sn_raw ..
+/// sn_ws, $03:2000-$29C9) shared bank $03 with graphics' state, and a
+/// sector read overwrote iigs.clip's (then at $03:238E): every native
+/// honouring the clip drew nothing (an empty clip) or garbage (a file's
+/// bytes), grab ignored it, so the pointer's save-under went back
+/// clipped away. Through the real path (`import demo`, the stripped
+/// disk, the pointer moved by the ADB): the callsign label (UPLINK's
+/// content at (168, 16), DIM) has its text, and a pointer moved over the
+/// empty desk and away leaves those bytes as they were.
+#[test]
+fn deck_the_demo_from_its_disk_draws_text_and_the_pointer_leaves_no_trail() {
+    let mut r = demo_from_its_disk();
+    r.frames(120);
+    assert_eq!(r.m.sys.video.newvideo & 0x80, 0x80, "super hi-res");
+    let dim = (168..232).flat_map(|x| (16..24).map(move |y| (x, y))).filter(|&(x, y)| pixel320(&r, x, y) == 4).count();
+    assert!(dim >= 40, "the 'callsign' label's text: {dim} DIM pixels in its box");
+    // the empty desk under the windows (y 170..190): its bytes, the
+    // pointer elsewhere (it starts at the top left)
+    let desk = |r: &Repl| (168..190).flat_map(|y| { let a = 0x1_2000 + y * 160 + 40; r.m.sys.mem.slow[a..a + 20].to_vec() }).collect::<Vec<u8>>();
+    let before = desk(&r);
+    point(&mut r, 90, 175, false, 40);
+    assert_ne!(desk(&r), before, "the pointer drawn over the desk");
+    point(&mut r, 280, 20, false, 40);
+    r.frames(30);
+    assert_eq!(desk(&r), before, "the desk under the pointer, put back byte for byte");
+}
+
+/// The demo's idle by the method the verifier and I agreed (mailbox #21,
+/// lead): the shipped demo.py on a disk, started by `import demo` (the
+/// real run()), deck's app disk in the 3.5" drive 2; a poke to $6000
+/// just before deck.run() (the test's copy only) says it is up; 600
+/// frames to settle, then a 600-frame window (its clock live, ten ticks;
+/// the pointer shown and still; no input); busy is the time outside
+/// vbl()'s and wait()'s sleeps. The share of a frame busy.
+fn demo_idle_agreed() -> f64 {
+    let mut r = demo_from_its_disk();
     // (a few frames' shift moves the reading <= 0.1 point; half a second,
     // a clock tick's work then astride an edge, ~1 point: measured)
     r.frames(600);

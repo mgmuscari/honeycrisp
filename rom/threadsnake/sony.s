@@ -75,7 +75,10 @@ sn_on    = $03024C          ; the open session's drive + 1 (0: none), sn_open's
 sn_spin  = $03024D          ; and its spin-up waits still to take
         .assert sn_trk >= fl_keep + 2 && sn_spin + 1 <= cp_imn, "sony.s's state in bank $03"
 ; A sector's read, in the gap between the name lines and the lexer
-; (defs.s: gll ends by $032000, lx_tok0 starts at $032A00):
+; (defs.s: gll ends by $032000, lx_tok0 starts at $032A00). Graphics'
+; region too (bytearray.s, blit.s, text.s, iigs.s fe_tab): shared, as
+; neither side's state there outlasts a call (blit's tables are checked
+; before use); iigs.clip's, which does, lives elsewhere (text.s cl_x0):
 sn_raw   = $032000          ; the data field's nibbles (SN_NRAW), then values
 sn_dat   = $0322C0          ; its 524 bytes: 12 tag bytes, then the block
 sn_hdr   = $0324CC          ; an address field's five values

@@ -89,10 +89,15 @@ tx_un      = gb_hi + 2      ; nonzero: whole bytes and 8 rows (the unrolled runs
 tx_sc      = tx_un + 2      ; the pixels the pen is into its first byte
 tx_hs      = tx_sc + 2      ; 160 * h: a cell's rows, in bytes
 TX_END     = tx_hs + 2
-        .assert BL_END <= tx_av && TX_END <= cl_x0, "text_at's state, after blit's and before the clip's"
+        .assert BL_END <= tx_av && TX_END <= fe_tab, "text_at's state, after blit's and before fill's ends"
 ; the clip (iigs.clip): as given, intersected with the screen, then per
-; mode (a pair of words: 320's, 640's) as the natives use it
-cl_x0      = TX_END         ; its left, in pixels (either mode)
+; mode (a pair of words: 320's, 640's) as the natives use it. It lasts
+; from call to call, so it is not in graphics' region ($03:2000-$29FF,
+; where everything else is a call's own or checked before use): the 3.5"
+; driver's sector buffers share that (sony.s sn_raw .. sn_ws), and a
+; read from drive 2 overwrote the clip (2026-10-19: deck's demo drew no
+; text, its pointer left a trail). In the gap after Tier 1's state.
+cl_x0      = TS_STATE_END   ; its left, in pixels (either mode)
 cl_y0      = cl_x0 + 2      ; its top
 cl_ye      = cl_y0 + 2      ; its bottom + 1 (0: empty)
 cl_on      = cl_ye + 2      ; nonzero: not the whole screen; | CL_XOR: rect's
@@ -118,7 +123,7 @@ xr_k       = CL_END         ; the bytes between a row's ends: bits kept
 xr_c3      = xr_k + 2       ; the colour's byte, 320's
 xr_c6      = xr_c3 + 2      ; and 640's
 XR_END     = xr_c6 + 2
-        .assert XR_END <= fe_tab, "the clip's state and rect's, before fill's ends"
+        .assert sn_ws + SN_WLEN <= cl_x0 && XR_END <= pw_pyl, "the clip's state and rect's: after the 3.5-inch driver's buffers, before pdwrite's name"
 CL_E1      = $E10000        ; (super hi-res's bank: IG_PIX's)
 TX_TICK    = 100            ; units of work between samples (a unit is
                             ; ~60 cycles to the slow side: a sample every
