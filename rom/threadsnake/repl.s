@@ -830,6 +830,9 @@ ts_clear_native:
         sta f:cp_gd             ; (a compile's module: T6a U2)
         sta f:cp_gd+2
         sta f:pw_wdir           ; (pd_find's root-as-folder: os.listdir's)
+        lda f:cl_on             ; (rect's xor=: never past its call)
+        and #$FFFF-CL_XOR
+        sta f:cl_on
         lda f:pd_on             ; (the disk's motor, if a read was left:
         and #$00FF              ; bridge.s pd_off, T6a U5 #5.2)
         cmp #PD_ON

@@ -163,11 +163,14 @@ bl_core:
         ldx #ef_bllen & $FFFF
         jml ts_raise_ff_l
 @key:   jsr bl_getkey
-        jsr bl_clip             ; carry set: nothing to draw
+        jsl cl_blit_l           ; (modules.s) carry set: nothing to draw
         bcc @draw
         jmp ig_none
-@draw:  lda f:sp_mk             ; a sprite's mask (sprite.s, graphics U8)
-        beq @nmk
+@draw:  lda f:sp_mk             ; a sprite's mask (sprite.s, graphics U8):
+        beq @nmk                ; key 0's tables, in this line's mode
+        lda #$0000
+        sta f:bl_key
+        jsr bl_tables
         jsr sp_mloop
         jmp ig_none
 @nmk:   lda f:bl_key
@@ -270,110 +273,6 @@ bl_getkey:
         sta f:bl_key
         rts
 
-; Clip the bitmap at (x, y) to the screen: bl_cols, bl_rows, bl_src
-; (from p1, the data) and bl_dst; carry set when nothing shows.
-; Entry A16 I16; exit A16 I16. A, X, m0, m1, mp clobbered.
-bl_clip:
-        bra @go
-@nn:    sec                     ; (nothing: in reach of the branches below)
-        rts
-@go:    lda f:bl_sh             ; bx = x >> shift (signed)
-        tax
-        lda f:ig_v
-@sx:    cmp #$8000
-        ror a
-        dex
-        bne @sx
-        sta m0                  ; m0 = bx
-        clc                     ; c1 = min(bx + bw, 160)
-        adc f:bl_bw
-        bvs @r160               ; (past 32767: past the edge)
-        bmi @nn                 ; (still left of 0)
-        cmp #160
-        bcc @c1
-@r160:  lda #160
-@c1:    sta m0+2                ; m0+2 = c1
-        lda m0                  ; c0 = max(bx, 0)
-        bpl @c0
-        lda #$0000
-@c0:    cmp m0+2
-        bcs @nn                 ; (c0 >= c1, or bx past the right)
-        sta mp                  ; mp = c0
-        lda m0+2
-        sec
-        sbc mp
-        sta f:bl_cols
-        lda mp                  ; the source's column: c0 - bx
-        sec
-        sbc m0
-        clc
-        adc p1
-        sta f:bl_src
-        lda p1+2
-        sta f:bl_src+2
-        lda f:ig_v+2            ; rows: r0 = max(y, 0), r1 = min(y + h, 200)
-        bmi @neg
-        cmp #200
-        bcs @none
-        sta mp+2                ; mp+2 = r0
-        clc
-        adc f:ig_v+6
-        bra @r1
-@neg:   clc
-        adc f:ig_v+6
-        bmi @none               ; (y + h <= 0)
-        beq @none
-        stz mp+2
-@r1:    bvs @r200
-        cmp #200
-        bcc @rr
-@r200:  lda #200
-@rr:    sec
-        sbc mp+2
-        sta f:bl_rows
-        lda mp+2                ; source rows skipped: r0 - y, times bw
-        sec
-        sbc f:ig_v+2
-        beq @dst
-        tax                     ; (r0 - y) * bw
-        lda mp
-        pha
-        lda mp+2
-        pha
-        lda f:bl_bw
-        jsr bl_mul
-        lda mp
-        tax
-        pla
-        sta mp+2
-        pla
-        sta mp
-        txa
-        clc
-        adc f:bl_src
-        sta f:bl_src
-@dst:   lda mp+2                ; dst = $E1:2000 + r0 * 160 + c0
-        asl a                   ; (r0 * 160 = r0 * 128 + r0 * 32)
-        asl a
-        asl a
-        asl a
-        asl a
-        sta m0
-        asl a
-        asl a
-        clc
-        adc m0
-        adc mp
-        clc
-        adc #IG_PIX & $FFFF
-        sta f:bl_dst
-        lda #^IG_PIX
-        sta f:bl_dst+2
-        clc
-        rts
-@none:  sec
-        rts
-
 ; mp = A * X (16 x 16 bits, unsigned): X's bits shifted out (h's, so
 ; few).
 ; Entry A16 I16; exit A16 I16. A, X, m0 clobbered.
@@ -420,12 +319,14 @@ bl_dp:  lda f:bl_src
         stz t2
         lda #BL_TICK            ; (MVN's; bl_rowtick's for bytes)
         sta f:bl_tlim
-        rts
+        bra bl_sv               ; (the first row's edges)
 
 ; On to the next row: p1 by bw, p2 by 160, a tick when BL_TICK bytes have
-; been drawn since the last; Z set when no rows are left.
-; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
-bl_nx:  lda p1
+; been drawn since the last; Z set when no rows are left. The clip's
+; edges: this row's put back, the next's kept.
+; Entry A16 I16, DBR = $FF; exit A16 I16. A, X clobbered.
+bl_nx:  jsr bl_fx
+        lda p1
         clc
         adc t1
         sta p1
@@ -433,6 +334,7 @@ bl_nx:  lda p1
         clc
         adc #160
         sta p2
+        jsr bl_sv
         lda t2
         clc
         adc m1
@@ -442,6 +344,20 @@ bl_nx:  lda p1
         lda #$0000
 @t:     sta t2
         dec m0
+        rts
+
+; The bytes of the row at p2 the clip's edge cuts (cl_bm: cl_blit's,
+; copy's), kept before it is drawn (bl_sv) and their pixels outside the
+; clip put back after (bl_fx); nothing when the clip cuts no byte.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+bl_sv:  lda f:cl_bm
+        beq bl_x
+        ldx p2
+        jsl cl_save_l
+bl_x:   rts
+bl_fx:  lda f:cl_bm
+        beq bl_x
+        jsl cl_fix_l
         rts
 
 ; Each row by MVN: m1 bytes from p1 to p2.
@@ -630,9 +546,10 @@ sc_min: pha
 ; moved by (dx, dy), as if read whole before any of it is written:
 ; scrolling. Whole bytes, as blit's: x0, x1 + 1 and dx even on a 320
 ; line (line y0's mode), multiples of 4 on a 640 one. What would come
-; from off the screen, or land off it, isn't moved. Rows go in the order
-; that never reads a row already written; a row moving right over itself
-; goes by MVP (descending), the rest by MVN.
+; from off the screen, or land off it or outside the clip (iigs.clip, in
+; line y0's mode: where copy writes, never where it reads), isn't moved.
+; Rows go in the order that never reads a row already written; a row
+; moving right over itself goes by MVP (descending), the rest by MVN.
 ; Entry A16 I16 (bi_args, bi_argc), DBR = $FF; exit A16 I16, r0 None.
 sc_copy:
         jsr ig_dsync            ; (the counter clock's sync: #69, #75)
@@ -699,7 +616,11 @@ sc_copy:
         sta t2                  ; t2 = bdx
         lda f:ig_v+10
         sta t2+2                ; t2+2 = dy
-        lda #$0000              ; c0 = max(bx0, 0, -bdx)
+        lda m1                  ; t3: the mode's place in the clip's, + 2
+        asl a
+        sta t3
+        tax
+        lda f:cl_b0-2,x         ; c0 = max(bx0, 0, the clip's first - bdx)
         sec
         sbc t2
         sta mp
@@ -709,7 +630,8 @@ sc_copy:
         ldx #mp
         jsr sc_max
         sta t0
-        lda #160                ; c1 = min(bx1, 160, 160 - bdx)
+        ldx t3                  ; c1 = min(bx1, 160, its past-last - bdx)
+        lda f:cl_b1-2,x
         sec
         sbc t2
         sta mp
@@ -725,7 +647,7 @@ sc_copy:
         bmi @none
         beq @none
         sta m0                  ; m0: bytes a row
-        lda #$0000              ; r0 = max(y0, 0, -dy)
+        lda f:cl_y0             ; r0 = max(y0, 0, the clip's top - dy)
         sec
         sbc t2+2
         sta mp
@@ -735,7 +657,7 @@ sc_copy:
         ldx #mp
         jsr sc_max
         sta t1
-        lda #200                ; r1 = min(y1 + 1, 200, 200 - dy)
+        lda f:cl_ye             ; r1 = min(y1 + 1, 200, its bottom + 1 - dy)
         sec
         sbc t2+2
         sta mp
@@ -753,6 +675,7 @@ sc_copy:
         bne @some
 @none:  jmp ig_none
 @some:  sta m0+2                ; m0+2: rows
+        jsl cl_cset_l           ; (the clip's edges where it writes)
         jmp sc_rows
 
 ; A >> m1, arithmetic (m1: 1 or 2).
@@ -815,7 +738,8 @@ sc_rows:
         and #$00FF
         sta t1                  ; t1: the opcode
         stz t2                  ; t2: bytes since the last tick
-@row:   ldx p1
+@row:   jsr bl_sv               ; (the clip's edges: blit's rule)
+        ldx p1
         ldy p2
         lda t1
         cmp #$0044
@@ -835,6 +759,7 @@ sc_rows:
         phb
         jsl ba_stub
         plb
+        jsr bl_fx
         lda p1
         clc
         adc t3
