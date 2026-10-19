@@ -11,7 +11,10 @@
 //!
 //! A case's header lines: `# frames: N` raises its frame budget (default
 //! 3000); `# cpython-only` runs it on CPython alone (it drives the fake's
-//! test hooks: key(), set_mouse()), where it must succeed.
+//! test hooks: key(), set_mouse()), where it must succeed;
+//! `# expected-fail: WHY` marks a case the machine gets wrong until a ROM
+//! fix merges (WHY names it): the machine must still differ from
+//! CPython, so the mark is removed when the fix lands.
 //! Skips, saying why, when `python3` is missing.
 
 use std::path::{Path, PathBuf};
@@ -122,7 +125,17 @@ fn run_cases(pick: impl Fn(&str) -> bool) -> Vec<String> {
             continue;
         }
         let frames = src.lines().find_map(|l| l.trim().strip_prefix("# frames:")).map_or(DEFAULT_FRAMES, |n| n.trim().parse().unwrap());
-        match machine(&src, &disk, frames) {
+        let expect_fail = src.lines().find_map(|l| l.trim().strip_prefix("# expected-fail:")).map(str::trim);
+        let result = machine(&src, &disk, frames);
+        if let Some(why) = expect_fail {
+            match result {
+                Ok((got, gscreen)) if got == want && (wscreen.is_empty() || screen_difference(&wscreen, &gscreen).is_none()) =>
+                    bad.push(format!("{name}: expected to fail ({why}), but the machine matches CPython: remove the mark")),
+                _ => eprintln!("{name}: fails on the machine, as expected ({why})"),
+            }
+            continue;
+        }
+        match result {
             Err(e) => bad.push(format!("{name}: {e}")),
             Ok((got, gscreen)) => {
                 if got != want {

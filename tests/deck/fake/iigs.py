@@ -280,12 +280,6 @@ def copy(x0, y0, x1, y1, dx, dy):
     ppb = 4 if _m640(ya) else 2
     if xa % ppb or (xb + 1) % ppb or dx % ppb:
         raise ValueError("copy's x0, x1 + 1 and dx must be %s" % ('multiples of 4 on a 640 line' if ppb == 4 else 'even on a 320 line'))
-    if dx < 0 and dy != 0:
-        # The ROM moves such a box one byte short of dx (measured
-        # 2026-10-18: dx -6, dy 3 lands 4 pixels left; dx < 0 with dy 0,
-        # and dx > 0 with any dy, are exact). Refused here, so nothing in
-        # deck leans on either behaviour: copy left, then down or up.
-        raise NotImplementedError('the fake refuses copy left and vertical at once (the ROM is a byte short)')
     c0, c1, bdx = xa // ppb, (xb + 1) // ppb, dx // ppb
     before = bytes(MEM[PIX:PIX + 32000])
     for y in range(ya, yb + 1):
