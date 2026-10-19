@@ -100,7 +100,10 @@ impl PipeHost {
         }
     }
 
-    pub fn connected(&self, id: u64) { self.push(id, Event::Connected); }
+    /// The call is up; `addr`: where the relay connected ("" if unknown).
+    pub fn connected(&self, id: u64, addr: &str) {
+        self.push(id, Event::Connected(if addr.is_empty() { None } else { Some(addr.to_string()) }));
+    }
     pub fn data(&self, id: u64, b: &[u8]) { if !b.is_empty() { self.push(id, Event::Data(b.to_vec())); } }
     pub fn closed(&self, id: u64) { self.push(id, Event::Closed); }
     /// The call failed: `refused` is BUSY, anything else NO CARRIER with
@@ -126,8 +129,8 @@ mod tests {
         let (id, target) = h.take_dial().unwrap();
         assert_eq!(target.port, 23);
         assert!(h.take_dial().is_none(), "taken once");
-        h.connected(id);
-        assert_eq!(p.poll(), Some(Event::Connected));
+        h.connected(id, "93.184.215.14:443");
+        assert_eq!(p.poll(), Some(Event::Connected(Some("93.184.215.14:443".into()))));
         p.send(b"hi");
         assert_eq!(h.take_out(id), b"hi");
         h.data(id, b"yo");
@@ -141,7 +144,7 @@ mod tests {
         let (mut p, h) = pipe();
         p.dial(&t(23));
         let (old, _) = h.take_dial().unwrap();
-        h.connected(old);
+        h.connected(old, "");
         p.poll();
         p.close();
         assert_eq!(h.take_close(), Some(old), "the page is asked to close it");
@@ -180,7 +183,7 @@ mod tests {
         p.dial(&t(2));
         assert_eq!(h.take_close(), None, "the failed call's socket is gone");
         let (b, _) = h.take_dial().unwrap();
-        h.connected(b);
+        h.connected(b, "");
         h.closed(b);
         p.close();
         assert_eq!(h.take_close(), None, "nor the closed one's");

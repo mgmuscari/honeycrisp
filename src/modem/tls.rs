@@ -153,11 +153,13 @@ pub struct Tls<T: Transport> {
     /// Events for the modem not yet polled.
     ready: std::collections::VecDeque<Event>,
     announced: bool,
+    /// The carrier's peer address, for the secured Connected.
+    addr: Option<String>,
 }
 
 impl<T: Transport> Tls<T> {
     pub fn new(inner: T, trust: Trust) -> Self {
-        Tls { inner, trust, mode: Mode::Plain, ready: Default::default(), announced: false }
+        Tls { inner, trust, mode: Mode::Plain, ready: Default::default(), announced: false, addr: None }
     }
 
     fn begin(&mut self, host: &str, check: bool) -> Result<(), String> {
@@ -217,7 +219,7 @@ impl<T: Transport> Tls<T> {
         self.flush();
         if up && !self.announced {
             self.announced = true;
-            self.ready.push_back(Event::Connected);
+            self.ready.push_back(Event::Connected(self.addr.clone()));
         }
         if !plain.is_empty() { self.ready.push_back(Event::Data(plain)); }
     }
@@ -250,8 +252,9 @@ impl<T: Transport> Transport for Tls<T> {
         if let Some(e) = self.ready.pop_front() { return Some(e); }
         while let Some(e) = self.inner.poll() {
             match (&self.mode, e) {
-                (Mode::Dialing { host, check }, Event::Connected) => {
+                (Mode::Dialing { host, check }, Event::Connected(addr)) => {
                     let (host, check) = (host.clone(), *check);
+                    self.addr = addr;
                     if let Err(why) = self.begin(&host, check) { self.fail(why); }
                 }
                 (Mode::Tls(_), Event::Data(d)) => self.records(&d),
@@ -259,7 +262,10 @@ impl<T: Transport> Transport for Tls<T> {
                     self.mode = Mode::Plain;
                     self.ready.push_back(Event::Failed(Failure::Failed("TLS: the server closed during the handshake".into())));
                 }
-                (_, e) => self.ready.push_back(e),
+                (_, e) => {
+                    if let Event::Connected(a) = &e { self.addr = a.clone(); }
+                    self.ready.push_back(e)
+                }
             }
             if !self.ready.is_empty() { break; }
         }
@@ -369,7 +375,7 @@ mod tests {
         let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::new(pinned(&cert)));
         t.dial(&tls_target(port, true));
-        assert_eq!(wait(&mut t), Some(Event::Connected));
+        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))));
         t.send(b"GET / HTTP/1.0\r\n\r\n");
         assert_eq!(wait(&mut t), Some(Event::Data(b"GET / HTTP/1.0\r\n\r\n".to_vec())));
         t.close();
@@ -393,7 +399,7 @@ mod tests {
         let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::new(Pins::default()));
         t.dial(&tls_target(port, false));
-        assert_eq!(wait(&mut t), Some(Event::Connected));
+        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))));
     }
 
     /// Mailbox #4/#6: openssl's default self-signed certificate is CA:TRUE.
@@ -405,7 +411,7 @@ mod tests {
         let port = tls_echo(server_cfg(vec![ca.der().clone()], &ca_key), false);
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::new(pinned(&ca)));
         t.dial(&tls_target(port, true));
-        assert_eq!(wait(&mut t), Some(Event::Connected), "a CA:TRUE pin is accepted as itself");
+        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))), "a CA:TRUE pin is accepted as itself");
 
         let leaf_key = rcgen::KeyPair::generate().unwrap();
         let leaf = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
@@ -437,7 +443,7 @@ mod tests {
         roots.add(ca.der().clone()).unwrap();
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::with_roots(roots, Pins::default()));
         t.dial(&tls_target(port, true));
-        assert_eq!(wait(&mut t), Some(Event::Connected));
+        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))));
     }
 
     #[test]
@@ -446,11 +452,11 @@ mod tests {
         let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), true);
         let mut t = Tls::new(Tcp::new(allow(port)), Trust::new(pinned(&cert)));
         t.dial(&Target { scheme: Scheme::Tcp, ..tls_target(port, true) });
-        assert_eq!(wait(&mut t), Some(Event::Connected));
+        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))));
         t.send(b"hello\n");
         assert_eq!(wait(&mut t), Some(Event::Data(b"go\n".to_vec())));
         assert!(t.start_tls("localhost", true));
-        assert_eq!(wait(&mut t), Some(Event::Connected), "secured");
+        assert!(matches!(wait(&mut t), Some(Event::Connected(Some(_)))), "secured");
         t.send(b"inside");
         assert_eq!(wait(&mut t), Some(Event::Data(b"inside".to_vec())));
         assert!(!t.start_tls("localhost", true), "already TLS");

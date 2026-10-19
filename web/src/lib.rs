@@ -246,8 +246,9 @@ impl Emulator {
         self.modem.as_ref().map_or(Vec::new(), |h| h.take_out(id as u64))
     }
 
-    pub fn modem_connected(&mut self, id: f64) {
-        if let Some(h) = &self.modem { h.connected(id as u64); }
+    /// Call `id` is up; `addr` is where the relay connected ("": unknown).
+    pub fn modem_connected(&mut self, id: f64, addr: &str) {
+        if let Some(h) = &self.modem { h.connected(id as u64, addr); }
     }
 
     pub fn modem_data(&mut self, id: f64, bytes: &[u8]) {
@@ -262,6 +263,16 @@ impl Emulator {
     /// `detail` the reason ATI shows.
     pub fn modem_failed(&mut self, id: f64, refused: bool, detail: &str) {
         if let Some(h) = &self.modem { h.failed(id as u64, refused, detail); }
+    }
+
+    /// Every call this visit, oldest first, as JSON: [{target, addr,
+    /// result, sent, received, ended, cert_none}] (mailbox #9 R1: the
+    /// page lists them; the log is the record of where calls went).
+    pub fn modem_log(&self) -> String {
+        let calls: Vec<serde_json::Value> = self.m.sys.modem.as_ref().map_or(Vec::new(), |m| m.log().iter().map(|c| serde_json::json!({
+            "target": c.target, "addr": c.addr, "result": c.result, "sent": c.sent, "received": c.received, "ended": c.ended, "cert_none": c.cert_none,
+        })).collect());
+        serde_json::Value::Array(calls).to_string()
     }
 
     /// The modem's log lines since the last call, one a line.
@@ -705,7 +716,7 @@ mod tests {
         let d: serde_json::Value = serde_json::from_str(&e.modem_dial()).unwrap();
         assert_eq!((d["scheme"].as_str(), d["host"].as_str(), d["port"].as_u64()), (Some("tcp"), Some("example.test"), Some(23)));
         let id = d["id"].as_f64().unwrap();
-        e.modem_connected(id);
+        e.modem_connected(id, "93.184.215.14:23");
         assert!(guest_reads(&mut e).starts_with("\r\nCONNECT"));
         guest_types(&mut e, "hi");
         assert_eq!(e.modem_out(id), b"hi");
@@ -713,7 +724,11 @@ mod tests {
         assert_eq!(guest_reads(&mut e), "welcome");
         e.modem_closed(id);
         assert_eq!(guest_reads(&mut e), "\r\nNO CARRIER\r\n");
-        assert!(e.modem_notes().contains("example.test:23 ended (remote)"));
+        let notes = e.modem_notes();
+        assert!(notes.contains("modem: dial example.test:23 (93.184.215.14:23): CONNECT") && notes.contains("example.test:23 ended (remote)"), "{notes}");
+        let log: serde_json::Value = serde_json::from_str(&e.modem_log()).unwrap();
+        assert_eq!(log[0]["addr"], "93.184.215.14:23", "the address the relay reported is in the log");
+        assert_eq!((log[0]["result"].as_str(), log[0]["sent"].as_u64(), log[0]["received"].as_u64()), (Some("CONNECT"), Some(2), Some(7)));
     }
 
     #[test]
@@ -730,7 +745,7 @@ mod tests {
         assert!(guest_reads(&mut e).contains("LAST: the relay isn't running"));
         guest_types(&mut e, "ATDT example.test:23\r");
         let id = serde_json::from_str::<serde_json::Value>(&e.modem_dial()).unwrap()["id"].as_f64().unwrap();
-        e.modem_connected(id);
+        e.modem_connected(id, "");
         e.run(2);
         e.reset();
         assert_eq!(e.modem_close(), id, "the page is told to close the socket");

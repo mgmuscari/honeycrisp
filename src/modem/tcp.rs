@@ -78,7 +78,7 @@ impl Transport for Tcp {
                 let _ = etx.send(Event::Failed(Failure::Failed(format!("{} isn't supported on this transport", target.describe()))));
                 return;
             }
-            let (s, _) = match connect(&policy, &target.host, target.port, CONNECT_TIMEOUT) {
+            let (s, addr) = match connect(&policy, &target.host, target.port, CONNECT_TIMEOUT) {
                 Ok(c) => c,
                 Err(f) => { let _ = etx.send(Event::Failed(f)); return; }
             };
@@ -92,7 +92,7 @@ impl Transport for Tcp {
                 if cancel.load(Ordering::SeqCst) { let _ = s.shutdown(Shutdown::Both); return; }
                 *slot = Some(s);
             }
-            if etx.send(Event::Connected).is_err() { return; }
+            if etx.send(Event::Connected(Some(addr.to_string()))).is_err() { return; }
             std::thread::spawn(move || {
                 while let Ok(b) = orx.recv() {
                     if writer.write_all(&b).is_err() { break; }
@@ -194,12 +194,32 @@ mod tests {
         let (port, seen) = echo_server();
         let mut t = Tcp::new(allow(port));
         t.dial(&local(port));
-        assert_eq!(wait_for(&mut t, 5), Some(Event::Connected));
+        assert!(matches!(wait_for(&mut t, 5), Some(Event::Connected(Some(_)))));
         t.send(b"hello");
         assert_eq!(wait_for(&mut t, 5), Some(Event::Data(b"hello".to_vec())));
         t.close();
         assert!(wait_seen(&seen, "fin"), "the server sees the hang-up: {:?}", seen.lock().unwrap());
         assert_eq!(t.poll(), None, "nothing after close");
+    }
+
+    /// Mailbox #9 R1: a call to a name logs the address it reached.
+    #[test]
+    fn a_dial_to_a_name_logs_its_address() {
+        let (port, _) = echo_server();
+        let mut scc = crate::scc::Scc::new();
+        let mut m = crate::modem::Modem::new(Box::new(Tcp::new(allow(port))));
+        let mut now = 0;
+        for b in format!("ATDT localhost:{port}\r").bytes() { scc.a.tx.push(b); }
+        let end = Instant::now() + Duration::from_secs(5);
+        while !m.connected() {
+            assert!(Instant::now() < end, "no CONNECT");
+            now += crate::timing::TICKS_LINE * 20;
+            m.step(&mut scc.a, now);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(m.log()[0].addr.as_deref(), Some(format!("127.0.0.1:{port}").as_str()));
+        let notes = m.take_notes();
+        assert!(notes.contains(&format!("modem: dial localhost:{port} (127.0.0.1:{port}): CONNECT")), "{notes:?}");
     }
 
     #[test]
@@ -233,7 +253,7 @@ mod tests {
         });
         let mut t = Tcp::new(allow(port));
         t.dial(&local(port));
-        assert_eq!(wait_for(&mut t, 5), Some(Event::Connected));
+        assert!(matches!(wait_for(&mut t, 5), Some(Event::Connected(Some(_)))));
         let mut got = Vec::new();
         loop {
             match wait_for(&mut t, 5) {

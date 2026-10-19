@@ -841,6 +841,14 @@ function modemTick() {
   for (const line of emu.modem_notes().split("\n")) if (line) note(line);
 }
 
+/** The modem's log, a line a call: where it went (the address reached),
+ *  how it went, the bytes each way (mailbox #9 R1). This visit only. */
+function modemCalls() {
+  const calls = emu ? JSON.parse(emu.modem_log()) : [];
+  if (!calls.length) return [ui.el("p", { class: "note" }, ui.t(emu ? "None yet." : "The machine is off."))];
+  return calls.slice(-12).map((c) => ui.el("p", { class: "note" }, ui.t(modem.callLine(c))));
+}
+
 /** Modem on or off, the relay and its token, and a test of both. */
 async function modemSettings() {
   const d = { on: MODEM.on, relay: MODEM.relay };
@@ -873,6 +881,7 @@ async function modemSettings() {
       ui.check("Remember the token on this device", remember, (on) => { remember = on; }),
       ui.el("div", { class: "row" }, ui.button("Test Relay", test), ui.button("Forget Token", () => { relayToken.forget(); remember = false; tok.input.placeholder = "from the launcher's Web relay"; })),
       status, problem,
+      ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Calls this visit")), ...modemCalls()),
       ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Save", accept, "default")),
     );
     return { cancelValue: null };

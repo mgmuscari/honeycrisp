@@ -67,6 +67,14 @@ export function unreachable(url, permission) {
   return `no relay at ${url}: start it (the launcher's Web relay, or honeycrisp-relay)`;
 }
 
+/** A call, as the Modem window lists it. */
+export function callLine(c) {
+  const at = c.addr ? ` (${c.addr})` : "";
+  const flags = c.cert_none ? ", certificate NOT checked" : "";
+  const end = c.ended ? `, ended: ${c.ended}` : "";
+  return `${c.target}${at}: ${c.result || "dialling"}${flags}; sent ${c.sent}, received ${c.received}${end}`;
+}
+
 /** What a relay's refusal means, in a few words. */
 export function refusal(kind, detail) {
   switch (kind) {
@@ -133,7 +141,7 @@ export class ModemLink {
     this.sockets.set(id, s);
     ws.onopen = () => {
       if (!this.sockets.has(id)) return ws.close();
-      if (direct) { s.ready = true; live()?.modem_connected(id); return; }
+      if (direct) { s.ready = true; live()?.modem_connected(id, ""); return; }
       ws.send(JSON.stringify({ token: this.token(), host: d.host, port: d.port }));
     };
     ws.onmessage = (ev) => {
@@ -143,7 +151,7 @@ export class ModemLink {
       if (s.ready || direct) return;
       let r = {};
       try { r = JSON.parse(ev.data); } catch { /* not the relay */ }
-      if (r.ok) { s.ready = true; e.modem_connected(id); }
+      if (r.ok) { s.ready = true; e.modem_connected(id, String(r.addr ?? "")); }
       else { fail(r.error === "refused", refusal(r.error, r.detail)); ws.close(); }
     };
     ws.onclose = async () => {

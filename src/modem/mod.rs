@@ -110,7 +110,10 @@ pub enum Failure {
 /// What a transport reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Connected,
+    /// The call is up; the peer's resolved address, when the transport
+    /// knows it (mailbox #9 R1: with no destination policy, the log of
+    /// where calls went is the record).
+    Connected(Option<String>),
     Data(Vec<u8>),
     /// The far end closed (or the connection broke).
     Closed,
@@ -144,7 +147,7 @@ pub struct Loopback {
 impl Transport for Loopback {
     fn dial(&mut self, _target: &Target) {
         self.up = true;
-        self.events.push_back(Event::Connected);
+        self.events.push_back(Event::Connected(None));
     }
     fn send(&mut self, b: &[u8]) {
         if self.up && !b.is_empty() { self.events.push_back(Event::Data(b.to_vec())); }
@@ -164,6 +167,9 @@ pub struct Call {
     /// Emulated time of the dial, in ticks.
     pub at: u64,
     pub target: String,
+    /// Where it connected: the resolved address (None: not connected, or
+    /// the transport couldn't say).
+    pub addr: Option<String>,
     /// Certificate verification was turned off for this call.
     pub cert_none: bool,
     /// `CONNECT`, `BUSY`, `NO ANSWER`, `NO CARRIER: reason`, ...
@@ -643,7 +649,7 @@ impl Modem {
     fn dial(&mut self, number: &str) -> Result<(), ()> {
         if self.connected { return Err(()); }
         let Some(target) = Target::parse(number) else { return Err(()) };
-        self.log.push(Call { at: self.now, target: target.describe(), cert_none: false, result: String::new(), sent: 0, received: 0, ended: None });
+        self.log.push(Call { at: self.now, target: target.describe(), addr: None, cert_none: false, result: String::new(), sent: 0, received: 0, ended: None });
         if target.scheme == Scheme::Tls && !target.verify { self.mark_cert_none(); }
         if !self.armed {
             let why = format!("disarmed by the host ({})", self.disarmed_why);
@@ -673,7 +679,8 @@ impl Modem {
         if let Some(call) = self.log.last_mut() {
             if call.result.is_empty() {
                 call.result = result.to_string();
-                let note = format!("modem: dial {}: {result}", call.target);
+                let at = call.addr.as_ref().map_or(String::new(), |a| format!(" ({a})"));
+                let note = format!("modem: dial {}{at}: {result}", call.target);
                 self.notes.push(note);
             }
         }
@@ -681,7 +688,8 @@ impl Modem {
 
     fn event(&mut self, ev: Event) {
         match (ev, self.state) {
-            (Event::Connected, State::Dialing { .. }) => {
+            (Event::Connected(addr), State::Dialing { .. }) => {
+                if let Some(call) = self.log.last_mut() { call.addr = addr; }
                 self.finish_dial("CONNECT");
                 self.connected = true;
                 self.state = State::Online;
@@ -704,7 +712,7 @@ impl Modem {
                     }
                 }
             }
-            (Event::Connected, State::Securing { .. }) => {
+            (Event::Connected(_), State::Securing { .. }) => {
                 self.discarded += self.held.len();
                 self.held.clear();
                 if self.discarded > 0 {
@@ -1005,7 +1013,7 @@ mod tests {
 
     #[test]
     fn upgrade_in_place() {
-        let t = Script { on_dial: vec![Event::Connected], on_tls: Some(vec![Event::Connected, Event::Data(b"secret".to_vec())]), ..Default::default() };
+        let t = Script { on_dial: vec![Event::Connected(None)], on_tls: Some(vec![Event::Connected(None), Event::Data(b"secret".to_vec())]), ..Default::default() };
         let asked = t.tls_asked.clone();
         let mut r = Rig::new(Box::new(t));
         r.set_dtr(true);
@@ -1027,7 +1035,7 @@ mod tests {
     /// is dropped and counted, never delivered once it's up.
     #[test]
     fn plaintext_while_securing_is_dropped_and_counted() {
-        let t = Script { on_dial: vec![Event::Connected], on_tls: Some(vec![Event::Data(b"PLAIN".to_vec()), Event::Connected, Event::Data(b"sealed".to_vec())]), ..Default::default() };
+        let t = Script { on_dial: vec![Event::Connected(None)], on_tls: Some(vec![Event::Data(b"PLAIN".to_vec()), Event::Connected(None), Event::Data(b"sealed".to_vec())]), ..Default::default() };
         let mut r = Rig::new(Box::new(t));
         r.set_dtr(true);
         r.send("ATE0&D1\r");
@@ -1048,7 +1056,7 @@ mod tests {
 
     #[test]
     fn a_failed_upgrade_hangs_up_with_its_reason() {
-        let t = Script { on_dial: vec![Event::Connected], on_tls: Some(vec![Event::Failed(Failure::Failed("certificate: UnknownIssuer".into()))]), ..Default::default() };
+        let t = Script { on_dial: vec![Event::Connected(None)], on_tls: Some(vec![Event::Failed(Failure::Failed("certificate: UnknownIssuer".into()))]), ..Default::default() };
         let mut r = Rig::new(Box::new(t));
         r.send("ATE0\r");
         r.send("ATDT example.test:443\r");
@@ -1240,7 +1248,7 @@ mod tests {
 
     #[test]
     fn remote_close_is_no_carrier() {
-        let t = Script { on_dial: vec![Event::Connected, Event::Data(b"bye".to_vec()), Event::Closed], ..Default::default() };
+        let t = Script { on_dial: vec![Event::Connected(None), Event::Data(b"bye".to_vec()), Event::Closed], ..Default::default() };
         let mut r = Rig::new(Box::new(t));
         r.send("ATE0DT127.0.0.1:7\r");
         r.ms(10);
@@ -1317,7 +1325,7 @@ mod tests {
 
     #[test]
     fn telnet_filter() {
-        let t = Script { on_dial: vec![Event::Connected, Event::Data(vec![b'a', IAC, DO, 24, IAC, WILL, 1, IAC, SB, 24, 1, IAC, SE, IAC, IAC, b'b'])], ..Default::default() };
+        let t = Script { on_dial: vec![Event::Connected(None), Event::Data(vec![b'a', IAC, DO, 24, IAC, WILL, 1, IAC, SB, 24, 1, IAC, SE, IAC, IAC, b'b'])], ..Default::default() };
         let sent = t.sent.clone();
         let mut r = Rig::new(Box::new(t));
         r.send("ATE0NET1DT127.0.0.1:23\r");
@@ -1332,7 +1340,7 @@ mod tests {
 
     #[test]
     fn telnet_filter_off_by_default() {
-        let t = Script { on_dial: vec![Event::Connected, Event::Data(vec![IAC, DO, 24])], ..Default::default() };
+        let t = Script { on_dial: vec![Event::Connected(None), Event::Data(vec![IAC, DO, 24])], ..Default::default() };
         let mut r = Rig::new(Box::new(t));
         r.send("ATE0DT127.0.0.1:23\r");
         r.ms(10);

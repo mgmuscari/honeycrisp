@@ -49,6 +49,13 @@ test("the token is kept only when asked, and only under its own name", () => {
   assert.deepEqual(s.dump(), {});
 });
 
+test("a call's line names where it went and how", () => {
+  assert.equal(M.callLine({ target: "example.org:443", addr: "93.184.215.14:443", result: "CONNECT", sent: 40, received: 900, ended: "remote", cert_none: false }),
+    "example.org:443 (93.184.215.14:443): CONNECT; sent 40, received 900, ended: remote");
+  assert.equal(M.callLine({ target: "tls://h:443,0", addr: null, result: "", sent: 0, received: 0, ended: null, cert_none: true }),
+    "tls://h:443,0: dialling, certificate NOT checked; sent 0, received 0");
+});
+
 test("an unreachable relay is told apart from a blocked one", () => {
   assert.match(M.unreachable("ws://127.0.0.1:6502", null), /no relay at ws:\/\/127.0.0.1:6502/);
   assert.match(M.unreachable("ws://127.0.0.1:6502", "granted"), /no relay/);
@@ -92,7 +99,7 @@ function core(dials) {
     modem_close: () => -1,
     modem_dial: () => (dials.length ? JSON.stringify(dials.shift()) : ""),
     modem_out: (id) => { const b = out.get(id) ?? new Uint8Array(); out.delete(id); return b; },
-    modem_connected: (id) => calls.push(["connected", id]),
+    modem_connected: (id, addr) => calls.push(["connected", id, addr]),
     modem_data: (id, b) => calls.push(["data", id, Buffer.from(b).toString()]),
     modem_closed: (id) => calls.push(["closed", id]),
     modem_failed: (id, refused, why) => calls.push(["failed", id, refused, why]),
@@ -116,6 +123,7 @@ test("calls through the real relay", { skip: !existsSync(RELAY) && `no relay bin
     const emu = core([{ id: 1, scheme: "tcp", host: "127.0.0.1", port: echo.port, url: "" }]);
     link.tick(() => emu);
     assert.ok(await until(() => emu.calls.some((c) => c[0] === "connected")), JSON.stringify(emu.calls));
+    assert.deepEqual(emu.calls.find((c) => c[0] === "connected"), ["connected", 1, `127.0.0.1:${echo.port}`], "the relay says where it connected");
     emu.out.set(1, new TextEncoder().encode("hello"));
     link.tick(() => emu);
     assert.ok(await until(() => emu.calls.some((c) => c[0] === "data" && c[2] === "hello")), JSON.stringify(emu.calls));

@@ -7,7 +7,8 @@
 //!
 //! The protocol: the page opens the WebSocket, then sends one text frame,
 //! `{"token": "...", "host": "...", "port": n}`. The relay answers with
-//! a text frame, `{"ok": true}` once the TCP connection is up, or
+//! a text frame, `{"ok": true, "addr": "ip:port"}` once the TCP connection
+//! is up (the address it reached: the page's log records it), or
 //! `{"error": kind, "detail": "..."}` and closes. Kinds: `token`, `busy`,
 //! `denied`, `refused`, `failed`, `protocol`. A hello with `"probe": true`
 //! in place of host and port only checks the token (`{"ok": true,
@@ -289,7 +290,7 @@ pub fn handle(stream: TcpStream, cfg: &Config, active: &AtomicUsize) -> Result<(
         Err(Failure::Failed(why)) if why.contains("not allowed") => return Err(refuse(&mut ws, "denied", &why)),
         Err(Failure::Failed(why)) => return Err(refuse(&mut ws, "failed", &why)),
     };
-    ws.send(Message::text(r#"{"ok":true}"#)).map_err(|e| e.to_string())?;
+    ws.send(Message::text(serde_json::json!({"ok": true, "addr": addr.to_string()}).to_string())).map_err(|e| e.to_string())?;
     eprintln!("relay: connected to {host}:{port} ({addr})");
 
     // The pump: each side polled in turn.
@@ -413,7 +414,7 @@ mod tests {
         let (echo, seen) = echo_server();
         let port = relay(local_cfg(echo));
         let mut ws = open(port, Some("http://localhost:8080")).unwrap();
-        assert_eq!(hello(&mut ws, TOKEN, "127.0.0.1", echo), serde_json::json!({"ok": true}));
+        assert_eq!(hello(&mut ws, TOKEN, "127.0.0.1", echo), serde_json::json!({"ok": true, "addr": format!("127.0.0.1:{echo}")}), "the address it reached");
         ws.send(Message::binary(b"ping".to_vec())).unwrap();
         assert_eq!(ws.read().unwrap(), Message::binary(b"ping".to_vec()));
         ws.close(None).unwrap();
