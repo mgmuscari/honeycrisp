@@ -23,7 +23,8 @@ per-line palettes: scb(y, v) bits 0-3 pick one of 16 palettes for line y, so 256
 palette cycling: rotate entries with one poke to $E19E00 + 32n (16 $0RGB words) to animate, no redraw.
 iigs.show3200(pixels, palettes, frames=0): 3200 colours, 32000 bytes of 320 pixels, 6400 of palettes (16 a line); uses $01:6000-$A00F as scratch.
 iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y1, c): c Applesoft's HCOLOR 0-7.
-iigs.mouse() is (x, y, down) in the SHR mode's pixels.
+iigs.mouse() is (x, y, down) in the SHR mode's pixels. iigs.events(on=None): True queues input each frame
+(>>> stops; False too); no argument returns and empties it: ('down'|'up', x, y), ('key', code, mods), ('dropped', n).
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) plays one till it ends (60 frames/s).
 Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
 unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,

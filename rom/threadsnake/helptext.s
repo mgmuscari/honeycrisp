@@ -197,4 +197,5 @@ hl_text:
         .byte 185,"text_at(x, y, s, fg=15, bg=None, font=None) -- draw s at (x, y), 8 pixels a character, clipped; bg None: see-through; font: 95 glyphs of h bytes, ' '..'~', bit 7 left; returns x after s"
         .byte 101,"font() -- text_at's built-in 8x8 font, a new bytearray: 95 glyphs (' '..'~') of 8 bytes, a byte a row"
         .byte 121,"grab(x, y, w, h) -- the box's screen bytes, a new bytearray packed as blit takes them (0 off screen): blit puts them back"
+        .byte 160,"events(on=None) -- True: queue input each frame (>>> stops it); False: stop; none: the queue, a list of ('down'|'up', x, y), ('key', code, mods), ('dropped', n)"
 hl_end:

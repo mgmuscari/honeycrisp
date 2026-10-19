@@ -147,7 +147,22 @@ ig_t0      = ig_tf + 4        ; play(): ig_fc at its entry, its track's start (#
 ig_fch     = ig_t0 + 2        ; ig_fc's high word: ticks() (threadsnake-graphics U6)
 ig_gcq     = ig_fch + 2       ; 1 while a counter region samples the clock (C5b):
                               ; a frame counts, the voices tick, the mouse waits
-IG_END     = ig_gcq + 2
+; iigs.events (events.s, ts-deck #L4): the input captured once a frame, a
+; ring of EV_N events, each a kind (EV_DOWN, EV_UP, EV_KEY) and two words
+; (x and y, or the key's code and $C025's modifiers), slot s at 2 * s
+ev_on      = ig_gcq + 2       ; 1 while capturing (>>> and a reset: 0)
+ev_mb      = ev_on + 2       ; the button (ig_mb) at the last edge queued
+ev_n       = ev_mb + 2        ; events queued
+ev_t       = ev_n + 2         ; the next one's slot (2 * s)
+ev_drop    = ev_t + 2         ; dropped (the ring full) since the last report
+EV_N       = 32
+ev_k       = ev_drop + 2      ; per slot: the kind,
+ev_a       = ev_k + EV_N*2    ; x or the code,
+ev_b       = ev_a + EV_N*2    ; y or the modifiers
+EV_DOWN    = 1
+EV_UP      = 2
+EV_KEY     = 3
+IG_END     = ev_b + EV_N*2
 ; The name lines (modules.s, U3c): a site's miss asks them before the
 ; dict, so a name another site found costs no hash and no probe. GLL_N
 ; lines of GLL_SIZE bytes, keyed by (name, dict): the name ($FFFF: none),
@@ -1037,7 +1052,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 110            ; builtins, named after the keywords (bi_names)
-IG_N       = 32             ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 33             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -1076,6 +1091,7 @@ BI_LISTDIR = BI_N + 28      ; (the os module's: modules.s)
 BI_TEXT_AT = BI_N + 29      ; (iigs.text_at, font, grab: text.s)
 BI_FONT    = BI_N + 30
 BI_GRAB    = BI_N + 31
+BI_EVENTS  = BI_N + 32      ; (iigs.events: events.s, ts-deck #L4)
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)
