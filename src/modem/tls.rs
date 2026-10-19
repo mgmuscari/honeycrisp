@@ -934,6 +934,56 @@ mod tests {
         }
     }
 
+    /// The trust boundary, held to it (the verifier's proof, kept): on the
+    /// web's path (Tls over the page's Pipe), the bytes the page and the
+    /// relay carry never hold the guest's plaintext, while the server
+    /// decrypts it; a plain call is the control, the canary in the clear.
+    /// No sockets: the test is the relay and an in-memory rustls server.
+    /// Both providers, as the parity table runs them.
+    #[test]
+    fn the_carrier_never_sees_the_guests_plaintext() {
+        use crate::modem::pipe::pipe;
+        const CANARY: &[u8] = b"CANARY-plaintext-7f3a";
+        let (cert, key, _) = self_signed(false);
+        let scfg = server_cfg(vec![cert.der().clone()], &key);
+        let roots = || rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        for (name, p) in [("ring", provider()), ("web", web_provider())] {
+            for tls in [true, false] {
+                let (carrier, host) = pipe();
+                let mut t = Tls::new(carrier, Trust::with_provider(roots(), pinned(&cert), p.clone()));
+                t.dial(&Target { scheme: if tls { Scheme::Tls } else { Scheme::Tcp }, ..tls_target(443, true) });
+                let (id, _) = host.take_dial().unwrap();
+                host.connected(id, "");
+                let mut server = rustls::ServerConnection::new(scfg.clone()).unwrap();
+                let (mut wire, mut heard) = (Vec::new(), Vec::new());
+                let mut up = false;
+                for _ in 0..200 {
+                    while let Some(e) = t.poll() { if matches!(e, Event::Connected(_)) { up = true; } }
+                    let out = host.take_out(id);
+                    wire.extend_from_slice(&out);
+                    if tls {
+                        let mut rd = &out[..];
+                        while !rd.is_empty() { server.read_tls(&mut rd).unwrap(); }
+                        server.process_new_packets().unwrap();
+                        let mut b = [0u8; 256];
+                        while let Ok(n) = server.reader().read(&mut b) { if n == 0 { break; } heard.extend_from_slice(&b[..n]); }
+                        let mut back = Vec::new();
+                        while server.wants_write() { server.write_tls(&mut back).unwrap(); }
+                        if !back.is_empty() { host.data(id, &back); }
+                    } else {
+                        heard.extend_from_slice(&out);
+                    }
+                    if up && heard.is_empty() && !wire.windows(CANARY.len()).any(|w| w == CANARY) { t.send(CANARY); }
+                    if heard.windows(CANARY.len()).any(|w| w == CANARY) { break; }
+                }
+                assert!(up, "{name} tls={tls}: the call came up");
+                assert!(heard.windows(CANARY.len()).any(|w| w == CANARY), "{name} tls={tls}: the server got the guest's words");
+                let in_clear = wire.windows(CANARY.len()).any(|w| w == CANARY);
+                assert_eq!(in_clear, !tls, "{name}: tls={tls}: the canary on the carrier's wire");
+            }
+        }
+    }
+
     #[test]
     fn pins_from_arguments() {
         let (cert, _, _) = self_signed(false);

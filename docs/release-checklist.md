@@ -21,6 +21,13 @@
 - [ ] `node --test web/tests/ && node scripts/web-layout.mjs && node
   scripts/web-pythia-e2e.mjs` passes, after `scripts/build-web.sh` (the
   page's own tests: cargo runs none of them; 0.2.0 shipped two stale ones).
+- [ ] **The modem, in the browser.** After `scripts/build-web.sh` and
+  `cargo build --release --bin honeycrisp-relay --bin honeycrisp-disk`:
+  `node scripts/web-modem-e2e.mjs` (the page, the relay, TCP and TLS to
+  localhost servers, the token never stored) and
+  `node scripts/web-tls-boundary-e2e.mjs` (the trust boundary: a tls://
+  call's plaintext never on the relay's wire, a plain call's is). Both
+  localhost only, Chrome muted.
 - [ ] `cargo test --release --workspace && scripts/build-web.sh && node
   scripts/web-parity.mjs` passes (the workspace flag runs the web crate's
   tests too; plain `cargo test` covers only the desktop crate).
