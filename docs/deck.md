@@ -12,8 +12,8 @@ Insert on "deck" (it needs Honeycrisp 0.2.7 or later). In the desktop
 launcher: tick "Deck library in drive 2".
 
 **2. Be patient once.** `import deck` reads about 60 KB from the
-emulated disk at the real machine's speed: expect **about 43 seconds**
-(about a minute with the widgets; measured) before the first window appears. It's the
+emulated disk at the real machine's speed: expect **about 28 seconds**
+(about 37 with the widgets; measured) before the first window appears. It's the
 disk, not a hang. After that, `import deck` again at `>>>` is instant;
 a program you start with `run()` brings it in again in about 3 seconds.
 
@@ -64,7 +64,7 @@ fake `iigs` (tests/deck/fake/iigs.py, a byte model of the SHR screen);
 too and compares output and screens byte for byte, plus the input,
 demo and performance pins.
 
-## Measured targets (2026-10-18, feature/deck 6fe3c0b)
+## Measured targets (feature/deck; import times at main c9f5102)
 
 Time on the emulated machine's clock (slow-RAM waits count), 320 mode,
 the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
@@ -77,7 +77,7 @@ the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
 | A release within ~3 frames (120x64); ≤ 12 across a lower window, end to end (#L10, lead) | button up to the last screen change: 11 frames on the bare desk, 15 across a lower window (iigs.clip; was 37) | no | ≤ 12, ≤ 16 |
 | An idle loop costs ≤ 10% of a frame | 1.3% (iigs.wait, woken by input or a pointer move, sleeping to the next timer; was 29.7%); 7.4% with a 1 Hz clock; the pointer's first move after quiet shows in 2 frames | yes | ≤ 10%; ≤ 10%; ≤ 2 |
 | A menu opens and closes with save-under, no full redraw | yes: restored byte for byte; open+close 12.8 frames, a highlight's move 4.25 | yes (as stated) | ≤ 14, ≤ 5 |
-| (not a design target) `import deck` | the disk's sources stripped (2/3 the bytes): 2,571 frames (43 s) from 800K, with widgets 3,436 (57 s); unstripped 2,797 / 3,751. A file's open is ~100 frames (warm), 7 files | — | — |
+| (not a design target) `import deck` | from 800K 1,684 frames (28 s), with widgets 2,221 (37 s); from 140K 1,940 / 2,540: the disk's sources stripped (2/3 the bytes) and the ROM's track reads (main c9f5102). Before both: 2,797 / 3,751 | — | — |
 
 **Why the misses, measured.** A Threadsnake bytecode costs ~370-440
 cycles (a frame is ~47,700: ~120 bytecodes). An instance attribute costs
