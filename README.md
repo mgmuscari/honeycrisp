@@ -55,8 +55,16 @@ The Pythia card works too, with your own endpoint, key and model
 page, from a page served locally: a deployed page reaching a local model
 is unverified). The agent runs on Palimpsest or on Applesoft, KILL stops it, and its
 runs download as JSONL. The page connects nowhere except the endpoint you
-name; see `docs/pythia/web.md`. Browser test: `node scripts/web-pythia-e2e.mjs`
+name, and, with the modem on, the relay you run (`docs/modem.md`); see
+`docs/pythia/web.md`. Browser test: `node scripts/web-pythia-e2e.mjs`
 (a mock server, a fake key). Not yet: gamepads, touch input.
+
+## The modem
+
+A Hayes modem on the modem port dials host:port over TCP, and does TLS for
+the guest, so Threadsnake's `socket` and `ssl` can fetch HTTPS. It's off
+by default (launcher: Network; web: Machine › Modem…), and on the web it
+goes through `honeycrisp-relay`, run beside the browser. See `docs/modem.md`.
 
 ## Run
 

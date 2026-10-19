@@ -263,3 +263,45 @@ local echo server through real sockets):
 - the demo has been checked by eye from the shipped path on the desktop
   and on the web;
 - the audit's HIGH and CRITICAL findings are fixed and verified.
+
+## Built in run 1 (where it differs from the text above, and why)
+
+- **One native, not three** (#L4): `iigs.serial(data, n, ticks)` in
+  `rom/threadsnake/serial.s`, at $FF:E776 below the bridge. Two natives
+  overflowed $FD's help table and $FF below $C100. DTR and the line's
+  state are peek/poke of $C039 from Python.
+  - ROM after U7: $FC 939, $FD 211, $FE 654, $FF 8,398 bytes free.
+  - The figures in Part 4 were stale: #4 (modem-verifier) measured $FD 367
+    and $FE 675, and $FF:D993-EFFF as two runs.
+- **socket and ssl** are on the library disk beside deck (volume DECK).
+  Threadsnake reads only 3.5" drive 2, and deck already has it.
+  - Close and upgrade work by DTR: &D1 gives command mode with the call
+    up, then ATH or AT+TLS. S2=128 keeps the escape off.
+- **TLS is a Transport adapter**: `Tls<Tcp>` on the desktop, `Tls<Pipe>`
+  in the WASM. `AT+TLS=host[,0]` upgrades in place, and `,0` is CERT_NONE
+  for that call, logged.
+  - Pins are an exact end-entity DER match scoped to the host name, set
+    with `--modem-pin` (#6).
+  - Plaintext that arrived before an upgrade is discarded (#9 R2).
+- **The trust boundary**: the plaintext exists only between the guest and
+  Honeycrisp. The relay carries ciphertext for TLS calls, and plaintext
+  for plain ones.
+- **Browsers**: treating localhost as trustworthy covers mixed content
+  only.
+  - Chrome blocks a public page from reaching the user's relay until the
+    user allows local network access ("loopback-network"; #5, #6).
+  - The page asks from a click (Test Relay) and names that case apart from
+    "no relay".
+  - The page's CSP gained `wss:` and `ws://` to localhost and 127.0.0.1.
+- **The web's crypto** is rustls-rustcrypto =0.0.2-alpha (Maddy, #L3).
+  - Verification parity with the desktop's ring is pinned natively.
+  - The wasm grew from 6.16 to 8.03 MB.
+  - It's a known risk, and the /audit covers it.
+- **Destinations**: Maddy ruled allow-all by default, with an optional
+  deny list (#L1/#L2). The build still has U3's deny-private default: the
+  flip was refused in the implementer's session as a security weakening,
+  and waits on her approval.
+- **The log**: the modem keeps its own log, with each call's resolved
+  address (#9 R1). The desktop writes it to stderr, and the web page lists
+  the calls in Machine › Modem…. Mirroring calls into the Pythia card's
+  audit is later work (#L2).

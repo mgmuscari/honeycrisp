@@ -1,0 +1,120 @@
+# The modem
+
+Honeycrisp has a Hayes modem on the IIgs's modem port (SCC channel A). The
+"phone number" is a host and port, and the modem dials it over TCP. With it,
+a Threadsnake program can use `socket` and `ssl`. HTTPS works: the modem
+does the TLS for the guest. It's dial-out only, and it's **off unless you
+turn it on** (design: `docs/design/honeycrisp-modem.md`).
+
+## Turning it on
+
+- **Desktop:** in the launcher, the machine's **Network** row has
+  "Modem on the modem port". From the command line, use `honeycrisp --modem`.
+  Every call is logged to the machine's log (stderr): where it went (the
+  address it reached), how it went, and the bytes each way.
+- **Web:** **Machine › Modem…**. The switch is for this visit only and is
+  never saved. TCP goes through your own relay (below). The same window
+  lists this visit's calls.
+
+What an enabled modem means: programs on the machine, an agent's included,
+can reach the network. On the desktop today, private destinations
+(loopback, the LAN, link-local, 100.64/10) are refused unless you list them
+with `--modem-allow ip[/prefix][:port]` (the launcher's "Also allow").
+Maddy's ruling is to allow all destinations by default, with an optional
+deny list (mailbox #L1/#L2). That change is ready, but it waits on her
+approval in the session that makes it.
+
+## From Threadsnake: socket and ssl
+
+Put the library disk in drive 2. In the launcher that's "Library disk in
+drive 2". Anywhere else, use `honeycrisp-disk --deck lib.po`. It holds `deck`,
+`socket` and `ssl`, and the card `/DECK/socket/CARD.txt` lists the calls.
+
+```python
+import socket, ssl
+s = socket.create_connection(('example.com', 443), timeout=30)
+s = ssl.create_default_context().wrap_socket(s, server_hostname='example.com')
+s.sendall('GET / HTTP/1.0\r\nHost: example.com\r\n\r\n')
+print(s.recv(256))
+s.close()
+```
+
+These differ from CPython (`docs/threadsnake-deviations.md`, "socket and ssl"):
+- `recv` returns a `str` (Threadsnake's bytes), at most 256 bytes a call.
+- Timeouts are whole seconds.
+- One connection at a time. `socket.hangup()` frees a line that a dead
+  program held.
+- `wrap_socket` upgrades the socket in place.
+
+Underneath is one ROM native, `iigs.serial(data, n, ticks)`. It sends
+`data`, then returns up to n bytes, waiting up to `ticks` frames for the
+first.
+
+**The demo:** `honeycrisp-disk examples/modem_demo net.po`. Put net.po in
+drive 1 and the library disk in drive 2, turn the modem on, then type
+`import https`. It fetches example.com over verified TLS and shows the
+status, a few headers, the title and the size.
+
+## AT commands
+
+| Command | Does |
+|---|---|
+| `ATDT host[:port]` | Dial over TCP (port 23 by default). `ATD"host:port"` and `ATDP` work too. Spaces and quotes are dropped. |
+| `ATDT tls://host[:port]` | Dial with TLS done by Honeycrisp (port 443 by default). `,0` after it skips the certificate check for this call, and the log says so. |
+| `ATDT wss://…` | (web) A WebSocket service, directly. |
+| `AT+TLS=host[,0]` | Upgrade the call that's up, from command mode. CONNECT once it's secured; otherwise NO CARRIER and a hang-up. Plaintext that arrived before the upgrade is discarded, never delivered after it. |
+| `ATH`, `ATO`, `+++` | Hang up, back online, and the guarded escape (S12 guard time; S2 > 127 turns it off). |
+| `ATZ`, `AT&F` | Defaults. |
+| `ATE`, `ATV`, `ATQ` | Echo, verbose or numeric results, quiet. |
+| `ATI` | Identity, plus `LAST:` with the reason the last call failed (`certificate: …`, `TLS: …`, refused, no route). |
+| `ATS0`–`ATS12` | `ATSn=v`, `ATSn?`. S7 is the carrier wait in seconds. |
+| `AT&C`, `AT&D0`–`3` | DCD follows carrier; what DTR dropping does (&D2: hang up; &D1: command mode with the call up). |
+| `ATNET1` | The telnet filter (as tcpser has it), for telnet BBSes. |
+
+Results are OK, CONNECT n (the SCC's rate), NO CARRIER, ERROR, BUSY
+(refused) and NO ANSWER (S7 ran out). `ATA` is ERROR, because the modem only
+dials out. A machine reset hangs the modem up from the host, whatever &D
+says.
+
+## TLS
+
+The modem does the handshake: natively on the desktop (rustls with ring),
+and inside the WASM on the web (rustls with rustls-rustcrypto,
+=0.0.2-alpha, a known risk for the /audit). Certificates are checked
+against the webpki roots. A pinned host (`--modem-pin host=cert.pem`, for a
+self-signed server) trusts exactly that certificate for that name and
+nothing else. The plaintext exists only between the guest and Honeycrisp:
+the network, and on the web the relay, carry ciphertext for a TLS call.
+Plain `ATDT host:port` calls are plaintext to everything on the way.
+
+## The web relay
+
+Pages can't open TCP, so on the web the modem dials through
+**honeycrisp-relay**, a small WebSocket-to-TCP pipe run beside the browser.
+
+- **Start it:** the launcher's **Web relay** panel (Start, Copy token, Stop),
+  or `honeycrisp-relay`. It listens on `ws://127.0.0.1:6502`.
+- **The token:** made at first run and kept owner-only beside the launcher's
+  settings. Paste it into Machine › Modem…. The page sends it in its first
+  message, never in a URL, and it never enters the emulator's core.
+  `honeycrisp-relay --print-token` prints it.
+- **Chrome asks first.** A public page (the published one) may reach this
+  computer only with your permission (local network access). **Test Relay**
+  makes the request from a click, so the prompt can appear. The page then
+  tells apart "the browser blocks this page", "no relay running" and "the
+  relay refused the token".
+- **Anywhere but localhost** needs `--cert`/`--key` (it then serves `wss://`)
+  and an `--allow host:port,…` list, or it won't start. Other flags:
+  `--origin URL`, `--private LIST`, `--max-conns N`.
+
+## Tests
+
+- Rust, all localhost: `cargo test --release --lib modem relay` and
+  `cargo test --release --test threadsnake_socket`. The second includes a
+  CPython oracle: one program on python3 and on the machine against the
+  same echo server.
+- The page: `node --test web/tests/` (with `RELAY=` the relay binary).
+- The browser end to end: build first (`scripts/build-web.sh`, plus
+  `cargo build --release --bin honeycrisp-relay --bin honeycrisp-disk`), then
+  run `node scripts/web-modem-e2e.mjs`, which uses localhost servers only. Its
+  `--live` mode runs the demo against example.com instead.
