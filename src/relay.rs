@@ -64,6 +64,11 @@ pub struct Config {
     pub dests: Option<Vec<(String, u16)>>,
     pub policy: Policy,
     pub max_conns: usize,
+    /// How long a socket has, from its accept, to finish the WebSocket
+    /// upgrade and send its hello: one deadline, not per read (audit F1).
+    pub hello_wait: Duration,
+    /// Sockets at once that haven't said hello yet (audit F1).
+    pub max_pending: usize,
 }
 
 impl Config {
@@ -77,6 +82,8 @@ impl Config {
             dests: None,
             policy: Policy::default(),
             max_conns: 8,
+            hello_wait: HELLO_WAIT,
+            max_pending: 16,
         }
     }
 
@@ -162,32 +169,46 @@ fn same_token(a: &str, b: &str) -> bool {
 }
 
 /// The page's end: plain on localhost, TLS otherwise.
-enum Conn {
+enum Kind {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
 }
 
+/// The page's end, and the deadline its reads keep until the hello is in
+/// (audit F1: a read timeout restarts at every byte or Ping; this doesn't).
+struct Conn {
+    kind: Kind,
+    deadline: Option<Instant>,
+}
+
 impl Conn {
     fn tcp(&self) -> &TcpStream {
-        match self {
-            Conn::Plain(s) => s,
-            Conn::Tls(s) => &s.sock,
+        match &self.kind {
+            Kind::Plain(s) => s,
+            Kind::Tls(s) => &s.sock,
         }
     }
 }
 
 impl Read for Conn {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        match self { Conn::Plain(s) => s.read(b), Conn::Tls(s) => s.read(b) }
+        if let Some(d) = self.deadline {
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the hello's deadline passed"));
+            }
+            self.tcp().set_read_timeout(Some(left))?;
+        }
+        match &mut self.kind { Kind::Plain(s) => s.read(b), Kind::Tls(s) => s.read(b) }
     }
 }
 
 impl Write for Conn {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        match self { Conn::Plain(s) => s.write(b), Conn::Tls(s) => s.write(b) }
+        match &mut self.kind { Kind::Plain(s) => s.write(b), Kind::Tls(s) => s.write(b) }
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        match self { Conn::Plain(s) => s.flush(), Conn::Tls(s) => s.flush() }
+        match &mut self.kind { Kind::Plain(s) => s.flush(), Kind::Tls(s) => s.flush() }
     }
 }
 
@@ -195,16 +216,39 @@ fn would_block(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
 }
 
-/// Accept connections forever, a thread each.
+/// Accept connections forever, a thread each. Sockets that haven't said
+/// hello yet are capped (max_pending): past it, a new one is closed at once.
 pub fn serve(listener: TcpListener, cfg: Arc<Config>) {
     let active = Arc::new(AtomicUsize::new(0));
+    let pending = Arc::new(AtomicUsize::new(0));
     for s in listener.incoming() {
         let Ok(s) = s else { continue };
-        let (cfg, active) = (cfg.clone(), active.clone());
+        if pending.fetch_add(1, Ordering::SeqCst) >= cfg.max_pending {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            continue;
+        }
+        let (cfg, active, pending) = (cfg.clone(), active.clone(), pending.clone());
         std::thread::spawn(move || {
             let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-            if let Err(e) = handle(s, &cfg, &active) { eprintln!("relay: {peer}: {e}"); }
+            let waiting = Waiting(Some(&pending));
+            if let Err(e) = handle(s, &cfg, &active, waiting) { eprintln!("relay: {peer}: {e}"); }
         });
+    }
+}
+
+/// A socket counted as waiting for its hello, until `done` or dropped.
+pub struct Waiting<'a>(Option<&'a AtomicUsize>);
+
+impl Waiting<'_> {
+    fn done(&mut self) {
+        if let Some(p) = self.0.take() { p.fetch_sub(1, Ordering::SeqCst); }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.done();
     }
 }
 
@@ -226,16 +270,18 @@ fn refuse(ws: &mut WebSocket<Conn>, kind: &str, detail: &str) -> String {
 }
 
 /// One page connection, from the handshake to the close.
-pub fn handle(stream: TcpStream, cfg: &Config, active: &AtomicUsize) -> Result<(), String> {
-    stream.set_read_timeout(Some(HELLO_WAIT)).map_err(|e| e.to_string())?;
+pub fn handle(stream: TcpStream, cfg: &Config, active: &AtomicUsize, mut waiting: Waiting) -> Result<(), String> {
+    // One deadline from here for the TLS, the upgrade and the hello.
+    let deadline = Instant::now() + cfg.hello_wait;
     let _ = stream.set_nodelay(true);
-    let conn = match &cfg.tls {
+    let kind = match &cfg.tls {
         Some(tls) => {
             let sc = rustls::ServerConnection::new(tls.clone()).map_err(|e| e.to_string())?;
-            Conn::Tls(Box::new(rustls::StreamOwned::new(sc, stream)))
+            Kind::Tls(Box::new(rustls::StreamOwned::new(sc, stream)))
         }
-        None => Conn::Plain(stream),
+        None => Kind::Plain(stream),
     };
+    let conn = Conn { kind, deadline: Some(deadline) };
     let origins = &cfg.origins;
     let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         match req.headers().get("origin").map(|o| o.to_str().unwrap_or("?")) {
@@ -250,17 +296,17 @@ pub fn handle(stream: TcpStream, cfg: &Config, active: &AtomicUsize) -> Result<(
     let wscfg = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let mut ws = tungstenite::accept_hdr_with_config(conn, check, Some(wscfg)).map_err(|e| format!("handshake: {e}"))?;
 
-    // The hello.
-    let deadline = Instant::now() + HELLO_WAIT;
+    // The hello, by the same deadline (Pings don't extend it).
     let hello = loop {
         match ws.read() {
             Ok(Message::Text(t)) => break t.to_string(),
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
             Ok(_) => return Err(refuse(&mut ws, "protocol", "the first message must be the hello (text)")),
-            Err(tungstenite::Error::Io(e)) if would_block(&e) && Instant::now() < deadline => {}
             Err(e) => return Err(format!("before the hello: {e}")),
         }
     };
+    ws.get_mut().deadline = None;
+    waiting.done();
     let v: serde_json::Value = serde_json::from_str(&hello).map_err(|_| refuse(&mut ws, "protocol", "the hello isn't JSON"))?;
     let token = v["token"].as_str().unwrap_or("");
     if !same_token(token, &cfg.token) { return Err(refuse(&mut ws, "token", "wrong token")); }
@@ -568,6 +614,79 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A raw socket that's done the WebSocket upgrade and says nothing.
+    fn upgraded(port: u16) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).unwrap();
+        let mut b = [0u8; 512];
+        let n = s.read(&mut b).unwrap();
+        assert!(String::from_utf8_lossy(&b[..n]).contains(" 101 "));
+        s
+    }
+
+    /// When the relay closes `s`, in seconds from now (None: still open at `limit`).
+    fn closed_after(s: &mut TcpStream, limit: Duration, mut every: impl FnMut(&mut TcpStream)) -> Option<f64> {
+        let t = Instant::now();
+        s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut b = [0u8; 256];
+        while t.elapsed() < limit {
+            match s.read(&mut b) {
+                Ok(0) => return Some(t.elapsed().as_secs_f64()),
+                Ok(_) => {}
+                Err(e) if would_block(&e) => {}
+                Err(_) => return Some(t.elapsed().as_secs_f64()),
+            }
+            every(s);
+        }
+        None
+    }
+
+    /// Audit F1: the hello's wait is one deadline from the accept, whatever
+    /// the client sends meanwhile: Pings (each read used to restart it)
+    /// don't keep a socket that never says hello.
+    #[test]
+    fn a_ping_only_client_is_closed_at_the_hello_deadline() {
+        let port = relay(Config { hello_wait: Duration::from_secs(1), ..Config::local(TOKEN) });
+        let mut s = upgraded(port);
+        let mut last = Instant::now();
+        let ping = |s: &mut TcpStream| {
+            if last.elapsed() > Duration::from_millis(200) {
+                let _ = s.write_all(&[0x89, 0x84, 1, 2, 3, 4, b'k' ^ 1, b'e' ^ 2, b'e' ^ 3, b'p' ^ 4]);
+                last = Instant::now();
+            }
+        };
+        let t = closed_after(&mut s, Duration::from_secs(5), ping).expect("still open after 5 s of pings");
+        assert!(t < 2.0, "closed after {t:.1} s (the deadline is 1 s)");
+    }
+
+    /// The same for a client trickling its upgrade request a byte at a time.
+    #[test]
+    fn a_trickled_upgrade_is_closed_at_the_deadline() {
+        let port = relay(Config { hello_wait: Duration::from_secs(1), ..Config::local(TOKEN) });
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n".to_vec();
+        let mut i = 0;
+        let t = closed_after(&mut s, Duration::from_secs(5), |s| { if i < req.len() { let _ = s.write_all(&req[i..i + 1]); i += 1; } })
+            .expect("still open after 5 s");
+        assert!(t < 2.0, "closed after {t:.1} s");
+    }
+
+    /// Sockets that haven't said hello are capped: past the cap a new one
+    /// is closed at once, and a slot frees when one says hello or times out.
+    #[test]
+    fn sockets_before_the_hello_are_capped() {
+        let (echo, _) = echo_server();
+        let port = relay(Config { hello_wait: Duration::from_secs(2), max_pending: 2, ..local_cfg(echo) });
+        let (_a, _b) = (upgraded(port), upgraded(port));
+        std::thread::sleep(Duration::from_millis(100));
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let t = closed_after(&mut c, Duration::from_secs(1), |_| {});
+        assert!(t.is_some_and(|t| t < 0.5), "the third waiting socket is refused at once: {t:?}");
+        std::thread::sleep(Duration::from_millis(2500)); // the two time out
+        let mut ws = open(port, None).unwrap();
+        assert_eq!(hello(&mut ws, TOKEN, "127.0.0.1", echo)["ok"], true, "slots free again");
     }
 
     #[test]
