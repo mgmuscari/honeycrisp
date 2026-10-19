@@ -17,7 +17,7 @@ drawn over. Layers' x and w are whole bytes (2 pixels in 320, 4 in
 640), as blit and copy need.
 """
 import iigs
-from iigs import fill as _fill, text_at as _text_at, blit as _blit, grab as _grab
+from iigs import fill as _fill, text_at as _text_at, blit as _blit, grab as _grab, rect as _rect
 
 from deck import theme as _theme
 
@@ -336,6 +336,12 @@ def fill(x, y, w, h, c, layer=None):
 
 def frame(x, y, w, h, c, layer=None):
     """The 1-pixel outline of the w x h box at (x, y), in colour c."""
+    if w <= 0 or h <= 0:
+        return
+    if _direct[0] or not _cur[0] and (not _layers or _layers[-1] is layer):
+        # one native, not four fills (measured: 1.7 frames to ~0.3)
+        _rect(x, y, x + w - 1, y + h - 1, c)
+        return
     fill(x, y, w, 1, c, layer)
     fill(x, y + h - 1, w, 1, c, layer)
     fill(x, y + 1, 1, h - 2, c, layer)

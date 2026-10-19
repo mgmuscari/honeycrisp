@@ -117,28 +117,30 @@ def due(now, at):
 
 
 class Timer:
-    """A pending call; cancel() stops it."""
+    """A pending call; cancel() stops it. (Its state is a list, [at,
+    period, f, live], kept in the timers' queue: on the machine a list
+    index costs half an attribute's lookup, and a clock fires each
+    second.)"""
 
     def __init__(self, n, f, period):
-        self.f = f
-        self.period = period
-        self.at = (_ticks() + n) & MASK
-        self.live = True
-        _add(self)
+        self.r = [(_ticks() + n) & MASK, period, f, True]
+        _add(self.r)
 
     def cancel(self):
-        self.live = False
-        if self in _timers:
-            _timers.remove(self)
+        r = self.r
+        r[3] = False
+        if r in _timers:
+            _timers.remove(r)
 
 
-def _add(t):
+def _add(r):
     now = _ticks()
-    d = (t.at - now) & MASK
+    d = (r[0] - now) & MASK
     i = 0
-    while i < len(_timers) and ((_timers[i].at - now) & MASK) <= d:
+    n = len(_timers)
+    while i < n and ((_timers[i][0] - now) & MASK) <= d:
         i += 1
-    _timers.insert(i, t)
+    _timers.insert(i, r)
 
 
 def every(n, f):
@@ -152,15 +154,16 @@ def after(n, f):
 
 
 def _fire(now):
-    while _timers and due(now, _timers[0].at):
-        t = _timers.pop(0)
-        t.f()
-        if t.period and t.live:
-            at = (t.at + t.period) & MASK
-            while due(now, at):
-                at = (at + t.period) & MASK
-            t.at = at
-            _add(t)
+    while _timers and ((now - _timers[0][0]) & MASK) < HALF:
+        r = _timers.pop(0)
+        r[2]()
+        p = r[1]
+        if p and r[3]:
+            at = (r[0] + p) & MASK
+            while ((now - at) & MASK) < HALF:
+                at = (at + p) & MASK
+            r[0] = at
+            _add(r)
 
 
 # ---- dispatch ---------------------------------------------------------------
@@ -175,26 +178,50 @@ def _down(x, y):
     if g is not None:
         g.on_down(x, y)
         return
-    w = wm.window_at(x, y)
+    # (written inline, not through wm.window_at, part_at and child_at: a
+    # press shows within a few frames only if finding its target is
+    # cheap; each Python call costs ~1/10 of a frame on the machine)
+    lay = screen._layers
+    i = len(lay) - 1
+    w = None
+    while i >= 0:
+        l = lay[i]
+        r = l.rect
+        if r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]:
+            if isinstance(l, wm.Window):
+                w = l
+            break
+        i -= 1
     if w is None:
         return
-    if w is not wm.focused():
+    if lay[-1] is not w:
         wm.raise_(w)
-    part = w.part_at(x, y)
-    if part == 'title':
-        wm.drag_start(w, x, y)
-    elif part == 'close':
-        _press[0] = ('close', w)
+    if y < r[1] + wm.TITLE_H + 1:
+        if w.closable and x < r[0] + 12:
+            _press[0] = ('close', w)
+        else:
+            wm.drag_start(w, x, y)
+        return
+    rx = x - r[0] - wm.INSET_X
+    ry = y - r[1] - wm.INSET_Y
+    kids = w.children
+    k = len(kids) - 1
+    while k >= 0:
+        c = kids[k]
+        cx = c.x
+        cy = c.y
+        if cx <= rx < cx + c.w and cy <= ry < cy + c.h:
+            break
+        k -= 1
     else:
-        c = w.child_at(x, y)
-        if c is None:
-            return
-        if getattr(c, 'focusable', False):
-            w.set_focus(c)
-        _press[0] = c
-        if hasattr(c, 'on_down'):
-            rx, ry = _rel(w, x, y)
-            c.on_down(rx, ry)
+        return
+    _press[0] = c
+    # the press shows first, then the focus moves (the verifier: a
+    # focus change's repaint before it held the press back 8 frames)
+    if hasattr(c, 'on_down'):
+        c.on_down(rx, ry)
+    if getattr(c, 'focusable', False):
+        w.set_focus(c)
 
 
 def _up(x, y):
@@ -282,10 +309,13 @@ def step():
     else:
         evs = None
     t = _timers
-    if evs or m[0] != _last[0] or m[1] != _last[1] or t and due(_ticks(), t[0].at):
+    moved = m[0] != _last[0] or m[1] != _last[1]
+    if evs or moved or t and ((_ticks() - t[0][0]) & MASK) < HALF:
         # (no wait after work: it would round each busy step up to whole
-        # frames; an idle step waits)
-        _idle[0] = 0
+        # frames; an idle step waits). Only input restarts the busy
+        # spell: a timer's firing (a clock) leaves the loop asleep.
+        if evs or moved:
+            _idle[0] = 0
         _work(m, evs)
     elif not _wait[0]:
         _vbl()
@@ -303,7 +333,7 @@ def step():
         # of a frame; so idle costs about a quarter of that)
         n = IDLE_WAIT
         if t:
-            k = (t[0].at - _ticks()) & MASK
+            k = (t[0][0] - _ticks()) & MASK
             if k < n:
                 n = k if k > 0 else 1
         _sleep(n)
@@ -325,7 +355,7 @@ def _work(m, evs):
             dispatch(e)
     if _timers:
         now = _ticks()
-        if due(now, _timers[0].at):
+        if ((now - _timers[0][0]) & MASK) < HALF:
             _fire(now)
     # the pointer last: shown again if a move or a draw under it took it
     # off (deck.screen hides it for a draw it overlaps)

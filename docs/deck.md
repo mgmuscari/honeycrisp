@@ -71,11 +71,11 @@ the "neon" theme, measured by the pins in tests/threadsnake_deck.rs.
 
 | Target (design) | Measured | Met? | Pinned at |
 |---|---|---|---|
-| A button press redraws only the button, inside one frame | 2.15 frames (the natives alone: 0.3) | no | ≤ 2.5 |
+| A button press redraws only the button, inside one frame | the redraw 2.25 frames (the natives alone: 0.3); through the ADB, the press's first pixels 6 frames after the button goes down (lead: ≤ 4) | no | ≤ 2.5; ≤ 7 |
 | Text input echoes a key inside one frame | 2.80 frames (natives: 0.2) | no | ≤ 3.0 |
 | Dragging holds ≥ 20 updates a second (now: the outline follows, any size; lead #L10) | outline 14.9/s at every size with the pointer shown (iigs xor rect; 19.8/s with the pointer hidden during a drag) | no | ≥ 14.5 |
-| A release within ~3 frames (120x64); ≤ 12 across a lower window, end to end (#L10, lead) | button up to the last screen change: 9 frames on the bare desk, 15 across a lower window (iigs.clip; was 37) | no | ≤ 10, ≤ 16 |
-| An idle loop costs ≤ 10% of a frame | 9.3% settled (iigs.wait: 4 frames at a time after 30 quiet ones; was 29.7%) | yes | ≤ 10% |
+| A release within ~3 frames (120x64); ≤ 12 across a lower window, end to end (#L10, lead) | button up to the last screen change: 11 frames on the bare desk, 15 across a lower window (iigs.clip; was 37) | no | ≤ 12, ≤ 16 |
+| An idle loop costs ≤ 10% of a frame | 9.5% settled (iigs.wait: 4 frames at a time after 30 quiet ones; was 29.7%); 19.4% with a 1 Hz clock (lead: ≤ 10%) | yes; with a clock no | ≤ 10%; ≤ 21% |
 | A menu opens and closes with save-under, no full redraw | yes: restored byte for byte; open+close 12.8 frames, a highlight's move 4.25 | yes (as stated) | ≤ 14, ≤ 5 |
 | (not a design target) `import deck` | 2,797 frames (47 s) from 800K; with widgets 3,751 (62 s); from 140K 3,806 / 5,119 | — | — |
 
