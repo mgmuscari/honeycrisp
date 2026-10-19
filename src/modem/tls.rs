@@ -38,7 +38,86 @@ pub fn provider() -> Arc<CryptoProvider> {
 
 #[cfg(target_arch = "wasm32")]
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls_rustcrypto::provider())
+    web_provider()
+}
+
+/// The web's provider: rustls-rustcrypto, with its RSA verifiers swapped
+/// for ones that take the key sizes ring does (audit F2: it took RSA-1024
+/// and refused RSA-4608). The tests run it natively too.
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn web_provider() -> Arc<CryptoProvider> {
+    let mut p = rustls_rustcrypto::provider();
+    p.signature_verification_algorithms = sized_rsa::algorithms(p.signature_verification_algorithms);
+    Arc::new(p)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod sized_rsa {
+    //! RSA signature verification as rustls-rustcrypto does it (the rsa
+    //! crate), with ring's key sizes: a modulus of 2048 to 8192 bits.
+    use rsa::pkcs1::der::Decode;
+    use rsa::{pkcs1v15, pss, BigUint, RsaPublicKey};
+    use rustls::crypto::WebPkiSupportedAlgorithms;
+    use rustls::pki_types::{alg_id, AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm};
+    use rustls::SignatureScheme;
+    use sha2::{Sha256, Sha384, Sha512};
+    use signature::Verifier;
+
+    pub const MIN_BITS: usize = 2048;
+    pub const MAX_BITS: usize = 8192;
+
+    /// The key, if its modulus is MIN_BITS..=MAX_BITS.
+    fn key(der: &[u8]) -> Result<RsaPublicKey, InvalidSignature> {
+        let k = rsa::pkcs1::RsaPublicKey::from_der(der).map_err(|_| InvalidSignature)?;
+        let n = BigUint::from_bytes_be(k.modulus.as_bytes());
+        if !(MIN_BITS..=MAX_BITS).contains(&n.bits()) { return Err(InvalidSignature); }
+        let e = BigUint::from_bytes_be(k.public_exponent.as_bytes());
+        RsaPublicKey::new_with_max_size(n, e, MAX_BITS).map_err(|_| InvalidSignature)
+    }
+
+    macro_rules! sized {
+        ($name:ident, $sig_alg:expr, $vk:ty, $sig:ty) => {
+            #[derive(Debug)]
+            struct $name;
+            impl SignatureVerificationAlgorithm for $name {
+                fn public_key_alg_id(&self) -> AlgorithmIdentifier { alg_id::RSA_ENCRYPTION }
+                fn signature_alg_id(&self) -> AlgorithmIdentifier { $sig_alg }
+                fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+                    let s = <$sig>::try_from(signature).map_err(|_| InvalidSignature)?;
+                    <$vk>::new(key(public_key)?).verify(message, &s).map_err(|_| InvalidSignature)
+                }
+            }
+        };
+    }
+    sized!(Pkcs1Sha256, alg_id::RSA_PKCS1_SHA256, pkcs1v15::VerifyingKey<Sha256>, pkcs1v15::Signature);
+    sized!(Pkcs1Sha384, alg_id::RSA_PKCS1_SHA384, pkcs1v15::VerifyingKey<Sha384>, pkcs1v15::Signature);
+    sized!(Pkcs1Sha512, alg_id::RSA_PKCS1_SHA512, pkcs1v15::VerifyingKey<Sha512>, pkcs1v15::Signature);
+    sized!(PssSha256, alg_id::RSA_PSS_SHA256, pss::VerifyingKey<Sha256>, pss::Signature);
+    sized!(PssSha384, alg_id::RSA_PSS_SHA384, pss::VerifyingKey<Sha384>, pss::Signature);
+    sized!(PssSha512, alg_id::RSA_PSS_SHA512, pss::VerifyingKey<Sha512>, pss::Signature);
+
+    const RSA: [(SignatureScheme, &dyn SignatureVerificationAlgorithm); 6] = [
+        (SignatureScheme::RSA_PKCS1_SHA256, &Pkcs1Sha256), (SignatureScheme::RSA_PKCS1_SHA384, &Pkcs1Sha384),
+        (SignatureScheme::RSA_PKCS1_SHA512, &Pkcs1Sha512), (SignatureScheme::RSA_PSS_SHA256, &PssSha256),
+        (SignatureScheme::RSA_PSS_SHA384, &PssSha384), (SignatureScheme::RSA_PSS_SHA512, &PssSha512),
+    ];
+
+    /// `base` with every RSA verifier replaced by its sized one.
+    pub fn algorithms(base: WebPkiSupportedAlgorithms) -> WebPkiSupportedAlgorithms {
+        static MADE: std::sync::OnceLock<WebPkiSupportedAlgorithms> = std::sync::OnceLock::new();
+        *MADE.get_or_init(|| {
+            let is_rsa = |a: &&dyn SignatureVerificationAlgorithm| a.public_key_alg_id() == alg_id::RSA_ENCRYPTION;
+            let mut all: Vec<&'static dyn SignatureVerificationAlgorithm> = base.all.iter().copied().filter(|a| !is_rsa(a)).collect();
+            all.extend(RSA.iter().map(|r| r.1));
+            let mapping: Vec<(SignatureScheme, &'static [&'static dyn SignatureVerificationAlgorithm])> = base.mapping.iter().map(|&(scheme, algs)| {
+                match RSA.iter().find(|r| r.0 == scheme) {
+                    Some(r) => (scheme, &*Box::leak(vec![r.1].into_boxed_slice())),
+                    None => (scheme, algs),
+                }
+            }).collect();
+            WebPkiSupportedAlgorithms { all: Box::leak(all.into_boxed_slice()), mapping: Box::leak(mapping.into_boxed_slice()) }
+        })
+    }
 }
 
 /// Pinned certificates by host name (lower case). Shared: a clone sees
@@ -666,7 +745,7 @@ mod tests {
         let leaf = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
         let leaf_port = tls_echo(server_cfg(vec![leaf.der().clone(), cert.der().clone()], &leaf_key), false);
         let mut answers = Vec::new();
-        for (name, p) in [("ring", Arc::new(rustls::crypto::ring::default_provider())), ("rustcrypto", Arc::new(rustls_rustcrypto::provider()))] {
+        for (name, p) in [("ring", Arc::new(rustls::crypto::ring::default_provider())), ("web", web_provider())] {
             let dial = |port: u16, pins: Pins, verify: bool| -> String {
                 let mut t = Tls::new(Tcp::new(allow(port)), Trust::with_provider(roots(), pins, p.clone()));
                 t.dial(&tls_target(port, verify));
@@ -706,7 +785,7 @@ mod tests {
         let port = tls_echo(server_cfg(vec![cert.der().clone()], &key), false);
         let (p, host) = pipe();
         let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        let trust = Trust::with_provider(roots, pinned(&cert), Arc::new(rustls_rustcrypto::provider()));
+        let trust = Trust::with_provider(roots, pinned(&cert), web_provider());
         let mut m = Modem::new(Box::new(Tls::new(p, trust)));
         let mut scc = Scc::new();
         let (mut now, mut got) = (0u64, Vec::new());
@@ -805,6 +884,54 @@ mod tests {
         eprintln!("400 bytes went out in {} sends, {wire} bytes on the wire", after.len());
         assert!(after.len() <= 8, "{} sends: {after:?}", after.len());
         assert!(wire < 400 + 8 * 40, "{wire} bytes on the wire for 400");
+    }
+
+    /// An RSA-`bits` CA and a P-256 leaf for localhost it signed, made by
+    /// openssl (ring can't sign with RSA-1024): (CA, leaf, leaf key), DER.
+    fn openssl_chain(bits: u32) -> Option<(CertificateDer<'static>, CertificateDer<'static>, Vec<u8>)> {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("hc-rsa{bits}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let run = |args: &[&str]| Command::new("openssl").args(args).output().ok().filter(|o| o.status.success()).map(|_| ());
+        std::fs::write(p("ext"), "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n").ok()?;
+        run(&["req", "-x509", "-newkey", &format!("rsa:{bits}"), "-nodes", "-keyout", &p("ca.key"), "-out", &p("ca.pem"), "-days", "2", "-subj", "/CN=test CA",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign"])?;
+        run(&["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", &p("leaf.key")])?;
+        run(&["req", "-new", "-key", &p("leaf.key"), "-out", &p("leaf.csr"), "-subj", "/CN=localhost"])?;
+        run(&["x509", "-req", "-in", &p("leaf.csr"), "-CA", &p("ca.pem"), "-CAkey", &p("ca.key"), "-CAcreateserial", "-out", &p("leaf.pem"), "-days", "2", "-sha256", "-extfile", &p("ext")])?;
+        run(&["pkcs8", "-topk8", "-nocrypt", "-in", &p("leaf.key"), "-outform", "DER", "-out", &p("leaf.der")])?;
+        use rustls::pki_types::pem::PemObject;
+        let ca = CertificateDer::from_pem_file(p("ca.pem")).ok()?;
+        let leaf = CertificateDer::from_pem_file(p("leaf.pem")).ok()?;
+        let key = std::fs::read(p("leaf.der")).ok()?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Some((ca, leaf, key))
+    }
+
+    /// Audit F2: the web's provider takes the RSA key sizes the desktop's
+    /// does, 2048 to 8192 bits (rustls-rustcrypto took RSA-1024 and refused
+    /// RSA-4608). Each chain against both providers: the same answers.
+    #[test]
+    fn rsa_key_sizes_are_the_same_on_both_providers() {
+        if std::process::Command::new("openssl").arg("version").output().is_err() {
+            return crate::machine::gate_missing("openssl (to make RSA test chains)");
+        }
+        for (bits, want) in [(1024, false), (2048, true), (4608, true)] {
+            let (ca, leaf, key) = openssl_chain(bits).expect("openssl made the chain");
+            let key = rustls::pki_types::PrivateKeyDer::try_from(key).unwrap();
+            let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().unwrap()
+                .with_no_client_auth().with_single_cert(vec![leaf, ca.clone()], key).unwrap());
+            let port = tls_echo(cfg, false);
+            for (name, p) in [("ring", provider()), ("web", web_provider())] {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(ca.clone()).unwrap();
+                let mut t = Tls::new(Tcp::new(allow(port)), Trust::with_provider(roots, Pins::default(), p));
+                t.dial(&tls_target(port, true));
+                let got = wait(&mut t);
+                assert_eq!(matches!(got, Some(Event::Connected(_))), want, "RSA-{bits} CA, {name}: {got:?}");
+            }
+        }
     }
 
     #[test]
