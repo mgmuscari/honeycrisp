@@ -9,6 +9,8 @@
 //
 //   scripts/build-web.sh && cargo build --release --bin honeycrisp-disk
 //   node scripts/web-fetch-e2e.mjs        (BIN=dir, CHROME=path)
+//   node scripts/web-fetch-e2e.mjs --live # the shipped demo, examples/modem_demo/bsky.py:
+//                                         # Bluesky's public API (the network; by eye)
 import { createServer } from "node:http";
 import { createServer as httpsServer } from "node:https";
 import { spawn, execFileSync } from "node:child_process";
@@ -20,6 +22,7 @@ const root = new URL("..", import.meta.url).pathname;
 const site = join(root, "dist/web");
 const BIN = process.env.BIN ?? join(root, "target/release");
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const LIVE = process.argv.includes("--live");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
 const check = (name, ok, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${ok || !detail ? "" : `: ${detail}`}`); if (!ok) failed++; };
@@ -76,7 +79,9 @@ print('B', 'NO CARRIER' in b)
 print(iigs.serial('ATI\\r', 200, 60).split('LAST: ')[-1].split('\\r')[0])
 print('DONE')
 `);
+if (LIVE) writeFileSync(join(prog, "bsky.py"), readFileSync(join(root, "examples/modem_demo/bsky.py")));
 execFileSync(join(BIN, "honeycrisp-disk"), [prog, join(work, "prog.po")]);
+execFileSync(join(BIN, "honeycrisp-disk"), ["--deck", join(work, "deck.po")]);
 
 // ---- the page, Chrome ----------------------------------------------------------
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
@@ -89,7 +94,7 @@ await new Promise((r) => page.listen(0, "127.0.0.1", r));
 const origin = `http://127.0.0.1:${page.address().port}`;
 const profile = mkdtempSync(join(tmpdir(), "honeycrisp-fetch-chrome-"));
 const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
-  "--no-default-browser-check", "--disable-gpu", "--mute-audio", "--window-size=1280,1000", "--ignore-certificate-errors",
+  "--no-default-browser-check", "--disable-gpu", "--mute-audio", "--window-size=1280,1000", ...(LIVE ? [] : ["--ignore-certificate-errors"]),
   `--ip-address-space-overrides=127.0.0.1:${page.address().port}=public`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const cleanup = () => chrome.kill("SIGKILL");
 process.on("exit", cleanup);
@@ -119,12 +124,14 @@ try {
   await until("the page", `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`);
   await insert(0, join(work, "prog.po"));
   await sleep(500);
+  if (LIVE) { await insert(1, join(work, "deck.po")); await sleep(500); }
   await act("modem");
   await until("the Modem dialog", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);
   await page$(`async () => { const d = document.getElementById("dialog"); const c = [...d.querySelectorAll("label.check")].find((l) => l.querySelector(".t")?.dataset.text.startsWith("Modem on")); if (!c.querySelector("input").checked) c.querySelector("input").click(); [...d.querySelectorAll(".btn .t")].find((t) => t.dataset.text === "Save").closest("button").click(); }`);
   await act("power");
   await until("the machine on", `() => window.honeycrisp.running`);
   await sleep(4000);
+  if (LIVE) { await live(); finish(); }
   await type("import f\n");
   const t0 = Date.now();
   while (!(seen.allow.some((r) => r.method === "POST") && seen.refuse.length) && Date.now() - t0 < 60_000) await sleep(200);
@@ -150,6 +157,26 @@ try {
   console.log(`FAIL ${e.message}`);
   failed++;
 }
-cleanup(); allow.close(); refuse.close(); page.close();
-console.log(failed ? `${failed} FAILED` : "all passed");
-process.exit(failed ? 1 : 0);
+finish();
+
+// The shipped demo against the real API: by eye (the screenshot), and the
+// page's call list must show both requests answered.
+async function live() {
+  await type("import bsky\n");
+  await sleep(90_000);
+  const { data } = await cdp("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(work, "web-bsky-demo.png"), Buffer.from(data, "base64"));
+  console.log(`     ${join(work, "web-bsky-demo.png")}`);
+  await act("modem");
+  await until("the Modem dialog again", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);
+  const calls = await page$(`async () => [...document.querySelectorAll("#dialog fieldset .note .t")].map((t) => t.dataset.text)`);
+  console.log(`     calls: ${JSON.stringify(calls)}`);
+  check("the profile, fetched by the page", calls.some((c) => c.startsWith("https://public.api.bsky.app: CONNECT") && c.includes("getProfile -> 200")), JSON.stringify(calls));
+  check("the feed, fetched by the page", calls.some((c) => c.startsWith("https://public.api.bsky.app: CONNECT") && c.includes("getAuthorFeed -> 200")), JSON.stringify(calls));
+}
+
+function finish() {
+  cleanup(); allow.close(); refuse.close(); page.close();
+  console.log(failed ? `${failed} FAILED` : "all passed");
+  process.exit(failed ? 1 : 0);
+}

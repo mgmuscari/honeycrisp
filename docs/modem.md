@@ -59,11 +59,63 @@ drive 1 and the library disk in drive 2, turn the modem on, then type
 `import https`. It fetches example.com over verified TLS and shows the
 status, a few headers, the title and the size.
 
+## HTTPS without a relay: fetch mode, json and http
+
+`ATDT https://host[:port]` is one HTTP request a call, on the desktop and
+on the web alike. The guest writes one HTTP/1.1 request and gets back
+`HTTP/1.1 <status> <reason>`, the headers, a Content-Length and the body,
+then NO CARRIER.
+
+- **Executors.** On the web the page's `fetch` makes the request, so no
+  relay is needed. It sends no cookies, no referrer and no cache, and the
+  site must allow web pages (CORS); Bluesky's APIs do. On the desktop the
+  modem's own HTTP/1.1 client makes it over verified TLS.
+- **What the modem changes.**
+  - Headers a page may not set (Cookie, Host, Origin and the rest) are
+    dropped and logged.
+  - Bodies are capped: 64 KB up, 1 MB down.
+  - Redirects are followed (at most 5), and `X-Honeycrisp-Final-URL` says
+    where they ended.
+  - Each call is logged with its method, path and status.
+- **On the web:**
+  - The deny list sees only the first host, since the browser follows
+    redirects itself (the final URL is logged).
+  - A refusal is NO CARRIER, and ATI gives the reason "CORS, network or
+    certificate; the browser doesn't say which".
+  - A pinned host refuses `https://`, because the browser can't use the
+    pin.
+
+From Threadsnake, the library disk's `json` and `http` do this for you
+(cards: `/DECK/json/CARD.txt`, `/DECK/http/CARD.txt`):
+
+```python
+import http
+r = http.get('https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=bsky.app')
+p = r.json()
+print(http.ascii(p['displayName']), p['followersCount'])
+```
+
+- `r.text` is the body with each non-ASCII character as `?` (the screen
+  is ASCII), and `r.content` keeps the bytes. Both `.text` and
+  `http.ascii` take about a second a kilobyte, so `json()` a big body and
+  convert only what you print.
+- **Credentials.** An attached agent's model is shown the screen and every
+  global's repr. Type a password into `http.getpass()`, which doesn't echo
+  it and returns a `Secret`, and keep the login in the `Session`
+  `http.atproto_login` returns. The agent's code can still use either, so
+  detach it before logging in if that matters.
+
+**The demo:** `examples/modem_demo/bsky.py`. On the same disk as
+`https.py`, type `import bsky` to see Bluesky's own profile and its five
+latest posts, from the public API with no login. It takes about half a
+minute.
+
 ## AT commands
 
 | Command | Does |
 |---|---|
 | `ATDT host[:port]` | Dial over TCP (port 23 by default). `ATD"host:port"` and `ATDP` work too. Spaces and quotes are dropped. |
+| `ATDT https://host[:port]` | Fetch mode: one HTTP request a call, desktop and web (above). |
 | `ATDT tls://host[:port]` | Dial with TLS done by Honeycrisp (port 443 by default). `,0` after it skips the certificate check for this call, and the log says so. |
 | `ATDT wss://…` | (web) A WebSocket service, directly. |
 | `AT+TLS=host[,0]` | Upgrade the call that's up, from command mode. CONNECT once it's secured; otherwise NO CARRIER and a hang-up. Plaintext that arrived before the upgrade is discarded, never delivered after it. |
@@ -117,11 +169,15 @@ Pages can't open TCP, so on the web the modem dials through
 ## Tests
 
 - Rust, all localhost: `cargo test --release --lib modem relay` and
-  `cargo test --release --test threadsnake_socket`. The second includes a
-  CPython oracle: one program on python3 and on the machine against the
-  same echo server.
+  `cargo test --release --test threadsnake_socket` and `--test
+  threadsnake_http`. The socket and json tests each include a CPython
+  oracle: one program on python3 and on the machine. The http tests run
+  the shipped Bluesky demo against a localhost server.
 - The page: `node --test web/tests/` (with `RELAY=` the relay binary).
 - The browser end to end: build first (`scripts/build-web.sh`, plus
   `cargo build --release --bin honeycrisp-relay --bin honeycrisp-disk`), then
   run `node scripts/web-modem-e2e.mjs`, which uses localhost servers only. Its
   `--live` mode runs the demo against example.com instead.
+  `node scripts/web-fetch-e2e.mjs` checks fetch mode in the page against
+  localhost servers: no cookie, no referrer, a CORS refusal. Its `--live`
+  mode runs the Bluesky demo.

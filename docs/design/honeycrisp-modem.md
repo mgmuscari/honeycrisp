@@ -346,3 +346,42 @@ local echo server through real sockets):
      the user and never get written to a disk.
    - **Demo:** a public Bluesky profile and the latest posts from a feed,
      from Threadsnake, on desktop and web.
+
+## Built in U9 (where it differs from decision 8, and why)
+
+- **One HTTP mode, two executors** (#L10, reviewer #13). On both platforms
+  the core does the parsing, the filter, the caps, the log and the answer
+  the guest gets (`src/modem/https.rs`). Only the executor differs:
+  - the web: the page's `fetch` (credentials omit, no referrer, CORS,
+    redirects followed, no cache);
+  - the desktop: a minimal HTTP/1.1 client over the native TLS. It sends
+    identity encoding and Connection: close, de-chunks the body, and
+    follows up to 5 redirects with the destination policy checked on
+    each hop.
+  The desktop does not pass the request through as written, as decision 8
+  had it.
+- **Honest answers.**
+  - The reason phrase comes from a status table.
+  - Content-Encoding and Transfer-Encoding are stripped, since the body is
+    already decoded.
+  - A redirect adds `X-Honeycrisp-Final-URL`.
+  - The refusal's reason is "CORS, network or certificate; the browser
+    doesn't say which", since a page can't tell them apart.
+  - On the web, a pinned host refuses `https://`: the browser would check
+    against its own roots, not the pin.
+- **The web's deny list sees only the first host.** The browser follows
+  redirects itself; the final URL is logged.
+- **Credentials** (#L11, verifier #19, reviewer #14). `http.getpass`
+  reads without echo and returns a `Secret`, and `Session` reprs hide the
+  token. The pin types the password at the keyboard and checks the screen,
+  the serial output and the globals' reprs. An attached agent's code can
+  still use a credential; the card says to detach it first.
+- **The carrier outlives the data** (a83b219). A remote close used to drop
+  DCD while received bytes were still queued, which sent the socket
+  library down its end-of-call path on every recv: 104 s for a 36 KB
+  response. DCD now stays up until those bytes are delivered.
+- **The UTF-8 rule costs time.** `.text` and `http.ascii` run in the
+  interpreter at about a second a kilobyte. The demo converts only what
+  it prints, and takes 33 s of machine time for a profile and five posts
+  (a 40 KB feed).
+
