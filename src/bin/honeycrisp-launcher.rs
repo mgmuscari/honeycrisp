@@ -576,6 +576,28 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", emulator_path().display()))
 }
 
+/// The saved settings at `path`, and a one-line notice when there's
+/// something to say. Missing: the defaults. Unreadable: the file is moved
+/// to `launcher.json.bad-<stamp>` first, so the next save can't overwrite
+/// the machines in it. The bool is whether saving may go ahead: false
+/// when it couldn't be moved (the notice says so).
+fn read_saved(path: &std::path::Path, stamp: u64) -> (Saved, Option<String>, bool) {
+    let Ok(data) = std::fs::read(path) else { return (Saved::default(), None, true) };
+    match serde_json::from_slice::<Saved>(&data) {
+        Ok(s) => (s, None, true),
+        Err(e) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let bad = path.with_file_name(format!("{name}.bad-{stamp}"));
+            let (note, may_save) = match std::fs::rename(path, &bad) {
+                Ok(()) => (format!("{name} couldn't be read ({e}); kept as {}, starting from the defaults",
+                    bad.file_name().unwrap().to_string_lossy()), true),
+                Err(re) => (format!("{name} couldn't be read ({e}) or set aside ({re}); not saving over it"), false),
+            };
+            (Saved::default(), Some(note.replace('\n', " ")), may_save)
+        }
+    }
+}
+
 struct Running {
     name: String,
     child: Child,
@@ -588,17 +610,18 @@ struct App {
     relay: Option<Child>,
     status: String,
     renaming: Option<String>,
+    /// An unreadable launcher.json that couldn't be set aside: never
+    /// overwritten.
+    save_off: bool,
 }
 
 impl App {
     fn load() -> Self {
-        let saved: Saved = std::fs::read(settings_path())
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        let mut saved = saved;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let (mut saved, note, may_save) = read_saved(&settings_path(), stamp);
+        let save_off = !may_save;
         migrate(&mut saved);
-        let mut app = App { saved, running: vec![], relay: None, status: String::new(), renaming: None };
+        let mut app = App { saved, running: vec![], relay: None, status: note.unwrap_or_default(), renaming: None, save_off };
         if app.saved.configs.is_empty() {
             app.saved.configs.push(Config::new("Palimpsest (built-in ROM)"));
         }
@@ -607,6 +630,7 @@ impl App {
     }
 
     fn save(&mut self) {
+        if self.save_off { return; }
         let res = std::fs::create_dir_all(support_dir())
             .and_then(|_| std::fs::write(settings_path(), serde_json::to_vec_pretty(&self.saved).unwrap()));
         if let Err(e) = res {
@@ -1245,6 +1269,33 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Verifier #18 via the lead: a launcher.json that doesn't parse was
+    /// replaced by the defaults at the next save, losing every machine.
+    /// It's kept beside it as launcher.json.bad-<stamp>, and said.
+    #[test]
+    fn an_unreadable_launcher_json_is_kept_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("hc-launcher-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+
+        let (saved, note, ok) = read_saved(&path, 7);
+        assert!(saved.configs.is_empty() && note.is_none() && ok, "missing: the defaults, quietly");
+
+        std::fs::write(&path, b"{\"configs\": [{\"name\": \"Mine\"").unwrap();
+        let (saved, note, ok) = read_saved(&path, 1234);
+        assert!(saved.configs.is_empty() && ok, "the defaults; saving may go ahead (the old file is safe)");
+        let note = note.expect("a notice");
+        assert!(note.contains("launcher.json.bad-1234") && !note.contains('\n'), "{note}");
+        assert!(!path.exists(), "moved aside, so a save can't overwrite it");
+        assert_eq!(std::fs::read(dir.join("launcher.json.bad-1234")).unwrap(), b"{\"configs\": [{\"name\": \"Mine\"");
+
+        std::fs::write(&path, serde_json::to_vec(&Saved::default()).unwrap()).unwrap();
+        let (_, note, _) = read_saved(&path, 99);
+        assert!(note.is_none(), "a good file: no notice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn config_roundtrips_through_json() {
