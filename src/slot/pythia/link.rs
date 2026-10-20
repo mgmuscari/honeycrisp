@@ -114,6 +114,12 @@ struct Shared {
     /// The drives' catalog: asked for, then delivered at a frame wrap.
     want_cat: bool,
     catalog: String,
+    /// The screen's text picture: asked for, then delivered at a frame wrap.
+    want_pic: bool,
+    picture: String,
+    /// A stop of the agent's code (run): asked for, then whether code ran.
+    want_stop: bool,
+    stopped: bool,
     /// What the user typed into the running session, not yet read (P7).
     said: VecDeque<String>,
     /// The user's take-over (P7 (3)): asked for, and the machine holding.
@@ -207,6 +213,22 @@ impl Backend for LinkBackend {
 
     fn disk_catalog(&mut self, text: &str) {
         self.0.with(|s| { s.catalog = text.to_string(); s.want_cat = false; });
+    }
+
+    fn wants_picture(&self) -> bool {
+        self.0.with(|s| s.want_pic)
+    }
+
+    fn screen_picture(&mut self, text: &str) {
+        self.0.with(|s| { s.picture = text.to_string(); s.want_pic = false; });
+    }
+
+    fn wants_stop(&self) -> bool {
+        self.0.with(|s| s.want_stop)
+    }
+
+    fn code_stopped(&mut self, running: bool) {
+        self.0.with(|s| { s.stopped = running; s.want_stop = false; });
     }
 
     fn pause(&mut self, p: Option<&Pause>) {
@@ -472,6 +494,34 @@ impl Env for WebEnv {
     async fn propose(&mut self, a: super::Action) -> Result<Verdict, String> {
         if self.cancelled() { return Err("cancelled".into()); }
         self.emit(Event::Propose(a));
+        self.verdict().await
+    }
+
+    async fn propose_until(&mut self, a: super::Action, limit: Duration) -> Result<Option<Verdict>, String> {
+        if self.cancelled() { return Err("cancelled".into()); }
+        self.emit(Event::Propose(a));
+        let until = self.frames() + (limit.as_millis() as u64 * FPS).div_ceil(1000);
+        loop {
+            if let Some(v) = self.link.with(|s| s.results.pop_front()) {
+                if self.late > 0 { self.late -= 1; continue; }
+                return Ok(Some(v));
+            }
+            if self.cancelled() { return Err("cancelled".into()); }
+            if self.frames() >= until { return Ok(None); }
+            next_poll().await;
+        }
+    }
+
+    async fn stop_code(&mut self) -> bool {
+        self.link.with(|s| { s.want_stop = true; s.stopped = false; });
+        let until = self.frames() + FRAME_FRAMES;
+        while self.link.with(|s| s.want_stop) && !self.cancelled() && self.frames() < until {
+            next_poll().await;
+        }
+        self.link.with(|s| { let asked = std::mem::take(&mut s.want_stop); !asked && s.stopped })
+    }
+
+    async fn verdict(&mut self) -> Result<Verdict, String> {
         let until = self.frames() + VERDICT_FRAMES;
         loop {
             if let Some(v) = self.link.with(|s| s.results.pop_front()) {
@@ -528,6 +578,15 @@ impl Env for WebEnv {
             next_poll().await;
         }
         self.link.with(|s| if std::mem::take(&mut s.want_cat) { String::new() } else { s.catalog.clone() })
+    }
+
+    async fn picture(&mut self) -> String {
+        self.link.with(|s| s.want_pic = true);
+        let until = self.frames() + FRAME_FRAMES;
+        while self.link.with(|s| s.want_pic) && !self.cancelled() && self.frames() < until {
+            next_poll().await;
+        }
+        self.link.with(|s| if std::mem::take(&mut s.want_pic) { String::new() } else { s.picture.clone() })
     }
 
     fn pause(&self) -> Option<Pause> {
@@ -963,5 +1022,254 @@ in <module>, line 5"), "{p}");
             assert!(polls < 100);
         }
         assert_eq!(polls, 30, "half a second is 30 frames");
+    }
+
+    /// What call `i`'s turn showed the model (its user message's text).
+    fn turn(page: &Page, i: usize) -> String {
+        let c = &page.asked[i]["messages"][1]["content"];
+        c.as_str().map(str::to_string).unwrap_or_else(|| c[0]["text"].as_str().unwrap().to_string())
+    }
+
+    /// A blank 800K disk named W in 3.5" drive 1: '/' is its root.
+    fn with_blank_disk(m: &mut Iigs) {
+        let img = crate::prodos::build_at(&[], "W", crate::prodos::BLOCKS_800K, [0; 4]).unwrap();
+        m.insert_disk(0, &img, "w.po").unwrap();
+    }
+
+    /// The same checksum on the host and in Threadsnake (no floats there).
+    fn sum(b: &[u8]) -> u64 {
+        b.iter().enumerate().map(|(i, &c)| c as u64 * (i as u64 % 251 + 1)).sum::<u64>() % 1_000_003
+    }
+    const SUM: &str = "sum(ord(c) * (i % 251 + 1) for i, c in enumerate(t)) % 1000003";
+
+    fn act(d: &str, input: &[String]) -> String {
+        json!({ "thought": "t", "do": d, "input": input }).to_string()
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_write_reads_back_byte_for_byte_and_an_edit_must_find_its_lines_once() {
+        // Maddy's minesweeper run (2026-10-20): ~35 steps kept a program
+        // as a list of lines, six lost to quoting. write and edit take the
+        // lines verbatim; the guest's own open() reads them back as sent.
+        let (mut m, mut d, mut w) = palimpsest("write a file");
+        with_blank_disk(&mut m);
+        let small = strings(&["s = 'it\\'s'", "print(\"a 'b' \\\\ c\")", "\tx = 1  # tab"]);
+        let mut big: Vec<String> = (0..120).map(|i| format!("LINE_{i:03} = 'quote \" and \\' and \\\\ ok'  # {i}")).collect();
+        big.insert(50, "def twin():".into());
+        big.insert(51, "    return 1".into());
+        big.insert(60, "def other():".into());
+        big.insert(61, "    return 1".into());
+        let text = |l: &[String]| l.iter().flat_map(|x| x.bytes().chain([b'\n'])).collect::<Vec<u8>>();
+        let (small_text, big_text) = (text(&small), text(&big));
+        assert!(big_text.len() > 4000, "several execs' worth: {}", big_text.len());
+        let mut wr = vec!["/W/S.py".to_string()];
+        wr.extend(small.iter().cloned());
+        let mut wb = vec!["/W/BIG.py".to_string()];
+        wb.extend(big.iter().cloned());
+        let check = strings(&["t = open('/W/BIG.py').read()", &format!("print(len(t), {SUM})")]);
+        let mut page = Page::new(&[
+            act("write", &wr),
+            reply("eval", &["open('/W/S.py').read()"]),
+            act("write", &wb),
+            act("exec", &check),
+            act("edit", &strings(&["/W/BIG.py", "<<<", "    return 1", "===", "    return 3", ">>>"])),
+            act("edit", &strings(&["/W/BIG.py", "<<<", "def twin():", "    return 1", "===", "def twin():", "    return 2", ">>>"])),
+            act("edit", &strings(&["/W/BIG.py", "<<<", "def nowhere():", "===", "pass", ">>>"])),
+            act("exec", &check),
+            act("read", &strings(&["/W/BIG.py", "50-53"])),
+            reply("done", &["The files are written."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("The files are written.".into())));
+        let t1 = turn(&page, 1);
+        assert!(t1.contains(&format!("write /W/S.py: wrote 3 lines ({} bytes)", small_text.len())), "{t1}");
+        let t2 = turn(&page, 2);
+        let want = super::super::files::literal(&small_text);
+        assert!(t2.contains(&format!("eval open('/W/S.py').read(): = {want}")), "the guest reads what was sent: {want}\n{t2}");
+        let t4 = turn(&page, 4);
+        assert!(t4.contains(&format!("printed \"{} {}\\x0A\"", big_text.len(), sum(&big_text))), "byte for byte: {t4}");
+        let t5 = turn(&page, 5);
+        assert!(t5.contains("edit /W/BIG.py: not changed: the old lines are in the file 2 times (at lines 52, 62)"), "{t5}");
+        let t6 = turn(&page, 6);
+        assert!(t6.contains("edit /W/BIG.py: lines 51-52 (2 lines) became 2 lines; it has 124 lines now"), "{t6}");
+        let t7 = turn(&page, 7);
+        assert!(t7.contains("edit /W/BIG.py: not changed: the old lines are not in the file (no line of the file is its first line)"), "{t7}");
+        let mut edited = big.clone();
+        edited[51] = "    return 2".into();
+        let et = text(&edited);
+        let t8 = turn(&page, 8);
+        assert!(t8.contains(&format!("printed \"{} {}\\x0A\"", et.len(), sum(&et))), "one edit made, the refused ones none: {t8}");
+        let t9 = turn(&page, 9);
+        assert!(t9.contains("read /W/BIG.py: lines 50-53 of 124"), "{t9}");
+        assert!(t9.contains("51| def twin():\n  52|     return 2\n  53| LINE_050"), "{t9}");
+        assert!(!t9.contains("_fr") && !t9.contains("_f:"), "the host's names are gone from the globals: {t9}");
+        // Nothing printed on the screen: the reads are EVALs.
+        assert!(!crate::threadsnake::screen(&m).iter().any(|l| l.contains("LINE_0")), "{}", crate::threadsnake::screen(&m).join("\n"));
+        let img = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+        assert!(crate::prodos::check(&img).ok(), "{:?}", crate::prodos::check(&img));
+    }
+
+    #[test]
+    fn a_look_shows_the_super_hi_res_screen_as_roles_and_the_model_decides_in_the_same_step() {
+        // Maddy's run (2026-10-20): cells drawn black on black, and 16
+        // steps of looks whose screenshots came a turn late. On the real
+        // ROM and deck: amber's desk, a window body, a DIM cell; the look's
+        // re-query carries the picture, and is the same step.
+        let (mut m, mut d, mut w) = palimpsest("draw a cell");
+        m.insert_disk(1, &crate::deck::image().unwrap(), "deck.po").unwrap();
+        let mut page = Page::new(&[
+            act("exec", &strings(&["import deck, iigs", "deck.start(320, 'amber')", "iigs.fill(40, 40, 159, 119, deck.screen.BG)",
+                "iigs.fill(48, 56, 63, 71, deck.screen.DIM)"])),
+            reply("look", &[]),
+            reply("done", &["The cell is drawn."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("The cell is drawn.".into())));
+        let t = turn(&page, 2);
+        assert!(t.contains("palette 0 holds deck's 'amber' theme, so a letter is a role"), "{t}");
+        let row = |r: usize| t.lines().filter_map(|l| l.strip_prefix("  |")).nth(r).unwrap().to_string();
+        assert_eq!(row(0), format!("{}|", "D".repeat(80)), "{t}");
+        assert_eq!(row(7), format!("{}BBdddd{}{}|", "D".repeat(10), "B".repeat(24), "D".repeat(40)), "{t}");
+        assert!(t.contains("legend: D DESK $100, B BG $000, d DIM $640"), "{t}");
+        assert!(page.asked[2]["messages"][1]["content"][1]["type"] == "image_url", "and the screenshot");
+        // The look and the decision after it are one step in the log.
+        let calls: Vec<u64> = d.take_lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|l| l["type"] == "call").map(|l| l["step"].as_u64().unwrap()).collect();
+        assert_eq!(calls, [1, 2, 2], "{calls:?}");
+    }
+
+    #[test]
+    fn run_stops_a_program_that_loops_forever_at_its_seconds_and_the_session_goes_on() {
+        // Maddy's run (2026-10-20): MINES.main() (deck.run()) held the
+        // machine until the 60 s no-answer. run lets it go N seconds, then
+        // stops it through the ROM's own exec timeout, sooner; the screen
+        // at that moment comes with the next turn.
+        let (mut m, mut d, mut w) = palimpsest("run the game");
+        let spin = strings(&["import iigs", "def spin():", "    iigs.shr(320)", "    iigs.fill(0, 0, 159, 199, 15)", "    n = 0", "    while True:", "        n += 1"]);
+        let stubborn = strings(&["def stubborn():", "    try:", "        while True:", "            pass", "    except TimeoutError:", "        print('caught')",
+            "    while True:", "        pass"]);
+        let mut page = Page::new(&[
+            act("exec", &spin),
+            act("run", &strings(&["spin()", "2"])),
+            act("exec", &stubborn),
+            act("run", &strings(&["stubborn()", "1"])),
+            act("run", &strings(&["print(6 * 7)"])),
+            reply("eval", &["1 + 1"]),
+            reply("done", &["It ran."]),
+        ]);
+        let mut frames = vec![];
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, d| { frames.push((d.link.with(|s| s.next_call), d.link.with(|s| s.frames))); false });
+        assert_eq!(end, Some(SessionEnd::Done("It ran.".into())));
+        // How long each call's step took, in frames: call k's posting to call k+1's.
+        let at = |k: u64| frames.iter().find(|f| f.0 == k).unwrap().1;
+        let spun = at(3) - at(2);
+        assert!((120..400).contains(&spun), "run spin() 2 s took {spun} frames, not the exec's 1,800");
+        let t = turn(&page, 2);
+        assert!(t.contains("run spin(): still running at 2 s, so it was stopped there (a TimeoutError in its code;"), "{t}");
+        assert!(t.contains("in spin, line 6") || t.contains("in spin, line 7"), "where it was: {t}");
+        assert!(t.contains("At 2 s into your run, before it was stopped:\nPICTURE (") && t.contains("|FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF0000"), "the screen then: {t}");
+        assert!(page.asked[2]["messages"][1]["content"][1]["type"] == "image_url", "and its screenshot");
+        let caught = at(5) - at(4);
+        assert!((60..300).contains(&caught), "a caught stop ends a second later: {caught} frames");
+        let t = turn(&page, 4);
+        assert!(t.contains("run stubborn(): still running at 1 s, so it was stopped there") && t.contains("printed \"caught\\x0A\""), "{t}");
+        let t = turn(&page, 5);
+        assert!(t.contains("run print(6 * 7): it ended within 5 s: printed \"42\\x0A\""), "{t}");
+        assert!(turn(&page, 6).contains("eval 1 + 1: = 2"), "the session goes on: {}", turn(&page, 6));
+    }
+
+    #[test]
+    fn a_big_write_and_its_read_back_fit_the_exec_clock() {
+        // One write() of 46 KB ran past the 60 s no-answer (a write()
+        // doesn't take the exec's 30 s timeout), though the file landed:
+        // so a big file is written a part per exec. Measured 2026-10-20:
+        // 46,090 bytes in 5,943 frames (~99 s), read back in 1,237.
+        let (mut m, mut d, mut w) = palimpsest("write a big file");
+        with_blank_disk(&mut m);
+        let mut big = vec!["/W/BIG.py".to_string()];
+        big.extend((0..700).map(|i| format!("ROW_{i:04} = 'a line of a fairly long program, as games are'  # {i}")));
+        let mut page = Page::new(&[act("write", &big), act("read", &strings(&["/W/BIG.py", "700"])), reply("done", &["It is written."])]);
+        let mut frames = vec![];
+        run(&mut m, &mut d, &mut w, &mut page, |_, d| { frames.push((d.link.with(|s| s.next_call), d.link.with(|s| s.frames))); false });
+        let at = |k: u64| frames.iter().find(|f| f.0 == k).unwrap().1;
+        let (wrote, read) = (at(2) - at(1), d.link.with(|s| s.frames) - at(2));
+        eprintln!("a {}-byte write: {wrote} frames; its read: {read} frames", big[1..].iter().map(|l| l.len() + 1).sum::<usize>());
+        assert!(turn(&page, 1).contains("write /W/BIG.py: wrote 700 lines"), "{}", turn(&page, 1));
+        assert!(turn(&page, 2).contains("700| ROW_0699"), "{}", turn(&page, 2));
+        assert!(turn(&page, 2).contains("0 of 0"), "no names left: {}", turn(&page, 2));
+    }
+
+    /// A web run log's opening steps, replayed on the real ROM against the
+    /// replies the model gave (no model is called): what the agent is shown
+    /// now, for those same decisions. PYTHIA_REPLAY=the .jsonl (its first
+    /// run), PYTHIA_REPLAY_STEPS=how many (6); its disks are DECK in 3.5"
+    /// drive 1 and a blank MINESWPR in drive 2, as Maddy's minesweeper run.
+    #[test]
+    #[ignore = "needs PYTHIA_REPLAY, a run log"]
+    fn replay_a_run_logs_opening_steps() {
+        let path = std::env::var("PYTHIA_REPLAY").expect("PYTHIA_REPLAY: a run log (.jsonl)");
+        let n: usize = std::env::var("PYTHIA_REPLAY_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
+        let log: Vec<serde_json::Value> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let first = log[0]["run"].clone();
+        let goal = log[0]["goal"].as_str().unwrap().to_string();
+        let mut replies: Vec<String> = log.iter().filter(|l| l["type"] == "call" && l["run"] == first)
+            .map(|l| l["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string()).take(n).collect();
+        replies.push(reply("done", &["The replay is over."]));
+        let (mut m, mut d, mut w) = palimpsest(&goal);
+        m.insert_disk(0, &crate::deck::image().unwrap(), "deck.po").unwrap();
+        m.insert_disk(1, &crate::prodos::build_at(&[], "MINESWPR", crate::prodos::BLOCKS_800K, [0; 4]).unwrap(), "m.po").unwrap();
+        let mut page = Page::new(&replies);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let system = page.asked[0]["messages"][0]["content"].as_str().unwrap().to_string();
+        eprintln!("SYSTEM PROMPT's actions:\n{}", system.lines().filter(|l| l.starts_with("- ")).collect::<Vec<_>>().join("\n"));
+        eprintln!("SCHEMA's actions: {}", page.asked[0]["response_format"]["json_schema"]["schema"]["properties"]["do"]["enum"]);
+        let last = turn(&page, page.asked.len() - 1);
+        eprintln!("THE LAST TURN's HISTORY:\n{}", &last[last.find("HISTORY").unwrap()..]);
+        for a in ["do \"look\"", "do \"run\"", "do \"read\"", "do \"write\"", "do \"edit\""] { assert!(system.contains(a), "{a}"); }
+        assert!(turn(&page, 0).contains("Own widgets: subclass Widget"), "the card's recipe is in the first turn");
+    }
+
+    #[test]
+    fn a_write_to_a_full_or_write_protected_disk_is_refused_and_the_disk_kept() {
+        let (mut m, mut d, mut w) = palimpsest("write a file");
+        // A disk with a few blocks free, and a file already on it.
+        let blank = crate::prodos::build_at(&[], "W", crate::prodos::BLOCKS_800K, [0; 4]).unwrap();
+        let free = crate::prodos::Volume::new(&blank).free_blocks();
+        let f = |n: &str, b: Vec<u8>| crate::prodos::Node::File(n.into(), b);
+        let fill = vec![b'x'; (free - 30) * 512];
+        let img = crate::prodos::build_at(&[f("FILL.txt", fill), f("OLD.py", b"old = 1\n".to_vec())], "W", crate::prodos::BLOCKS_800K, [0; 4]).unwrap();
+        let left = crate::prodos::Volume::new(&img).free_blocks();
+        assert!(left < 25, "{left} blocks free");
+        m.insert_disk(0, &img, "w.po").unwrap();
+        let big: Vec<String> = std::iter::once("/W/OLD.py".to_string()).chain((0..400).map(|i| format!("V{i} = {i}  # {}", "pad".repeat(8)))).collect();
+        let mut page = Page::new(&[
+            act("write", &big),
+            reply("eval", &["open('/W/OLD.py').read()"]),
+            reply("done", &["The disk is full."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("The disk is full.".into())));
+        let t1 = turn(&page, 1);
+        assert!(t1.contains("write /W/OLD.py: not written: OSError: [Errno 28] No space left on device"), "{t1}");
+        let t2 = turn(&page, 2);
+        assert!(t2.contains("= 'old = 1\\n'"), "the old file as it was: {t2}");
+        assert!(!t2.contains("_f:"), "{t2}");
+        let img = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+        assert!(crate::prodos::check(&img).ok(), "{:?}", crate::prodos::check(&img));
+
+        // Write-protected: refused, and nothing written.
+        let (mut m, mut d, mut w) = palimpsest("write a file");
+        with_blank_disk(&mut m);
+        m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true;
+        let before = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+        let mut page = Page::new(&[act("write", &strings(&["/W/NEW.py", "x = 1"])), reply("done", &["It is write-protected."])]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let t1 = turn(&page, 1);
+        assert!(t1.contains("write /W/NEW.py: not written: OSError: [Errno 30] Read-only file system"), "{t1}");
+        assert!(m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image() == before, "nothing written");
     }
 }

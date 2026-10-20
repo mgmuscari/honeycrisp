@@ -62,6 +62,16 @@ pub trait SlotCard {
     fn wants_catalog(&self) -> bool { false }
     /// What each drive holds, a line a drive with a disk (`prodos::catalog`).
     fn disk_catalog(&mut self, _text: &str) {}
+    /// Wants a text picture of the super hi-res screen (an agent's look).
+    /// NOT-FROM-SCHEMATIC: an emulator tap, as the catalog's.
+    fn wants_picture(&self) -> bool { false }
+    /// The picture (`slot::pythia::picture`), or "" when super hi-res is off.
+    fn screen_picture(&mut self, _text: &str) {}
+    /// Wants the agent's code in flight stopped now, by the ROM's own
+    /// exec timeout (Pythia's run). NOT-FROM-SCHEMATIC: an emulator tap.
+    fn wants_stop(&self) -> bool { false }
+    /// Whether there was code to stop.
+    fn code_stopped(&mut self, _running: bool) {}
     fn drive_busy(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}

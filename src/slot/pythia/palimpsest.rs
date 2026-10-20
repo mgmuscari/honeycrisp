@@ -26,7 +26,8 @@ pub enum CodeAct {
     EvalIn(u16, String),
     /// Read the session's state now (it comes with every look too).
     State,
-    /// Attach a screenshot to the next look (only with vision).
+    /// See the screen now: the screenshot (with vision) and the text
+    /// picture, then decide again in the same step (`Outcome::Again`).
     Look,
     /// The open pause's frames and their locals (P6).
     Frames,
@@ -51,14 +52,26 @@ pub enum CodeAct {
     /// Write these definitions, with the module-level constants, to the
     /// disk as NAME.py through the guest's `save` (U0).
     Save(String, Vec<String>),
+    /// A file's lines, numbered: all, or a range (from, to) (`files`).
+    Read(String, (usize, Option<usize>)),
+    /// Replace or make a file with this text, given verbatim (`files`).
+    Write(String, Vec<u8>),
+    /// Change whole lines of a file, each block's old lines found once.
+    Edit(String, Vec<super::files::Change>),
+    /// Run a statement for at most these seconds; still running then, it
+    /// is stopped by the ROM's own exec timeout, the screen taken first.
+    Run(String, u64),
 }
 
 #[derive(Default)]
 pub struct Palimpsest {
-    /// The backend can see the screen: `look` is offered.
+    /// The backend can see the screen: a look attaches the screenshot.
     vision: bool,
-    /// A `look` asked for the screenshot with the next observation.
+    /// A `look` asked for the screen with the next observation.
     look: bool,
+    /// The screen as a `run` saw it when it stopped the code (when, the
+    /// screenshot, the picture): shown with the next observation instead.
+    seen: Option<(u64, Option<super::wire::Frame>, String)>,
     /// What `source` pinned, oldest first: shown with every look until
     /// redefined or unsourced, so a working set stays in view (U0).
     pinned: Vec<String>,
@@ -68,7 +81,7 @@ pub struct Palimpsest {
 
 impl Palimpsest {
     pub fn new(vision: bool) -> Self {
-        Palimpsest { vision, look: false, pinned: vec![], budget: Budget::default() }
+        Palimpsest { vision, look: false, seen: None, pinned: vec![], budget: Budget::default() }
     }
 
     /// The context size's budgets (`Config::budget`).
@@ -301,10 +314,12 @@ impl Profile for Palimpsest {
     fn system_prompt(&self, cfg: &Config) -> String {
         let (head, rest) = SYSTEM.split_once("- NOTEBOOK:").expect("the turn's parts");
         let mut p = String::from(head);
-        if self.vision { p.push_str(SCREEN); }
+        p.push_str(if self.vision { SCREEN } else { PICTURE_ONLY });
         p.push_str("- NOTEBOOK:");
         p.push_str(rest);
-        if self.vision { p.push_str(LOOK); }
+        p.push_str(LOOK);
+        p.push_str(RUN);
+        p.push_str(FILES);
         p.push_str(SOURCE);
         p.push_str(PAUSES);
         p.push_str(ACTIONS);
@@ -320,9 +335,8 @@ impl Profile for Palimpsest {
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
-        let mut kinds = vec!["exec", "eval", "state"];
-        if self.vision { kinds.push("look"); }
-        kinds.extend(["source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
+        let mut kinds = vec!["exec", "eval", "state", "look", "run"];
+        kinds.extend(["read", "write", "edit", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -342,18 +356,41 @@ impl Profile for Palimpsest {
 
     async fn observe<E: Env>(&mut self, env: &mut E, _cfg: &Config, _settle: bool) -> Result<Observation, String> {
         let mut text = String::new();
-        let frame = if std::mem::take(&mut self.look) { env.look().await.0 } else { None };
+        let looking = std::mem::take(&mut self.look);
+        let seen = self.seen.take();
+        let (looking, frame, picture, when) = match seen {
+            // A run's moment, rather than now (the code it stopped may
+            // have put the text screen back since).
+            Some((n, frame, picture)) => (true, frame, picture, Some(n)),
+            None => {
+                let frame = if looking && self.vision { env.look().await.0 } else { None };
+                (looking, frame, if looking { env.picture().await } else { String::new() }, None)
+            }
+        };
         // The card's pause, from the guest's PAUSED note: the one truth
         // (mailbox #15), so no look asks FRAMES.
         if let Some(p) = env.pause() {
             text.push_str(&format!("Paused: {}\n\n", p.summary()));
         }
-        if frame.is_some() { text.push_str("SCREEN: the attached image, as the display shows it now.\n\n"); }
+        match (frame.is_some(), when) {
+            (true, Some(n)) => text.push_str(&format!("SCREEN: the attached image, as the display showed it {n} s into your run, before it was stopped.\n\n")),
+            (true, None) => text.push_str("SCREEN: the attached image, as the display shows it now.\n\n"),
+            _ => {}
+        }
         let state = match env.propose(Action::State).await? {
             (0, _, data) => render_state(&data),
             (v, why, _) => format!("(unavailable: the driver answered {v}, reason {why})"),
         };
         text.push_str(&format!("STATE (the session as it is now, from the driver; what the program wrote is quoted):\n{state}\n\n"));
+        if let (Some(n), false) = (when, picture.is_empty()) {
+            text.push_str(&format!("At {n} s into your run, before it was stopped:\n{picture}\n\n"));
+        } else if looking {
+            if picture.is_empty() {
+                text.push_str("PICTURE: none: super hi-res is off (on the text screen, STATE's text page is what it shows).\n\n");
+            } else {
+                text.push_str(&format!("{picture}\n\n"));
+            }
+        }
         // What each drive holds: what's on a disk is otherwise invisible
         // from Python (Maddy's agent couldn't find the program it saved).
         let disks = env.disks().await;
@@ -389,7 +426,7 @@ impl Profile for Palimpsest {
             "exec" => Step::Act(CodeAct::Exec(nonempty(code.trim_end().to_string(), "an exec")?)),
             "eval" => Step::Act(CodeAct::Eval(nonempty(sentence.clone(), "an eval")?)),
             "state" => Step::Act(CodeAct::State),
-            "look" if self.vision => Step::Act(CodeAct::Look),
+            "look" => Step::Act(CodeAct::Look),
             "source" => {
                 let names: Vec<String> = lines.iter().flat_map(|l| l.split([' ', ',', '\t'])).map(str::trim)
                     .filter(|n| !n.is_empty()).map(str::to_string).collect();
@@ -403,6 +440,34 @@ impl Profile for Palimpsest {
                 let name = words.next().ok_or("save with no NAME: give the file's name first, then your defs")?;
                 let name = name.strip_suffix(".py").or_else(|| name.strip_suffix(".PY")).unwrap_or(name).to_string();
                 Step::Act(CodeAct::Save(name, words.map(str::to_string).collect()))
+            }
+            "run" => {
+                // The statement, then its seconds if the last line is a number.
+                let mut l: Vec<&str> = lines.iter().map(|l| l.as_str()).filter(|l| !l.trim().is_empty()).collect();
+                let secs = match l.last().map(|t| t.trim().trim_end_matches('s').trim()) {
+                    Some(t) if l.len() > 1 && !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) => { l.pop(); t.parse::<u64>().unwrap_or(RUN_SECONDS) }
+                    _ => RUN_SECONDS,
+                };
+                let code = nonempty(l.join("\n").trim_end().to_string(), "a run")?;
+                Step::Act(CodeAct::Run(code, secs.clamp(1, RUN_MOST)))
+            }
+            k @ ("read" | "write" | "edit") => {
+                let path = lines.first().map(|l| l.trim()).filter(|l| !l.is_empty())
+                    .ok_or_else(|| format!("{k} needs a file's path first (as open() takes it)"))?.to_string();
+                let rest = &lines[1..];
+                match k {
+                    "read" => {
+                        let r = rest.iter().map(|l| l.trim()).find(|l| !l.is_empty());
+                        let range = match r {
+                            None => (1, None),
+                            Some(r) => super::files::parse_range(r)
+                                .ok_or_else(|| format!("read's range {r:?}: give it as \"40-80\", \"40-\" or \"40\""))?,
+                        };
+                        Step::Act(CodeAct::Read(path, range))
+                    }
+                    "write" => Step::Act(CodeAct::Write(path, super::files::text_of(rest))),
+                    _ => Step::Act(CodeAct::Edit(path, super::files::parse_changes(rest)?)),
+                }
             }
             "frames" => Step::Act(CodeAct::Frames),
             k @ ("exec_in" | "eval_in") => {
@@ -447,8 +512,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} source, unsource, save, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
-                if self.vision { " look," } else { "" })),
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state, look, run, read, write, edit, source, unsource, save, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done")),
         })
     }
 
@@ -472,6 +536,14 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Unsource(n) if n.is_empty() => "unsource".into(),
             CodeAct::Unsource(n) => format!("unsource {}", n.join(" ")),
             CodeAct::Save(name, n) => format!("save {name} {}", n.join(" ")),
+            CodeAct::Read(p, (from, to)) => match to {
+                Some(t) => format!("read {p} {from}-{t}"),
+                None if *from == 1 => format!("read {p}"),
+                None => format!("read {p} {from}-"),
+            },
+            CodeAct::Write(p, t) => format!("write {p} ({} lines, {} bytes)", t.iter().filter(|&&c| c == b'\n').count(), t.len()),
+            CodeAct::Edit(p, c) => format!("edit {p} ({} block{})", c.len(), if c.len() == 1 { "" } else { "s" }),
+            CodeAct::Run(s, n) => format!("run for {n} s:\n{s}"),
         }
     }
 
@@ -486,6 +558,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
         // One frame carries one proposal: longer code isn't sent cut.
         let long = match &act {
             CodeAct::Exec(s) => Some((format!("exec {}", first_line(s)), s.len(), GLOBALS)),
+            CodeAct::Run(s, _) => Some((format!("run {}", first_line(s)), s.len(), GLOBALS)),
             CodeAct::ExecIn(n, s) => Some((format!("exec in frame {n} {}", first_line(s)), s.len(), *n)),
             CodeAct::Eval(e) => Some((format!("eval {}", cut(e, 60)), e.len(), GLOBALS)),
             CodeAct::EvalIn(n, e) => Some((format!("eval in frame {n} {}", cut(e, 60)), e.len(), *n)),
@@ -569,6 +642,53 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 out
             }
+            CodeAct::Run(source, n) => {
+                let head = source.lines().next().unwrap_or("").to_string();
+                let head = if source.lines().count() > 1 { format!("{head} (+{} lines)", source.lines().count() - 1) } else { head };
+                match env.propose_until(Action::Exec { frame: GLOBALS, source: source.into_bytes() }, std::time::Duration::from_secs(n)).await? {
+                    Some((0, value, data)) => {
+                        // Ended in time: the screen after it comes next.
+                        self.look = true;
+                        format!("run {head}: it ended within {n} s: {}", ran(env, value, data, false, &b).await?.text)
+                    }
+                    Some((v, why, _)) => format!("run {head}: {}", refused(v, why)),
+                    None => {
+                        // Still running: the screen now, then the stop.
+                        let frame = if self.vision { env.look().await.0 } else { None };
+                        let picture = env.picture().await;
+                        self.seen = Some((n, frame, picture));
+                        let stopped = env.stop_code().await;
+                        match env.verdict().await? {
+                            (0, value, data) => {
+                                let r = ran(env, value, data, false, &b).await?.text;
+                                let r = r.replace(&format!("raised {TIMEOUT}"), "stopped");
+                                format!("run {head}: still running at {n} s, so it was stopped there (a TimeoutError in its code; the machine's own line says 30 s): {r}{}",
+                                    if stopped { "" } else { " (it had ended as the stop came)" })
+                            }
+                            (v, why, _) => format!("run {head}: {}", refused(v, why)),
+                        }
+                    }
+                }
+            }
+            CodeAct::Read(path, (from, to)) => match super::files::read(env, &path, &b).await? {
+                Ok(file) => super::files::numbered(&path, &file, from, to, b.printed),
+                Err(e) => format!("read {path}: {e}"),
+            },
+            CodeAct::Write(path, text) => match super::files::write(env, &path, &text, &b).await? {
+                Ok(()) => format!("write {path}: wrote {} lines ({} bytes)", text.iter().filter(|&&c| c == b'\n').count(), text.len()),
+                Err(e) => format!("write {path}: not written: {e}"),
+            },
+            CodeAct::Edit(path, changes) => match super::files::read(env, &path, &b).await? {
+                Err(e) => format!("edit {path}: not changed: {e}"),
+                Ok(file) => match super::files::apply(&file, &changes) {
+                    Err(why) => format!("edit {path}: not changed: {why}"),
+                    Ok((new, said)) => match super::files::write(env, &path, &new, &b).await? {
+                        Ok(()) => format!("edit {path}: {}; it has {} lines now", said.join("; "),
+                            new.split(|&c| c == b'\n').count() - usize::from(new.ends_with(b"\n"))),
+                        Err(e) => format!("edit {path}: not changed: writing it back: {e}"),
+                    },
+                },
+            },
             CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() }).await? {
                 (0, value, data) => format!("eval {e}: {}", ran(env, value, data, true, &b).await?.text),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
@@ -590,7 +710,8 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             },
             CodeAct::Look => {
                 self.look = true;
-                "look: the screenshot comes with your next turn".into()
+                return Ok(Outcome::Again(format!("look: the screen came with the turn after it ({}PICTURE)",
+                    if self.vision { "SCREEN, " } else { "" })));
             }
             CodeAct::Frames => match env.propose(Action::Frames).await? {
                 (0, _, data) => format!("frames: {}", render_frames(&data)),
@@ -656,7 +777,7 @@ fn render_cards(cards: &str, chars: usize) -> String {
     out
 }
 
-async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, b: &Budget) -> Result<Ran, String> {
+pub(super) async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, b: &Budget) -> Result<Ran, String> {
     let mut frames = None;
     // (An unwind's run may raise afresh, in a finally: a few rounds.)
     for _ in 0..3 {
@@ -688,8 +809,8 @@ async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, 
 
 /// What `ran` found: the outcome's text, whether the code raised, and the
 /// line of the exec's own code the error left it at (when its frames came).
-struct Ran {
-    text: String,
+pub(super) struct Ran {
+    pub(super) text: String,
     raised: bool,
     base_line: Option<u16>,
 }
@@ -910,9 +1031,34 @@ An exec or eval has 30 seconds: past that it is stopped with an error line. One 
 - do \"eval\": input is one expression; its repr comes back (or the error line).\n\
 - do \"state\": read the state again now (it comes with every turn anyway).\n";
 
-/// Offered only with vision (mailbox #64).
-const SCREEN: &str = "- SCREEN: a screenshot, only on the turn after you asked for one with do \"look\".\n";
-const LOOK: &str = "- do \"look\": attach a screenshot to your next turn: for graphics, which STATE can't show.\n";
+/// A look's parts: the screenshot only with vision (mailbox #64), the
+/// text picture always (`picture`; Maddy's run, 2026-10-20).
+const SCREEN: &str = "- SCREEN and PICTURE: after a do \"look\", in the same step: a screenshot, and the super hi-res \
+screen as text (a grid of colour letters or digits, with a legend).\n";
+const PICTURE_ONLY: &str = "- PICTURE: after a do \"look\", in the same step: the super hi-res screen as text (a grid \
+of colour letters or digits, with a legend).\n";
+const LOOK: &str = "- do \"look\": see the screen now, then decide again in the same step: for graphics, which STATE \
+can't show.\n";
+
+/// run's seconds: by default, and at most (Maddy's run, 2026-10-20:
+/// MINES.main() held the machine until the 60 s no-answer).
+const RUN_SECONDS: u64 = 5;
+const RUN_MOST: u64 = 20;
+/// The ROM's exec timeout's error line (vm.s), which run's stop raises.
+const TIMEOUT: &str = "TimeoutError: the exec ran past 30 s and was stopped";
+
+const RUN: &str = "- do \"run\": input is a statement (MINES.main()), then seconds (5 unless given, at most 20): it \
+runs that long and is stopped if still running (a TimeoutError in it); you get what it printed, where it was, and the \
+screen then. For a program that loops, such as a game.\n";
+
+/// File tools (Maddy's minesweeper run, 2026-10-20): text never goes
+/// through Python quoting.
+const FILES: &str = "- do \"read\": input is a path (as open() takes it), then a range if you like (\"40-80\"): \
+its lines, numbered.\n\
+- do \"write\": input is a path, then the file's lines, verbatim (no Python quoting): it makes or replaces the file.\n\
+- do \"edit\": input is a path, then \"<<<\", lines exactly as in the file, \"===\", their replacement, \">>>\" \
+(more blocks may follow). Each block's old lines must be in the file once, else nothing changes and you're told \
+why. Keep a program in a file this way, not in Python strings.\n";
 
 /// Source memory (Maddy, 2026-10-18).
 const SOURCE: &str = "- do \"source\": input is names of your own top-level defs and classes (YOUR DEFINITIONS, \
@@ -1030,6 +1176,10 @@ mod tests {
         systems: Vec<String>,
         /// What compaction's summarize gives (empty: it fails).
         summary: String,
+        /// The screen's text picture ("" while super hi-res is off), and
+        /// how often it was read.
+        picture: String,
+        pictures: usize,
     }
 
     /// A pause the agent asked for (catch ZeroDivisionError): an uncaught
@@ -1233,6 +1383,7 @@ mod tests {
         async fn summarize(&mut self, _g: &str, _o: &str, _n: usize) -> Result<String, String> { Ok(self.summary.clone()) }
         async fn settle(&mut self) { self.settles += 1; }
         async fn look(&mut self) -> (Option<Frame>, u8) { self.looks += 1; (Some((vec![0; 4], 2, 2)), 0) }
+        async fn picture(&mut self) -> String { self.pictures += 1; self.picture.clone() }
         async fn sleep(&mut self, _d: Duration) {}
         fn define(&mut self, name: &str, source: &str) { crate::slot::pythia::machine::define_in(&mut self.defs, name, source) }
         fn definitions(&self) -> Vec<(String, String)> { self.defs.clone() }
@@ -1632,6 +1783,41 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
         assert!(env.asked[1].contains("SCREEN: the attached image"));
     }
 
+    /// The text picture a look reads (`picture::text_picture`'s shape).
+    const PIC: &str = "PICTURE (the super hi-res screen as text, 80 x 25: ...):\n  +--+\n  |DB|\n  +--+\n  legend: D DESK $100, B BG $000";
+
+    #[test]
+    fn a_look_is_answered_in_the_same_step_with_the_screen_and_its_picture() {
+        // Maddy's run (2026-10-20): 16 of 41 steps were looks, the model
+        // saying the last one's screenshot hadn't arrived (it came a turn
+        // later). Now the model decides again at once, on the screenshot
+        // and the text picture: the look and that decision are one step.
+        let mut env = Driver { replies: [reply("look", &[]), reply("exec", &["x = 1"]), reply("done", &["It is drawn."])].into_iter().collect(),
+            picture: PIC.into(), ..Driver::default() };
+        let mut m = Machine::new(Config { goal: "draw".into(), max_steps: 10, ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true))), Ok(()));
+        assert_eq!(m.steps, 2, "look + exec is one step, done the second");
+        assert_eq!(env.framed, [false, true, false]);
+        assert_eq!(env.pictures, 1);
+        let t = &env.asked[1];
+        assert!(t.contains("SCREEN: the attached image") && t.contains(PIC), "{t}");
+        assert!(t.find("STATE").unwrap() < t.find("PICTURE (").unwrap(), "the picture follows STATE: {t}");
+        assert!(t.contains("look: the screen came with the turn after it (SCREEN, PICTURE)"), "{t}");
+        assert!(!env.asked[2].contains("PICTURE ("), "only with the look: {}", env.asked[2]);
+        // A look in the decision a look bought is a step of its own, so a
+        // model that only looks still runs out of steps.
+        let mut env = Driver { replies: std::iter::repeat_n(reply("look", &[]), 30).collect(), picture: PIC.into(), ..Driver::default() };
+        let mut m = Machine::new(Config { goal: "draw".into(), max_steps: 5, ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true))), Ok(()));
+        assert_eq!((m.steps, env.asked.len()), (5, 10), "two looks a step, then the step limit");
+        assert_eq!(m.state, State::Failed);
+        // On the text screen the picture says so; STATE's text page is it.
+        let mut env = Driver { replies: [reply("look", &[]), reply("done", &["It is text."])].into_iter().collect(), ..Driver::default() };
+        let mut m = Machine::new(Config { goal: "draw".into(), max_steps: 10, ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(true))), Ok(()));
+        assert!(env.asked[1].contains("PICTURE: none: super hi-res is off"), "{}", env.asked[1]);
+    }
+
     #[test]
     fn there_is_no_key_action_and_an_exec_has_30_seconds() {
         // Mailbox #61: serve() can't answer while an EXEC runs, so driving
@@ -1645,14 +1831,21 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
     }
 
     #[test]
-    fn without_vision_there_is_no_look() {
-        // Mailbox #64: a look would promise a screenshot that never comes.
+    fn without_vision_a_look_gives_the_text_picture_and_promises_no_screenshot() {
+        // Mailbox #64: a look mustn't promise a screenshot that never
+        // comes. Since the text picture (2026-10-20) a look without vision
+        // has something to give: the picture, and no SCREEN.
         let p = Palimpsest::new(false);
         let cfg = Config::default();
-        assert!(!p.schema(&cfg)["properties"]["do"]["enum"].as_array().unwrap().contains(&serde_json::json!("look")));
-        assert!(!p.system_prompt(&cfg).contains("do \"look\""));
-        assert!(p.parse(&reply("look", &[]), &cfg).is_err());
-        assert!(Palimpsest::new(true).system_prompt(&cfg).contains("do \"look\""));
+        assert!(p.schema(&cfg)["properties"]["do"]["enum"].as_array().unwrap().contains(&serde_json::json!("look")));
+        let sys = p.system_prompt(&cfg);
+        assert!(sys.contains("do \"look\"") && sys.contains("- PICTURE: after a do \"look\"") && !sys.contains("screenshot"), "{sys}");
+        let mut env = Driver { replies: [reply("look", &[]), reply("done", &["It is drawn."])].into_iter().collect(), picture: PIC.into(), ..Driver::default() };
+        let mut m = Machine::new(Config { goal: "draw".into(), max_steps: 10, ..Config::default() });
+        assert_eq!(block_once(m.run(&mut env, &mut Palimpsest::new(false))), Ok(()));
+        assert_eq!((env.framed.as_slice(), env.looks, m.steps), (&[false, false][..], 0, 1));
+        assert!(env.asked[1].contains(PIC) && !env.asked[1].contains("SCREEN"), "{}", env.asked[1]);
+        assert!(env.asked[1].contains("look: the screen came with the turn after it (PICTURE)"), "{}", env.asked[1]);
     }
 
     #[test]
@@ -1687,9 +1880,61 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "run", "read", "write", "edit", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
+    }
+
+    #[test]
+    fn the_file_tools_take_their_text_verbatim() {
+        // Maddy's minesweeper run (2026-10-20): six steps died on quoting
+        // a program's lines inside Python strings. write's lines are the
+        // file's, as given; edit's blocks are lines too.
+        let p = Palimpsest::new(true);
+        let cfg = Config::default();
+        let w = p.parse(&reply("write", &["/W/M.py", "s = 'it\\'s'", "    print(\"x\")", ""]), &cfg);
+        assert_eq!(w, Ok(Step::Act(CodeAct::Write("/W/M.py".into(), b"s = 'it\\'s'\n    print(\"x\")\n\n".to_vec()))));
+        assert_eq!(p.parse(&reply("read", &["/W/M.py"]), &cfg), Ok(Step::Act(CodeAct::Read("/W/M.py".into(), (1, None)))));
+        assert_eq!(p.parse(&reply("read", &["/W/M.py", "40-80"]), &cfg), Ok(Step::Act(CodeAct::Read("/W/M.py".into(), (40, Some(80))))));
+        assert!(p.parse(&reply("read", &["/W/M.py", "lots"]), &cfg).unwrap_err().contains("\"40-80\""));
+        assert!(p.parse(&reply("read", &[]), &cfg).unwrap_err().contains("path first"));
+        let e = p.parse(&reply("edit", &["/W/M.py", "<<<", "a = 1", "===", "a = 2", ">>>"]), &cfg);
+        assert_eq!(e, Ok(Step::Act(CodeAct::Edit("/W/M.py".into(), vec![super::super::files::Change { old: vec!["a = 1".into()], new: vec!["a = 2".into()] }]))));
+        assert!(p.parse(&reply("edit", &["/W/M.py", "a = 1"]), &cfg).unwrap_err().starts_with("edit's input is"));
+        let sys = p.system_prompt(&cfg);
+        for a in ["do \"read\"", "do \"write\"", "do \"edit\"", "verbatim (no Python quoting)"] { assert!(sys.contains(a), "{a}: {sys}"); }
+        assert_eq!(p.describe(&CodeAct::Write("/W/M.py".into(), b"a\nb\n".to_vec())), "write /W/M.py (2 lines, 4 bytes)");
+    }
+
+    #[test]
+    fn run_takes_a_statement_and_its_seconds_within_bounds() {
+        // Maddy's run (2026-10-20): MINES.main() held the machine until
+        // the 60 s no-answer. run: 5 s unless given, at most 20.
+        let p = Palimpsest::new(true);
+        let cfg = Config::default();
+        let run = |input: &[&str]| p.parse(&reply("run", input), &cfg);
+        assert_eq!(run(&["MINES.main()"]), Ok(Step::Act(CodeAct::Run("MINES.main()".into(), 5))));
+        assert_eq!(run(&["MINES.main()", "8"]), Ok(Step::Act(CodeAct::Run("MINES.main()".into(), 8))));
+        assert_eq!(run(&["MINES.main()", "8 s"]), Ok(Step::Act(CodeAct::Run("MINES.main()".into(), 8))));
+        assert_eq!(run(&["MINES.main()", "90"]), Ok(Step::Act(CodeAct::Run("MINES.main()".into(), 20))));
+        assert_eq!(run(&["MINES.main()", "0"]), Ok(Step::Act(CodeAct::Run("MINES.main()".into(), 1))));
+        assert_eq!(run(&["import MINES", "MINES.main()"]), Ok(Step::Act(CodeAct::Run("import MINES\nMINES.main()".into(), 5))));
+        assert_eq!(run(&["42"]), Ok(Step::Act(CodeAct::Run("42".into(), 5))), "a lone number is the statement");
+        assert!(run(&[]).is_err());
+        let sys = p.system_prompt(&cfg);
+        assert!(sys.contains("do \"run\": input is a statement (MINES.main()), then seconds (5 unless given, at most 20)"), "{sys}");
+    }
+
+    #[test]
+    fn the_system_prompt_fits_its_share_of_the_frame() {
+        // budget.rs FRAME (20,000) is the system prompt, the schema, STATE
+        // (a card frame, 2,034 bytes before quoting) and DISKS: the prompt
+        // and schema, with every option on, leave 4,000 of it for those.
+        let p = Palimpsest::new(true);
+        let cfg = Config { revise: true, conversation: true, ..Config::default() };
+        let n = p.system_prompt(&cfg).len() + p.schema(&cfg).to_string().len();
+        eprintln!("the system prompt and schema: {n} bytes");
+        assert!(n <= crate::slot::pythia::budget::FRAME - 4_000, "{n} bytes");
     }
 
     // ---- P6: exceptions to the agent -----------------------------------

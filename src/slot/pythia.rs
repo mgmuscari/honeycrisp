@@ -49,6 +49,10 @@ pub mod profile;
 pub mod context;
 /// The Palimpsest target: Threadsnake through EXEC, EVAL and STATE (P4).
 pub mod palimpsest;
+/// The agent's file tools: read, write and edit through the guest's own I/O.
+pub mod files;
+/// A text picture of the super hi-res screen, for the agent.
+pub mod picture;
 /// Prompts, schemas, the request body and reply parsing: no transport.
 pub mod wire;
 /// The browser's backend: the agent polled per frame, the model called by the page.
@@ -1728,6 +1732,24 @@ impl SlotCard for Pythia {
 
     fn disk_catalog(&mut self, text: &str) {
         self.backend.disk_catalog(text);
+    }
+
+    fn wants_picture(&self) -> bool {
+        !self.killed && self.backend.wants_picture()
+    }
+
+    fn screen_picture(&mut self, text: &str) {
+        self.backend.screen_picture(text);
+    }
+
+    /// Only while this card's proposal is in flight in a session that
+    /// posted code (the Palimpsest driver's EXEC or EVAL).
+    fn wants_stop(&self) -> bool {
+        !self.killed && self.code_posted && !self.outstanding.is_empty() && self.backend.wants_stop()
+    }
+
+    fn code_stopped(&mut self, running: bool) {
+        self.backend.code_stopped(running);
     }
 
     fn video_mode(&mut self, mode: u8) {

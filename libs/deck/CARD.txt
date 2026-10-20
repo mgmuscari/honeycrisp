@@ -15,7 +15,17 @@ Bricks, from deck.widgets (x, y: pixels in the window's content):
   ListView(x, y, w, rows, items, on_select(i, s))
   Menu(items, on_pick(i, s)) .open(x, y)    MenuButton(label, x, y, items, on_pick)
 Windows: deck.Window(title, x, y, w, h, on_close) .add(w) .close() .set_focus(w). Click raises; drag the title bar (an outline follows); the box at its left closes.
-Colours are roles, never numbers: deck.screen.FG BG ACCENT DIM WARN OK DESK.
+Own widgets: subclass Widget(x, y, w, h); paint() draws at self.at(); a press calls on_down(x, y) (content x, y); redraw() repaints.
+  from deck import screen, widgets
+  class Cell(widgets.Widget):
+      def paint(self):
+          x, y = self.at()
+          screen.fill(x, y, self.w, self.h, screen.DIM, self.win)
+          screen.text(x+4, y+4, 'X', screen.FG, None, None, self.win)
+      def on_down(self, x, y):
+          self.redraw()
+  w.add(Cell(4, 60, 16, 16))
+Colours: always screen roles (DESK BG FG ACCENT DIM WARN OK), never palette numbers; themes remap them.
 Keys: deck.on_key(f): f(code, mods) returns True if it took the key. Tab moves the focus.
 Cost: a Python line is ~1% of a frame here. Widgets redraw only what changed; keep timer work small.
 More: help(deck.widgets.Button), dir(deck.widgets).
