@@ -19,6 +19,9 @@ struct Shared {
     next: u64,
     /// A dial the page hasn't taken yet.
     dial: Option<(u64, Target)>,
+    /// A fetch the page hasn't taken yet (fetch mode, U9): the URL and the
+    /// filtered request.
+    fetch: Option<(u64, String, super::https::Request)>,
     /// Bytes for the page to send, for call `id`.
     out: Vec<u8>,
     events: VecDeque<Event>,
@@ -42,6 +45,18 @@ pub fn pipe() -> (Pipe, PipeHost) {
 }
 
 impl Transport for Pipe {
+    fn fetch(&mut self, url: &str, req: &super::https::Request) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if s.live { let old = s.id; s.close.push_back(old); }
+        s.next += 1;
+        s.id = s.next;
+        s.live = false;
+        s.dial = None;
+        s.events.clear();
+        s.fetch = Some((s.id, url.to_string(), req.clone()));
+        true
+    }
+
     fn dial(&mut self, target: &Target) {
         let mut s = self.0.lock().unwrap();
         if s.live { let old = s.id; s.close.push_back(old); }
@@ -64,6 +79,7 @@ impl Transport for Pipe {
         // A dial the page never took, or a socket it already reported
         // gone, needs no close.
         s.dial = None;
+        s.fetch = None;
         if s.live { let id = s.id; s.close.push_back(id); }
         s.live = false;
         s.id = 0;
@@ -79,6 +95,22 @@ impl PipeHost {
         let d = s.dial.take();
         if d.is_some() { s.live = true; }
         d
+    }
+
+    /// A fetch to make (fetch mode): its id, the URL, the request (its
+    /// headers already filtered).
+    pub fn take_fetch(&self) -> Option<(u64, String, super::https::Request)> {
+        let mut s = self.0.lock().unwrap();
+        let f = s.fetch.take();
+        if f.is_some() { s.live = true; }
+        f
+    }
+
+    /// The page's fetch is done: the response (its decoded body), and the
+    /// URL it ended at when a redirect was followed.
+    pub fn fetched(&self, id: u64, r: super::https::Response, final_url: Option<String>) {
+        self.push(id, Event::Fetched(r, final_url));
+        self.0.lock().unwrap().live = false;
     }
 
     /// A call the page should close, if any.
@@ -187,6 +219,29 @@ mod tests {
         h.closed(b);
         p.close();
         assert_eq!(h.take_close(), None, "nor the closed one's");
+    }
+
+    #[test]
+    fn a_fetch_through_the_pipe() {
+        use crate::modem::https::{parse_request, Parsed, Response};
+        let (mut p, h) = pipe();
+        let Parsed::Done(req) = parse_request(b"GET /x HTTP/1.1\r\n\r\n") else { panic!() };
+        assert!(p.fetch("https://example.test/x", &req));
+        let (id, url, got) = h.take_fetch().unwrap();
+        assert_eq!((url.as_str(), got.method.as_str()), ("https://example.test/x", "GET"));
+        assert!(h.take_fetch().is_none(), "taken once");
+        let r = Response { status: 200, reason: String::new(), headers: vec![], body: b"ok".to_vec() };
+        h.fetched(id, r.clone(), None);
+        assert_eq!(p.poll(), Some(Event::Fetched(r, None)));
+        p.close();
+        assert_eq!(h.take_close(), None, "a finished fetch needs no close");
+        // One given up on: the page is told, and its late answer goes nowhere.
+        assert!(p.fetch("https://example.test/y", &req));
+        let (id, _, _) = h.take_fetch().unwrap();
+        p.close();
+        assert_eq!(h.take_close(), Some(id));
+        h.fetched(id, Response { status: 200, reason: String::new(), headers: vec![], body: vec![] }, None);
+        assert_eq!(p.poll(), None);
     }
 
     #[test]

@@ -67,7 +67,24 @@ export function callLine(c) {
   const at = c.addr ? ` (${c.addr})` : "";
   const flags = { none: ", certificate NOT checked", pin: ", pinned certificate", roots: ", certificate checked" }[c.trust] ?? "";
   const end = c.ended ? `, ended: ${c.ended}` : "";
-  return `${c.target}${at}: ${c.result || "dialling"}${flags}; sent ${c.sent}, received ${c.received}${end}`;
+  const http = c.http ? ` [${c.http}]` : "";
+  return `${c.target}${at}: ${c.result || "dialling"}${flags}${http}; sent ${c.sent}, received ${c.received}${end}`;
+}
+
+/** Fetch mode's failure, honestly (mailbox #L10): fetch rejects the same
+ *  way for a CORS refusal, a network failure and a bad certificate. */
+export const FETCH_REFUSED = "the browser refused or couldn't reach it (CORS, network or certificate; it doesn't say which)";
+/** The most a fetch-mode response body may be (as the core's cap). */
+export const MAX_RESPONSE = 1024 * 1024;
+
+/** The options every fetch-mode call goes with: never the visitor's
+ *  cookies or credentials, no referrer, CORS (never no-cors, which would let
+ *  the guest fire opaque requests at anything), redirects followed, no
+ *  cache. */
+export function fetchInit(method, headers, body) {
+  const init = { method, headers, credentials: "omit", referrerPolicy: "no-referrer", mode: "cors", redirect: "follow", cache: "no-store" };
+  if (body?.length && method !== "GET" && method !== "HEAD") init.body = body;
+  return init;
 }
 
 /** What a relay's refusal means, in a few words. */
@@ -84,12 +101,14 @@ export function refusal(kind, detail) {
 /** The modem's sockets. `current()` is the running Emulator, or null once
  *  it's powered off. */
 export class ModemLink {
-  constructor(relay, token, { WS = globalThis.WebSocket, permission = loopbackPermission } = {}) {
+  constructor(relay, token, { WS = globalThis.WebSocket, permission = loopbackPermission, fetch = globalThis.fetch?.bind(globalThis) } = {}) {
     this.relay = relay;
     this.token = token;
     this.WS = WS;
     this.permission = permission;
+    this.fetchFn = fetch;
     this.sockets = new Map(); // id -> { ws, ready }
+    this.fetches = new Map(); // id -> AbortController
   }
 
   /** Once a frame: close what the core hung up, open what it dialled,
@@ -100,6 +119,8 @@ export class ModemLink {
     for (let id = emu.modem_close(); id >= 0; id = emu.modem_close()) this.drop(id);
     const d = emu.modem_dial();
     if (d) this.dial(current, JSON.parse(d));
+    const f = emu.modem_fetch();
+    if (f) { const r = JSON.parse(f); this.fetchCall(current, r, emu.modem_fetch_body(r.id)); }
     for (const [id, s] of this.sockets) {
       if (!s.ready) continue;
       const out = emu.modem_out(id);
@@ -111,10 +132,54 @@ export class ModemLink {
     const s = this.sockets.get(id);
     this.sockets.delete(id);
     try { s?.ws.close(); } catch { /* already gone */ }
+    this.fetches.get(id)?.abort();
+    this.fetches.delete(id);
   }
 
   closeAll() {
-    for (const id of [...this.sockets.keys()]) this.drop(id);
+    for (const id of [...this.sockets.keys(), ...this.fetches.keys()]) this.drop(id);
+  }
+
+  /** Fetch mode's call (U9): the core's filtered request, made with the
+   *  page's fetch; the response (capped) back to the core. */
+  async fetchCall(current, f, body) {
+    const id = f.id;
+    const ctl = new AbortController();
+    this.fetches.set(id, ctl);
+    const live = () => this.fetches.get(id) === ctl ? current() : null;
+    const end = () => this.fetches.delete(id);
+    let res;
+    try {
+      res = await this.fetchFn(f.url, { ...fetchInit(f.method, f.headers, body), signal: ctl.signal });
+    } catch {
+      const e = live(); end();
+      return e?.modem_failed(id, false, FETCH_REFUSED);
+    }
+    const parts = [];
+    let total = 0;
+    try {
+      const reader = res.body?.getReader();
+      for (;;) {
+        if (!reader) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > MAX_RESPONSE) {
+          reader.cancel();
+          const e = live(); end();
+          return e?.modem_failed(id, false, `the response body is over ${MAX_RESPONSE} bytes`);
+        }
+        parts.push(value);
+      }
+    } catch {
+      const e = live(); end();
+      return e?.modem_failed(id, false, "the connection broke during the response");
+    }
+    const bytes = new Uint8Array(total);
+    let at = 0;
+    for (const p of parts) { bytes.set(p, at); at += p.length; }
+    const e = live(); end();
+    e?.modem_fetched(id, res.status, JSON.stringify([...res.headers]), bytes, res.redirected ? res.url : "");
   }
 
   dial(current, d) {

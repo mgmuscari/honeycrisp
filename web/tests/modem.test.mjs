@@ -80,11 +80,37 @@ test("a blocked relay fails the dial and the test with the permission's words, n
   assert.match(await link.probe("ws://127.0.0.1:6502", "t"), /permission/);
   const calls = [];
   const emu = { modem_close: () => -1, modem_dial: (() => { let d = JSON.stringify({ id: 1, scheme: "tcp", host: "h", port: 1, url: "" }); return () => { const x = d; d = ""; return x; }; })(),
-    modem_out: () => new Uint8Array(), modem_failed: (id, refused, why) => calls.push([id, refused, why]) };
+    modem_out: () => new Uint8Array(), modem_fetch: () => "", modem_failed: (id, refused, why) => calls.push([id, refused, why]) };
   link.tick(() => emu);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(calls.length, 1, "failed once");
   assert.match(calls[0][2], /permission/);
+});
+
+test("fetch mode calls fetch safely and hands back what it got (U9)", async () => {
+  assert.deepEqual(M.fetchInit("GET", [["accept", "x"]], new Uint8Array([1])), { method: "GET", headers: [["accept", "x"]], credentials: "omit", referrerPolicy: "no-referrer", mode: "cors", redirect: "follow", cache: "no-store" }, "no body on a GET");
+  assert.equal(M.fetchInit("POST", [], new Uint8Array([1, 2])).body.length, 2);
+  const calls = [];
+  const fetchFn = async (url, init) => { calls.push([url, init]); return new Response("{\"a\":1}", { status: 200, headers: { "content-type": "application/json" } }); };
+  const link = new M.ModemLink(() => "", () => "", { fetch: fetchFn });
+  const seen = [];
+  const emu = { modem_close: () => -1, modem_dial: () => "", modem_out: () => new Uint8Array(),
+    modem_fetch: (() => { let f = JSON.stringify({ id: 4, url: "https://x.example/p", method: "GET", headers: [] }); return () => { const x = f; f = ""; return x; }; })(),
+    modem_fetch_body: () => new Uint8Array(), modem_fetched: (...a) => seen.push(["fetched", ...a]), modem_failed: (...a) => seen.push(["failed", ...a]) };
+  link.tick(() => emu);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls[0][0], "https://x.example/p");
+  assert.equal(calls[0][1].credentials, "omit");
+  assert.equal(seen[0][0], "fetched");
+  assert.equal(seen[0][2], 200);
+  assert.deepEqual(JSON.parse(seen[0][3]), [["content-type", "application/json"]]);
+  assert.equal(new TextDecoder().decode(seen[0][4]), "{\"a\":1}");
+  // A rejected fetch: the honest reason, never a CORS guess.
+  const bad = new M.ModemLink(() => "", () => "", { fetch: async () => { throw new TypeError("Failed to fetch"); } });
+  const out = [];
+  bad.tick(() => ({ ...emu, modem_fetch: () => JSON.stringify({ id: 5, url: "https://y.example/", method: "GET", headers: [] }), modem_failed: (...a) => out.push(a), modem_fetch: (() => { let f = JSON.stringify({ id: 5, url: "https://y.example/", method: "GET", headers: [] }); return () => { const x = f; f = ""; return x; }; })() }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(out[0], [5, false, M.FETCH_REFUSED]);
 });
 
 // ---- Through the real relay ------------------------------------------------
@@ -120,6 +146,7 @@ function core(dials) {
     calls, out,
     modem_close: () => -1,
     modem_dial: () => (dials.length ? JSON.stringify(dials.shift()) : ""),
+    modem_fetch: () => "",
     modem_out: (id) => { const b = out.get(id) ?? new Uint8Array(); out.delete(id); return b; },
     modem_connected: (id, addr) => calls.push(["connected", id, addr]),
     modem_data: (id, b) => calls.push(["data", id, Buffer.from(b).toString()]),

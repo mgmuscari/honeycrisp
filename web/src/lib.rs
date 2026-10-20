@@ -134,6 +134,8 @@ pub struct Emulator {
     /// Certificates pinned this visit (`modem_pin`), kept across the
     /// modem's switching; never saved.
     pins: honeycrisp::modem::tls::Pins,
+    /// The body of the fetch the page last took (`modem_fetch_body`).
+    fetch_body: Option<(u64, Vec<u8>)>,
     /// The destination policy's deny list for this visit (`modem_deny`),
     /// as the desktop's --modem-deny; empty by default; never saved.
     policy: honeycrisp::modem::policy::Policy,
@@ -174,7 +176,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), policy: Default::default(),
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(),
         })
     }
 
@@ -224,7 +226,10 @@ impl Emulator {
             // ever carry ciphertext for a tls:// call.
             let (pipe, host) = honeycrisp::modem::pipe::pipe();
             let tls = honeycrisp::modem::tls::Tls::new(pipe, honeycrisp::modem::tls::Trust::new(self.pins.clone()));
-            let mut modem = honeycrisp::modem::Modem::new(Box::new(tls));
+            // https:// is fetch mode: the page's fetch makes it (U9); a
+            // pinned host refuses it (fetch can't use a pin).
+            let https = honeycrisp::modem::https::Https::new(tls, Some(self.pins.clone()));
+            let mut modem = honeycrisp::modem::Modem::new(Box::new(https));
             // The policy before anything reaches the page (audit F3).
             modem.set_policy(self.policy.clone());
             self.m.sys.modem = Some(modem);
@@ -273,6 +278,32 @@ impl Emulator {
         serde_json::json!({"id": id, "scheme": scheme, "host": t.host, "port": t.port, "url": t.url}).to_string()
     }
 
+    /// A fetch for the page (fetch mode, U9), as JSON {id, url, method,
+    /// headers: [[name, value]]} (headers already filtered); "" when none.
+    /// Its body is `modem_fetch_body(id)`. The page fetches it with
+    /// credentials omitted, no referrer, mode cors, redirects followed.
+    pub fn modem_fetch(&mut self) -> String {
+        let Some((id, url, req)) = self.modem.as_ref().and_then(|h| h.take_fetch()) else { return String::new() };
+        let json = serde_json::json!({"id": id, "url": url, "method": req.method, "headers": req.headers});
+        self.fetch_body = Some((id, req.body));
+        json.to_string()
+    }
+
+    /// The body of the fetch `modem_fetch` gave.
+    pub fn modem_fetch_body(&mut self, id: f64) -> Vec<u8> {
+        match self.fetch_body.take() { Some((i, b)) if i == id as u64 => b, _ => Vec::new() }
+    }
+
+    /// The page's fetch answered: the status, the headers it could see
+    /// (JSON [[name, value]]), the decoded body, and the final URL ("" if
+    /// no redirect).
+    pub fn modem_fetched(&mut self, id: f64, status: u16, headers: &str, body: Vec<u8>, final_url: &str) {
+        let headers: Vec<(String, String)> = serde_json::from_str(headers).unwrap_or_default();
+        let r = honeycrisp::modem::https::Response { status, reason: String::new(), headers, body };
+        let final_url = (!final_url.is_empty()).then(|| final_url.to_string());
+        if let Some(h) = &self.modem { h.fetched(id as u64, r, final_url); }
+    }
+
     /// A call the page should close, or -1.
     pub fn modem_close(&mut self) -> f64 {
         self.modem.as_ref().and_then(|h| h.take_close()).map_or(-1.0, |id| id as f64)
@@ -308,7 +339,7 @@ impl Emulator {
     /// page lists them; the log is the record of where calls went).
     pub fn modem_log(&self) -> String {
         let calls: Vec<serde_json::Value> = self.m.sys.modem.as_ref().map_or(Vec::new(), |m| m.log().iter().map(|c| serde_json::json!({
-            "target": c.target, "addr": c.addr, "result": c.result, "sent": c.sent, "received": c.received, "ended": c.ended, "trust": c.trust.map(|t| t.name()),
+            "target": c.target, "addr": c.addr, "result": c.result, "sent": c.sent, "received": c.received, "ended": c.ended, "trust": c.trust.map(|t| t.name()), "http": c.http,
         })).collect());
         serde_json::Value::Array(calls).to_string()
     }
@@ -829,6 +860,43 @@ mod tests {
     #[allow(non_snake_case)]
     fn JSON_last(log: &str) -> serde_json::Value {
         serde_json::from_str::<serde_json::Value>(log).unwrap().as_array().unwrap().last().unwrap().clone()
+    }
+
+    /// Fetch mode on the web (U9): the guest's request becomes the page's
+    /// fetch (the forbidden headers out), the page's answer becomes the
+    /// guest's HTTP/1.1; a failure is NO CARRIER with the honest reason; a
+    /// pinned host is refused.
+    #[test]
+    fn fetch_mode_through_the_page() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        guest_types(&mut e, "ATDT https://public.api.example\r");
+        assert!(guest_reads(&mut e).contains("CONNECT"));
+        assert_eq!(e.modem_dial(), "", "no socket: the page's fetch does it");
+        guest_types(&mut e, "POST /xrpc/x?y=1 HTTP/1.1\r\nHost: spoof\r\nCookie: s=1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+        let f: serde_json::Value = serde_json::from_str(&e.modem_fetch()).unwrap();
+        assert_eq!((f["url"].as_str(), f["method"].as_str()), (Some("https://public.api.example/xrpc/x?y=1"), Some("POST")));
+        assert_eq!(f["headers"], serde_json::json!([["Content-Type", "application/json"]]), "Host, Cookie, Content-Length dropped");
+        let id = f["id"].as_f64().unwrap();
+        assert_eq!(e.modem_fetch_body(id), b"{}");
+        e.modem_fetched(id, 200, r#"[["content-type","application/json"],["content-encoding","gzip"]]"#, b"{\"ok\":1}".to_vec(), "");
+        let got = guest_reads(&mut e);
+        assert!(got.starts_with("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 8\r\n\r\n{\"ok\":1}"), "{got:?}");
+        assert!(got.ends_with("NO CARRIER\r\n"));
+        let notes = e.modem_notes();
+        assert!(notes.contains("POST /xrpc/x -> 200") && notes.contains("dropped headers a page may not set: Host, Cookie, Content-Length"), "{notes}");
+        // A failure: the honest reason, in ATI.
+        guest_types(&mut e, "ATDT https://refuses.example\r");
+        guest_reads(&mut e);
+        guest_types(&mut e, "GET / HTTP/1.1\r\n\r\n");
+        let f: serde_json::Value = serde_json::from_str(&e.modem_fetch()).unwrap();
+        e.modem_failed(f["id"].as_f64().unwrap(), false, honeycrisp::modem::https::FETCH_REFUSED);
+        assert!(guest_reads(&mut e).contains("NO CARRIER"));
+        guest_types(&mut e, "ATI\r");
+        assert!(guest_reads(&mut e).contains("CORS, network or certificate"));
     }
 
     #[test]
