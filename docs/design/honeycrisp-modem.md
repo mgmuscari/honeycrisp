@@ -332,9 +332,12 @@ local echo server through real sockets):
      - forbidden request headers (Cookie, Host, Origin and the rest) are
        dropped and logged;
      - a size cap on the request and response bodies.
-   - **A CORS refusal** comes back as `NO CARRIER` with the reason "this site
-     doesn't allow access from a web page" (`ATI` and the log say so), not as
-     a hang.
+   - **A CORS refusal** comes back as `NO CARRIER` with the reason "the
+     browser refused or couldn't reach it (CORS, network or certificate; it
+     doesn't say which)" (`ATI` and the log say so, and `http` raises it),
+     not as a hang. A page can't tell CORS from a network or certificate
+     failure (#L10). CORS withholds the answer, not the request: a simple
+     request reaches the server even when it's refused.
    - **Disk libraries:** `json` (loads/dumps, a CPython subset) and `http`
      (`get(url, headers)` and `post(url, data=None, json=None, headers)`
      returning a response with status, headers, text and json()). Each has a
@@ -365,8 +368,9 @@ local echo server through real sockets):
   - Content-Encoding and Transfer-Encoding are stripped, since the body is
     already decoded.
   - A redirect adds `X-Honeycrisp-Final-URL`.
-  - The refusal's reason is "CORS, network or certificate; the browser
-    doesn't say which", since a page can't tell them apart.
+  - The refusal's reason is "the browser refused or couldn't reach it
+    (CORS, network or certificate; it doesn't say which)", since a page
+    can't tell them apart; `http` raises it (verifier #22).
   - On the web, a pinned host refuses `https://`: the browser would check
     against its own roots, not the pin.
 - **The web's deny list sees only the first host.** The browser follows

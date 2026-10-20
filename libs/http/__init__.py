@@ -170,7 +170,9 @@ def request(method, url, data=None, json=None, headers=None, timeout=60):
         s.close()
     got = ''.join(parts)
     if not got.startswith('HTTP/'):
-        raise HTTPError('no response from ' + host)
+        # The modem said NO CARRIER: ATI's LAST line says why (on the web,
+        # the browser's refusal; on the desktop, what went wrong).
+        raise HTTPError(_socket._reason())
     head, _, rest = got.partition('\r\n\r\n')
     first = head.split('\r\n')
     st = first[0].split(' ', 2)

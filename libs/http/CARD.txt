@@ -4,7 +4,7 @@ HTTP: HTTPS from Threadsnake through the modem (import http; the modem must be o
   http.ascii(s): a UTF-8 string with non-ASCII as '?' for printing. r.text does a whole body this way (once; about a second a KB), so for JSON use r.json() and ascii() what you print.
   http.post(url, json={'a': 1}) or post(url, data='...', headers={'Content-Type': 'text/plain'})
 One request a call; responses up to 65,000 bytes, a str's most here (ask small: limit=5). Redirects are followed (r.url says where it ended).
-On the web the page's fetch makes it: a site must allow web pages (CORS), else HTTPError/OSError "the browser refused or couldn't reach it".
+On the web the page's fetch makes it: a site must allow web pages (CORS), else HTTPError with the modem's reason. CORS withholds the answer, not the request: the server may have got it and acted on it, so a refused POST may still have happened.
 Credentials: an attached agent's model is shown the screen and every global's repr, so whatever you type at >>> or keep in a plain str reaches it. Never type a password as a literal at >>>. Type it into getpass (no echo; it reads the real keyboard only, so an agent can't type into it), and never write one to a disk:
   pw = http.getpass('App password: ')                  # not echoed; a Secret
   s = http.login('https://bsky.social', 'you.bsky.social', pw)   # a Session; its token hidden

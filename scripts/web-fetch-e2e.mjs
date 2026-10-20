@@ -77,6 +77,11 @@ print(a.split('\\r\\n')[0])
 b = call(${PB}, 'GET /nope HTTP/1.1\\r\\n\\r\\n')
 print('B', 'NO CARRIER' in b)
 print(iigs.serial('ATI\\r', 200, 60).split('LAST: ')[-1].split('\\r')[0])
+import http
+try:
+    http.get('https://localhost:${PB}/via-http')
+except http.HTTPError as e:
+    http.post('https://localhost:${PA}/report', data=str(e), headers={'Content-Type': 'text/plain'})
 print('DONE')
 `);
 if (LIVE) writeFileSync(join(prog, "bsky.py"), readFileSync(join(root, "examples/modem_demo/bsky.py")));
@@ -124,7 +129,8 @@ try {
   await until("the page", `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`);
   await insert(0, join(work, "prog.po"));
   await sleep(500);
-  if (LIVE) { await insert(1, join(work, "deck.po")); await sleep(500); }
+  await insert(1, join(work, "deck.po"));
+  await sleep(500);
   await act("modem");
   await until("the Modem dialog", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);
   await page$(`async () => { const d = document.getElementById("dialog"); const c = [...d.querySelectorAll("label.check")].find((l) => l.querySelector(".t")?.dataset.text.startsWith("Modem on")); if (!c.querySelector("input").checked) c.querySelector("input").click(); [...d.querySelectorAll(".btn .t")].find((t) => t.dataset.text === "Save").closest("button").click(); }`);
@@ -134,15 +140,20 @@ try {
   if (LIVE) { await live(); finish(); }
   await type("import f\n");
   const t0 = Date.now();
-  while (!(seen.allow.some((r) => r.method === "POST") && seen.refuse.length) && Date.now() - t0 < 60_000) await sleep(200);
+  while (!(seen.allow.some((r) => r.url === "/report") && seen.refuse.length) && Date.now() - t0 < 90_000) await sleep(200);
   await sleep(6000);
-  const post = seen.allow.find((r) => r.method === "POST");
+  const post = seen.allow.find((r) => r.method === "POST" && r.url === "/hello?q=1");
   check("the allowing server got the guest's request", !!post && post.url === "/hello?q=1" && post.body === "{}" && post.headers["x-test"] === "yes", JSON.stringify(post));
   check("credentials omitted: the visitor's cookie for that site never went", !!post && !post.headers.cookie, JSON.stringify(post?.headers));
   check("the guest's own Cookie header was dropped too", !!post && !JSON.stringify(post.headers).includes("guest=1"));
   check("no referrer", !!post && !post.headers.referer);
   check("the browser asked first (a CORS preflight)", seen.allow.some((r) => r.method === "OPTIONS"));
-  check("the refusing server never saw the request itself (its preflight failed, or its answer was withheld)", !seen.refuse.some((r) => r.method === "GET" && r.headers.cookie));
+  check("the refusing server never got a cookie", !seen.refuse.some((r) => r.headers.cookie));
+  // Verifier #22: CORS withholds the answer, not the request. A simple
+  // request (GET, no custom headers) reaches the server all the same.
+  check("a CORS refusal doesn't stop the request: the refusing server saw the GET", seen.refuse.some((r) => r.method === "GET" && r.url === "/nope"));
+  const report = seen.allow.find((r) => r.url === "/report");
+  check("http's HTTPError carries the modem's honest reason (ATI's LAST)", !!report && report.body.includes("CORS, network or certificate"), JSON.stringify(report?.body));
   await act("modem");
   await until("the Modem dialog again", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);
   const calls = await page$(`async () => [...document.querySelectorAll("#dialog fieldset .note .t")].map((t) => t.dataset.text)`);

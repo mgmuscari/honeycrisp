@@ -83,8 +83,14 @@ then NO CARRIER.
 - **On the web:**
   - The deny list sees only the first host, since the browser follows
     redirects itself (the final URL is logged).
-  - A refusal is NO CARRIER, and ATI gives the reason "CORS, network or
-    certificate; the browser doesn't say which".
+  - A refusal is NO CARRIER, and ATI gives the reason "the browser
+    refused or couldn't reach it (CORS, network or certificate; it
+    doesn't say which)". `http` raises it as an `HTTPError`.
+  - **CORS withholds the answer, not the request.** A simple request
+    (GET, or POST with a plain-text body) reaches the server even when
+    the browser then refuses the page the answer, so a refused POST may
+    still have taken effect. Only a request that needs a preflight
+    (custom headers, a JSON body) is stopped before it's sent.
   - A pinned host refuses `https://`, because the browser can't use the
     pin.
 
@@ -182,5 +188,6 @@ Pages can't open TCP, so on the web the modem dials through
   run `node scripts/web-modem-e2e.mjs`, which uses localhost servers only. Its
   `--live` mode runs the demo against example.com instead.
   `node scripts/web-fetch-e2e.mjs` checks fetch mode in the page against
-  localhost servers: no cookie, no referrer, a CORS refusal. Its `--live`
+  localhost servers: no cookie, no referrer, a CORS refusal (which
+  still reaches the server) and `http`'s error carrying the reason. Its `--live`
   mode runs the Bluesky demo.

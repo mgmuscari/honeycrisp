@@ -121,6 +121,8 @@ fn http_get_post_and_the_text_rule() {
             reply("200 OK", "application/json", &format!("{{\"got\": {body}}}"))
         } else if req.starts_with("GET /big") {
             reply("200 OK", "text/plain", &"y".repeat(70_000))
+        } else if req.starts_with("GET /garbage") {
+            "NOT HTTP AT ALL\r\n\r\n".into()
         } else if req.starts_with("GET /moved") {
             "HTTP/1.1 302 Found\r\nLocation: /profile\r\nContent-Length: 0\r\n\r\n".into()
         } else {
@@ -142,7 +144,11 @@ print(m.status, m.url)
 try:
     http.get('https://localhost:{port}/big')
 except http.HTTPError as e:
-    print('big', e)"#));
+    print('big', e)
+try:
+    http.get('https://localhost:{port}/garbage')
+except http.HTTPError as e:
+    print('garbage', e)"#));
     let lines: Vec<&str> = o.lines().collect();
     assert_eq!(lines[0], "<Response 200> 200 True application/json; charset=utf-8", "{o}");
     assert_eq!(lines[1], "True 42 Caf? ?", "http.ascii: .text's rule, for one string");
@@ -151,6 +157,7 @@ except http.HTTPError as e:
     assert_eq!(lines[4], "{'got': {'text': 'hi', 'n': 1}}");
     assert_eq!(lines[5], format!("200 https://localhost:{port}/profile"), "redirected: url says where");
     assert_eq!(lines[6], "big the response is over 65,000 bytes, more than a str holds here", "a str is at most 64 KB (deviations)");
+    assert!(lines[7].starts_with("garbage https://localhost") && lines[7].ends_with(": not an HTTP response"), "the modem's reason (ATI's LAST), not just 'no response' (verifier #22): {}", lines[7]);
     let posted = seen.lock().unwrap().iter().find(|s| s.starts_with("POST")).cloned().unwrap();
     assert!(posted.contains("Content-Type: application/json\r\n") && posted.ends_with("{\"text\": \"hi\", \"n\": 1}"), "{posted}");
 }
