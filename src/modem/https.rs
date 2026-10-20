@@ -349,9 +349,21 @@ impl<T: Transport> Https<T> {
                 if r.status == 303 || (matches!(r.status, 301 | 302) && next.method == "POST") {
                     next.method = "GET".into();
                     next.body.clear();
+                    // The body's gone, and what described it (as browsers do).
+                    next.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
                 }
                 let url = if np == 443 { format!("https://{nh}{nt}") } else { format!("https://{nh}:{np}{nt}") };
                 self.ready.push_back(Event::Note(format!("https://{host}: {} redirect to {url}", r.status)));
+                // Another origin (host or port; the scheme is always https):
+                // the credentials stay behind, as fetch's do (reviewer #15).
+                // Cookie and Proxy-Authorization never got this far (forbidden).
+                if !nh.eq_ignore_ascii_case(&host) || np != port {
+                    let before = next.headers.len();
+                    next.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                    if next.headers.len() != before {
+                        self.ready.push_back(Event::Note(format!("https://{host}: Authorization not sent on to {url} (another origin)")));
+                    }
+                }
                 // The next hop's TCP checks the policy on its own resolved address.
                 return self.dial_hop(nh, np, next, hops + 1, Some(url), asked);
             }
@@ -646,6 +658,42 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(seen[1].starts_with("GET /new HTTP/1.1"), "303: a GET, no body: {}", seen[1]);
         assert!(got.contains(&Event::Http(format!("POST /old -> 200 (redirected to https://localhost:{port}/new)"))), "{got:?}");
+    }
+
+    /// Reviewer #15: a hop to another origin (host or port) drops
+    /// Authorization, as browsers' fetch does, so a Session's bearer token
+    /// never follows a redirect off its service; a body cleared by a
+    /// POST-to-GET takes its Content-Type with it. A same-origin hop keeps
+    /// Authorization.
+    #[test]
+    fn a_cross_origin_hop_drops_authorization() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static B: AtomicU16 = AtomicU16::new(0);
+        let (b, cert_b, seen_b) = server(|_, _| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+        B.store(b, Ordering::SeqCst);
+        let (a, cert_a, seen_a) = server(|req, _| {
+            if req.starts_with("POST /away") || req.starts_with("GET /away") {
+                format!("HTTP/1.1 302 Found\r\nLocation: https://localhost:{}/there\r\nContent-Length: 0\r\n\r\n", B.load(Ordering::SeqCst)).into_bytes()
+            } else if req.starts_with("GET /here") {
+                b"HTTP/1.1 302 Found\r\nLocation: /home\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else { b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec() }
+        });
+        let mut p = pins(&cert_a);
+        p.add("localhost", cert_b);
+        let mut t = Https::new(Tls::new(Tcp::new(Policy::default()), Trust::new(p)), None);
+        let got = call(&mut t, a, b"POST /away HTTP/1.1\r\nAuthorization: Bearer TOKEN-1\r\nContent-Type: application/json\r\nX-Keep: 1\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(body_of(&got).ends_with("\r\n\r\nok"), "{got:?}");
+        let there = seen_b.lock().unwrap()[0].clone();
+        assert!(there.starts_with("GET /there HTTP/1.1"), "{there}");
+        assert!(!there.contains("TOKEN-1") && !there.to_ascii_lowercase().contains("authorization"), "the token went cross-origin: {there}");
+        assert!(!there.to_ascii_lowercase().contains("content-type"), "the body went, its type too: {there}");
+        assert!(there.contains("X-Keep: 1\r\n"), "other headers stay: {there}");
+        assert!(got.iter().any(|e| matches!(e, Event::Note(n) if n.contains("Authorization") && n.contains("another origin"))), "logged: {got:?}");
+        // Same origin: kept.
+        let got = call(&mut t, a, b"GET /here HTTP/1.1\r\nAuthorization: Bearer TOKEN-2\r\n\r\n");
+        assert!(body_of(&got).ends_with("\r\n\r\nok"), "{got:?}");
+        let home = seen_a.lock().unwrap().iter().find(|r| r.starts_with("GET /home")).cloned().unwrap();
+        assert!(home.contains("Authorization: Bearer TOKEN-2\r\n"), "{home}");
     }
 
     #[test]
