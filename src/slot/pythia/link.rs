@@ -114,6 +114,9 @@ struct Shared {
     /// The drives' catalog: asked for, then delivered at a frame wrap.
     want_cat: bool,
     catalog: String,
+    /// The screen's text picture: asked for, then delivered at a frame wrap.
+    want_pic: bool,
+    picture: String,
     /// What the user typed into the running session, not yet read (P7).
     said: VecDeque<String>,
     /// The user's take-over (P7 (3)): asked for, and the machine holding.
@@ -207,6 +210,14 @@ impl Backend for LinkBackend {
 
     fn disk_catalog(&mut self, text: &str) {
         self.0.with(|s| { s.catalog = text.to_string(); s.want_cat = false; });
+    }
+
+    fn wants_picture(&self) -> bool {
+        self.0.with(|s| s.want_pic)
+    }
+
+    fn screen_picture(&mut self, text: &str) {
+        self.0.with(|s| { s.picture = text.to_string(); s.want_pic = false; });
     }
 
     fn pause(&mut self, p: Option<&Pause>) {
@@ -528,6 +539,15 @@ impl Env for WebEnv {
             next_poll().await;
         }
         self.link.with(|s| if std::mem::take(&mut s.want_cat) { String::new() } else { s.catalog.clone() })
+    }
+
+    async fn picture(&mut self) -> String {
+        self.link.with(|s| s.want_pic = true);
+        let until = self.frames() + FRAME_FRAMES;
+        while self.link.with(|s| s.want_pic) && !self.cancelled() && self.frames() < until {
+            next_poll().await;
+        }
+        self.link.with(|s| if std::mem::take(&mut s.want_pic) { String::new() } else { s.picture.clone() })
     }
 
     fn pause(&self) -> Option<Pause> {
@@ -1052,6 +1072,35 @@ in <module>, line 5"), "{p}");
         assert!(!crate::threadsnake::screen(&m).iter().any(|l| l.contains("LINE_0")), "{}", crate::threadsnake::screen(&m).join("\n"));
         let img = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
         assert!(crate::prodos::check(&img).ok(), "{:?}", crate::prodos::check(&img));
+    }
+
+    #[test]
+    fn a_look_shows_the_super_hi_res_screen_as_roles_and_the_model_decides_in_the_same_step() {
+        // Maddy's run (2026-10-20): cells drawn black on black, and 16
+        // steps of looks whose screenshots came a turn late. On the real
+        // ROM and deck: amber's desk, a window body, a DIM cell; the look's
+        // re-query carries the picture, and is the same step.
+        let (mut m, mut d, mut w) = palimpsest("draw a cell");
+        m.insert_disk(1, &crate::deck::image().unwrap(), "deck.po").unwrap();
+        let mut page = Page::new(&[
+            act("exec", &strings(&["import deck, iigs", "deck.start(320, 'amber')", "iigs.fill(40, 40, 159, 119, deck.screen.BG)",
+                "iigs.fill(48, 56, 63, 71, deck.screen.DIM)"])),
+            reply("look", &[]),
+            reply("done", &["The cell is drawn."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("The cell is drawn.".into())));
+        let t = turn(&page, 2);
+        assert!(t.contains("palette 0 holds deck's 'amber' theme, so a letter is a role"), "{t}");
+        let row = |r: usize| t.lines().filter_map(|l| l.strip_prefix("  |")).nth(r).unwrap().to_string();
+        assert_eq!(row(0), format!("{}|", "D".repeat(80)), "{t}");
+        assert_eq!(row(7), format!("{}BBdddd{}{}|", "D".repeat(10), "B".repeat(24), "D".repeat(40)), "{t}");
+        assert!(t.contains("legend: D DESK $100, B BG $000, d DIM $640"), "{t}");
+        assert!(page.asked[2]["messages"][1]["content"][1]["type"] == "image_url", "and the screenshot");
+        // The look and the decision after it are one step in the log.
+        let calls: Vec<u64> = d.take_lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|l| l["type"] == "call").map(|l| l["step"].as_u64().unwrap()).collect();
+        assert_eq!(calls, [1, 2, 2], "{calls:?}");
     }
 
     #[test]

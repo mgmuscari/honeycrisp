@@ -134,6 +134,9 @@ pub trait Env {
     /// What each drive holds, read fresh (`System::disk_catalog`); "" where
     /// the host can't tell.
     async fn disks(&mut self) -> String { String::new() }
+    /// A text picture of the super hi-res screen, read fresh
+    /// (`picture::text_picture`); "" when it is off or the host can't tell.
+    async fn picture(&mut self) -> String { String::new() }
     async fn sleep(&mut self, d: Duration);
     /// The machine is busy with something no screen shows: a drive motor
     /// runs (a load, a save). A wait never counts as settled while it is.
@@ -306,6 +309,12 @@ pub enum Outcome {
     /// The target ended the session with this answer (a steer of a pause
     /// outside an EXEC: the driver has gone back to `>>>`, mailbox #15).
     End(String),
+    /// It ran (this line goes into the history), and the model decides
+    /// again at once, in the same step, on a fresh observation: a look
+    /// (Maddy's run, 2026-10-20: 16 steps of "the screenshot didn't
+    /// arrive" when it came a turn later). One a step: a look in the
+    /// decision it bought costs a step of its own.
+    Again(String),
 }
 
 /// What differs between targets.
@@ -449,6 +458,10 @@ pub struct Machine {
     /// The last hand-back: how End would end the session (state, why) and
     /// the message the user was shown.
     last_back: Option<(State, String, String)>,
+    /// The next pass through Observe continues this step (`Outcome::Again`),
+    /// and whether the one now running does.
+    same_step: bool,
+    continuing: bool,
 }
 
 impl Machine {
@@ -462,7 +475,7 @@ impl Machine {
         Machine {
             cfg, state: State::Idle, transitions: Vec::new(), steps: 0, retries: 0, history: History::new(budget),
             notebook: Notebook::new(budget.notebook), goal, blocking: None, turned_back: 0, said: Vec::new(),
-            turn_start: 0, last_back: None,
+            turn_start: 0, last_back: None, same_step: false, continuing: false,
         }
     }
 
@@ -482,12 +495,14 @@ impl Machine {
                 why = "resumed".into();
                 continue;
             }
-            if self.steps >= cap {
+            // A step's second decision (after a look) is still that step.
+            let continuing = std::mem::take(&mut self.same_step);
+            if self.steps >= cap && !continuing {
                 self.go(env, State::Failed, if talk { "session step limit" } else { "step limit" });
                 env.emit(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
                 return Ok(());
             }
-            if self.steps.saturating_sub(self.turn_start) >= self.cfg.max_steps {
+            if self.steps.saturating_sub(self.turn_start) >= self.cfg.max_steps && !continuing {
                 // A conversation's turn ran out (cap == max_steps otherwise).
                 let message = format!("step limit: {} steps this turn. Reply, or Resume to let it go on.", self.cfg.max_steps);
                 match self.hand_back(env, &message, State::Failed, "step limit").await {
@@ -497,7 +512,8 @@ impl Machine {
                 }
             }
             self.go(env, State::Observe, &why);
-            self.steps += 1;
+            self.continuing = continuing;
+            if !continuing { self.steps += 1; }
             match self.step(env, profile).await {
                 Ok(Flow::Again(w)) => why = w,
                 Ok(Flow::Done(answer)) if !talk => {
@@ -805,6 +821,13 @@ impl Machine {
                     Outcome::Rewind(why) => again(&why),
                     Outcome::Retry(note) => { self.history.note(note); again("refused by the target") }
                     Outcome::End(answer) => Ok(Flow::Done(answer)),
+                    Outcome::Again(line) => {
+                        self.history.push(thought, line);
+                        // Free once a step: a look in the decision it
+                        // bought is a step of its own.
+                        self.same_step = !self.continuing;
+                        again("looked")
+                    }
                 }
             }
         }

@@ -326,6 +326,17 @@ impl System {
                     if card.wants_catalog() { card.disk_catalog(&text); }
                 }
             }
+            // Picture tap: the super hi-res screen as text, for a look.
+            if self.slots.iter().flatten().any(|c| c.wants_picture()) {
+                let text = if self.video.newvideo & 0x80 != 0 {
+                    crate::slot::pythia::picture::text_picture(&self.mem.slow[0x1_2000..0x1_A000])
+                } else {
+                    String::new()
+                };
+                for card in self.slots.iter_mut().flatten() {
+                    if card.wants_picture() { card.screen_picture(&text); }
+                }
+            }
 
         }
         // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.
