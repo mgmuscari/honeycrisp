@@ -3,11 +3,11 @@
 # modem's own client makes it, on the web the page's fetch, so the same
 # program runs on both. Responses are capped at 1 MB (the modem's cap).
 #
-# Credentials (mailbox #L10): an agent attached to the machine is shown each
-# global's repr, so a password or token kept in a plain str global goes to
-# the model. Keep them in a Secret (ask() makes one from the keyboard), and
-# a login's token inside a Session; their reprs hide what they hold. Never
-# write a credential to a disk.
+# Credentials (mailbox #L10, #L11): an agent attached to the machine is
+# shown the screen and each global's repr, so a password typed at >>> or
+# kept in a plain str goes to its model. Type it into getpass(), which
+# doesn't echo it and returns a Secret, and keep a login's token inside a
+# Session; their reprs hide what they hold. Never write one to a disk.
 import socket as _socket
 import json as _json
 
@@ -35,8 +35,9 @@ class Secret:
         return self._value
 
 
-def ask(prompt, label='secret'):
-    """Read a line from the keyboard, shown as *, as a Secret (never a plain str)."""
+def getpass(prompt='Password: ', label='password'):
+    """CPython's getpass: read a line from the keyboard without echoing it.
+    Returns a Secret, never a plain str."""
     print(prompt, end='')
     got = []
     while True:
@@ -50,11 +51,8 @@ def ask(prompt, label='secret'):
         if k == 8 or k == 127:
             if got:
                 got.pop()
-                print('\b \b', end='')
-            continue
-        if k >= 32:
+        elif k >= 32:
             got.append(chr(k))
-            print('*', end='')
     print('')
     return Secret(''.join(got), label)
 

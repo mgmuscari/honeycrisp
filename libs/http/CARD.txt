@@ -4,7 +4,8 @@ HTTP: HTTPS from Threadsnake through the modem (import http; the modem must be o
   http.post(url, json={'a': 1}) or post(url, data='...', headers={'Content-Type': 'text/plain'})
 One request a call; responses up to 1 MB (ask small: limit=5). Redirects are followed (r.url says where it ended).
 On the web the page's fetch makes it: a site must allow web pages (CORS), else HTTPError/OSError "the browser refused or couldn't reach it".
-Credentials: an attached agent sees every global's repr. Never keep a password or token in a plain str, never write one to a disk:
-  pw = http.ask('app password: ')                      # typed as *, a Secret
+Credentials: an attached agent's model is shown the screen and every global's repr, so whatever you type at >>> or keep in a plain str reaches it. Type passwords into getpass (no echo) and never write one to a disk:
+  pw = http.getpass('App password: ')                  # not echoed; a Secret
   s = http.atproto_login('https://bsky.social', 'you.bsky.social', pw)   # a Session; its token hidden
   s.get('/xrpc/app.bsky.feed.getTimeline?limit=5').json()
+An attached agent's code can still use or reveal a credential if it chooses to: detach it before logging in if that matters.

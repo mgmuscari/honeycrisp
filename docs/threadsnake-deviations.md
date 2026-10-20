@@ -996,9 +996,12 @@ web (the page's `fetch`).
   body's UTF-8 with each non-ASCII character as `?` (the text screen is
   ASCII); `content` keeps the bytes. Responses are capped at 1 MB.
 - `http.Secret` and `http.Session` have reprs that hide what they hold,
-  and `http.ask(prompt)` reads a line from the keyboard as a `Secret`
-  (there is no `input()`), so an attached agent, which sees every global's
-  repr, never sees a password or a token.
+  and `http.getpass(prompt)` (CPython's `getpass.getpass`, in `http`)
+  reads a line from the keyboard without echoing it and returns a `Secret`,
+  not a str. An attached agent is shown the screen and every global's repr,
+  so neither shows it a password or a token (mailbox #L11). Its code can
+  still use or reveal one if it chooses to; that is Pythia's full-control
+  posture, and the card says so.
 
 Pinned by `tests/threadsnake_http.rs`, which also runs one `json` program
 on CPython and on the machine.
