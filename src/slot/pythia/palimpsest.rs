@@ -1049,7 +1049,7 @@ const TIMEOUT: &str = "TimeoutError: the exec ran past 30 s and was stopped";
 
 const RUN: &str = "- do \"run\": input is a statement (MINES.main()), then seconds (5 unless given, at most 20): it \
 runs that long and is stopped if still running (a TimeoutError in it); you get what it printed, where it was, and the \
-screen then. For a program that loops, such as a game.\n";
+screen then. For a program that loops (a game).\n";
 
 /// File tools (Maddy's minesweeper run, 2026-10-20): text never goes
 /// through Python quoting.
