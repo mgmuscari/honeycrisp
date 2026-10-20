@@ -340,6 +340,9 @@ pub struct Modem {
     out: VecDeque<u8>,
     /// The far end's bytes that arrived in command mode, for ATO.
     held: VecDeque<u8>,
+    /// After the far end closed: how many of `out`'s bytes it sent, still
+    /// on their way. The carrier (DCD) stays up until they're delivered.
+    draining: usize,
     next_rx: u64,
     /// Escape characters held back, and the time of the last byte sent.
     esc: u8,
@@ -389,6 +392,7 @@ impl Modem {
             last: Vec::new(),
             out: VecDeque::new(),
             held: VecDeque::new(),
+            draining: 0,
             next_rx: 0,
             esc: 0,
             last_tx: 0,
@@ -435,6 +439,7 @@ impl Modem {
         self.state = State::Command;
         self.cfg = Config::default();
         self.out.clear();
+        self.draining = 0;
         self.held.clear();
         self.line.clear();
         self.esc = 0;
@@ -524,13 +529,14 @@ impl Modem {
             self.result(Code::Ok);
         }
 
-        ch.set_dcd(self.connected || !self.cfg.dcd_follows);
+        ch.set_dcd(self.connected || self.draining > 0 || !self.cfg.dcd_follows);
 
         // One character a character time, never further ahead than the FIFO.
         let char_ticks = ch.char_ticks();
         while now >= self.next_rx && ch.rx.len() < RX_FIFO {
             let Some(b) = self.out.pop_front() else { break };
             ch.rx.push_back(b);
+            self.draining = self.draining.saturating_sub(1);
             // After an idle spell the line starts again from now.
             let base = if self.next_rx + char_ticks < now { now } else { self.next_rx };
             self.next_rx = base + char_ticks;
@@ -843,6 +849,7 @@ impl Modem {
                 self.result(Code::NoCarrier);
             }
             (Event::Closed, _) if self.connected => {
+                self.draining = self.out.len();
                 self.end_call("remote");
                 self.state = State::Command;
                 self.result(Code::NoCarrier);
@@ -906,6 +913,7 @@ impl Modem {
         // What the guest sent before the hang-up goes first (a close after
         // sendall sends it all).
         if self.connected { self.flush_tx(); }
+        self.draining = 0;
         self.tx_wait.clear();
         self.transport.close();
         if matches!(self.state, State::Dialing { .. }) {
@@ -1398,6 +1406,26 @@ mod tests {
         r.ms(10);
         let got = r.take();
         assert!(got.ends_with("bye\r\nNO CARRIER\r\n"), "{got:?}");
+        assert!(!r.dcd());
+        assert_eq!(r.m.log()[0].ended.as_deref(), Some("remote"));
+    }
+
+    /// A real modem's carrier outlives what it has already received: the
+    /// far end's close drops DCD once those bytes are down the line, not
+    /// while they still are (a fetch-mode call closes as soon as its
+    /// response is in, the whole of it still to come).
+    #[test]
+    fn carrier_stays_up_until_what_was_received_is_delivered() {
+        let body = vec![b'x'; 20_000];
+        let t = Script { on_dial: vec![Event::Connected(None), Event::Data(body.clone()), Event::Closed], ..Default::default() };
+        let mut r = Rig::new(Box::new(t));
+        r.send("ATE0DT127.0.0.1:7\r");
+        let early = r.take();
+        assert!(early.len() < 10_000, "still coming: {}", early.len());
+        assert!(r.dcd(), "carrier up while the received bytes are on their way");
+        r.ms(20_000);
+        let rest = early + &r.take();
+        assert!(rest.ends_with(&format!("{}\r\nNO CARRIER\r\n", "x".repeat(20_000))), "{}", rest.len());
         assert!(!r.dcd());
         assert_eq!(r.m.log()[0].ended.as_deref(), Some("remote"));
     }
