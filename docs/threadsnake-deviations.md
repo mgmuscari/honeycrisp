@@ -1003,8 +1003,9 @@ web (the page's `fetch`).
 - `http` is not `requests` or `urllib`: `get`, `post`, `request`, a
   `Response` (`status`, `reason`, `headers` with lower-case names,
   `content`, `text`, `json()`, `ok`, `url`) and a `Session`. `text` is the
-  body's UTF-8 with each non-ASCII character as `?` (the text screen is
-  ASCII); `content` keeps the bytes. `http.ascii(s)` applies the same
+  body's UTF-8 for the ASCII text screen: ‘ ’ “ ” – — … no-break space
+  and • become ' " - ... space and *, and each other non-ASCII character
+  is `?`; `content` keeps the bytes. `http.ascii(s)` applies the same
   rule to one string. It runs in the interpreter at about a second a
   kilobyte, so a program that prints from a big JSON body uses `json()`
   and converts only what it prints (the Bluesky demo does). A response

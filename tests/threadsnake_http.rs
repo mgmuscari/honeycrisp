@@ -251,7 +251,7 @@ feedback: support@bsky.app
 Latest posts:
 10-19 20:53
   if you remember none pizza with left
-  beef, it?s time to start taking a...
+  beef, it's time to start taking a...
 10-19 18:09 (repost)
   a repost
 10-15 22:05
@@ -288,4 +288,23 @@ fn json_round_trips_a_real_shaped_feed() {
     r.load_program(&format!("import json\nB = '{}'\nv = json.loads(B)\nB = None\nprint(json.dumps(v))\n", literal(&feed))).unwrap();
     let got = r.exec("run()", 40_000).unwrap().text;
     assert!(got == want, "differs from CPython at byte {:?}: {:?}", got.bytes().zip(want.bytes()).position(|(a, b)| a != b), &got[..got.len().min(200)]);
+}
+
+/// The lead: typographic punctuation reads as its ASCII look-alike on the
+/// text screen ("I've", not "I?ve"); anything else non-ASCII is still '?'.
+/// The expectation comes from CPython applying the same table.
+#[test]
+fn ascii_maps_typographic_punctuation() {
+    let text = "it\u{2018}s \u{2019}em: \u{201C}ok\u{201D} \u{2013} a\u{2014}b\u{2026} x\u{00A0}y \u{2022} caf\u{00E9} \u{1F600}!";
+    let Ok(py) = std::process::Command::new("python3").arg("-c").arg(r#"import sys
+t = sys.argv[1]
+for a, b in (('‘', "'"), ('’', "'"), ('“', '"'), ('”', '"'), ('–', '-'), ('—', '-'), ('…', '...'), (' ', ' '), ('•', '*')):
+    t = t.replace(a, b)
+sys.stdout.write(''.join(c if ord(c) < 128 else '?' for c in t) + chr(10))"#).arg(text).output()
+    else { return honeycrisp::machine::gate_missing("python3 (the CPython oracle)") };
+    let want = String::from_utf8(py.stdout).unwrap();
+    assert_eq!(want, "it's 'em: \"ok\" - a-b... x y * caf? ?!\n");
+    let mut r = machine(Pins::default());
+    r.load_program(&format!("import http\nprint(http.ascii('{}'))\n", literal(text))).unwrap();
+    assert_eq!(r.exec("run()", 40_000).unwrap().text, want);
 }

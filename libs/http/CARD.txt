@@ -1,7 +1,7 @@
 HTTP: HTTPS from Threadsnake through the modem (import http; the modem must be on). The same program runs on desktop and web.
   r = http.get('https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=bsky.app')
-  r.status, r.headers['content-type'], r.json()['displayName'], r.text (non-ASCII as '?'), r.content (raw UTF-8 bytes)
-  http.ascii(s): a UTF-8 string with non-ASCII as '?' for printing. r.text does a whole body this way (once; about a second a KB), so for JSON use r.json() and ascii() what you print.
+  r.status, r.headers['content-type'], r.json()['displayName'], r.text (curly quotes, dashes, ... as ASCII; other non-ASCII as '?'), r.content (raw UTF-8 bytes)
+  http.ascii(s): a UTF-8 string for printing: ' ' " " - - ... nbsp * as ASCII, other non-ASCII as '?'. r.text does a whole body this way (once; about a second a KB), so for JSON use r.json() and ascii() what you print.
   http.post(url, json={'a': 1}) or post(url, data='...', headers={'Content-Type': 'text/plain'})
 One request a call; responses up to 65,000 bytes, a str's most here (ask small: limit=5). Redirects are followed (r.url says where it ended).
 On the web the page's fetch makes it: a site must allow web pages (CORS), else HTTPError with the modem's reason. CORS withholds the answer, not the request: the server may have got it and acted on it, so a refused POST may still have happened.

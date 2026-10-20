@@ -63,13 +63,24 @@ def _reveal(v):
 
 
 def ascii(b):
-    """b (UTF-8) for the text screen: each non-ASCII character as '?'.
+    """b (UTF-8) for the text screen: curly quotes, dashes, an ellipsis, a
+    no-break space and a bullet as ASCII; each other non-ASCII char '?'.
     About a second a kilobyte: use it on what you print, not a whole body."""
     return _ascii(b)
 
 
+# Typographic punctuation, as UTF-8, and its ASCII look-alike.
+_LOOKALIKE = (('\xe2\x80\x98', "'"), ('\xe2\x80\x99', "'"), ('\xe2\x80\x9c', '"'), ('\xe2\x80\x9d', '"'),
+              ('\xe2\x80\x93', '-'), ('\xe2\x80\x94', '-'), ('\xe2\x80\xa6', '...'), ('\xc2\xa0', ' '),
+              ('\xe2\x80\xa2', '*'))
+
+
 def _ascii(b):
-    # UTF-8 to the text screen's ASCII: each non-ASCII character is '?'.
+    # UTF-8 to the text screen's ASCII: typographic punctuation as its
+    # look-alike (native replaces), then each other non-ASCII character '?'.
+    if '\xe2' in b or '\xc2' in b:
+        for u, a in _LOOKALIKE:
+            b = b.replace(u, a)
     out = []
     i = 0
     n = len(b)

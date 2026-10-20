@@ -104,9 +104,10 @@ p = r.json()
 print(http.ascii(p['displayName']), p['followersCount'])
 ```
 
-- `r.text` is the body with each non-ASCII character as `?` (the screen
-  is ASCII), and `r.content` keeps the bytes. Both `.text` and
-  `http.ascii` take about a second a kilobyte, so `json()` a big body and
+- `r.text` is the body for the ASCII screen: curly quotes, dashes, an
+  ellipsis, a no-break space and a bullet become their ASCII look-alikes,
+  and every other non-ASCII character is `?`. `r.content` keeps the
+  bytes. Both `.text` and `http.ascii` take about a second a kilobyte, so `json()` a big body and
   convert only what you print.
 - **Credentials.** An attached agent's model is shown the screen and every
   global's repr. Type a password into `http.getpass()`, which doesn't echo
