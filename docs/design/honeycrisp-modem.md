@@ -384,4 +384,8 @@ local echo server through real sockets):
   interpreter at about a second a kilobyte. The demo converts only what
   it prints, and takes 33 s of machine time for a profile and five posts
   (a 40 KB feed).
-
+- **Later, not this run: host-held credentials** (reviewer #14). The page
+  or launcher would hold the account, as it holds the relay token and the
+  model key, and the core would add `Authorization` to that host's
+  https:// dials, so the guest never sees the credential. Bluesky's login
+  returns its token in the body, so it needs host-side session handling.

@@ -49,7 +49,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     this computer, your LAN and your tailnet, as well as the
                     internet; every call is logged here, with its address
   --modem-deny L    addresses the modem never dials (implies --modem),
-                    comma-separated ip[/prefix][:port], e.g. 100.64.0.0/10.
+                    comma-separated ip[/prefix][:port], e.g. 100.64.0.0/10;
+                    this computer takes both 127.0.0.1 and ::1.
                     None by default
   --modem-pin H=PEM for tls:// calls to host H, trust exactly this certificate
                     (a self-signed server); repeatable (implies --modem).

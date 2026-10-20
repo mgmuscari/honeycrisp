@@ -26,7 +26,9 @@ protection is that the modem is off by default and every call is logged
 with the address it reached. To keep some places out, list them:
 `--modem-deny ip[/prefix][:port],…` (the launcher's "Refuse"; the page's
 "Refuse" in Machine › Modem…), e.g. `100.64.0.0/10` for the tailnet. The
-list is checked on the resolved address.
+list is checked on the resolved address, so an entry is an address, not a
+name: to keep the modem off this computer, list both `127.0.0.1` and `::1`
+(`localhost` resolves to `::1` on most systems).
 
 ## From Threadsnake: socket and ssl
 

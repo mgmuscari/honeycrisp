@@ -1043,7 +1043,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("Refuse:");
                         if ui.text_edit_singleline(&mut cfg.modem_deny)
-                            .on_hover_text("Addresses the modem must never dial, comma-separated ip[/prefix][:port] (e.g. 100.64.0.0/10 for the tailnet, 127.0.0.1 for this computer). Empty: anything reachable.")
+                            .on_hover_text("Addresses the modem must never dial, comma-separated ip[/prefix][:port] (e.g. 100.64.0.0/10 for the tailnet; this computer takes both 127.0.0.1 and ::1, since localhost may be either). Empty: anything reachable.")
                             .changed() {
                             changed = true;
                         }

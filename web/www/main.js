@@ -897,7 +897,7 @@ async function modemSettings() {
       ui.check("Modem on the modem port (this visit only)", d.on, (on) => { d.on = on; }),
       ui.el("p", { class: "note" }, ui.t("Programs on this machine, an agent's included, can then reach this computer, your LAN and your tailnet, as well as the internet. TCP goes through your relay; wss:// services directly.")),
       url.row, tok.row, deny.row,
-      ui.el("p", { class: "note" }, ui.t("Refuse: addresses the modem must never dial, ip[/prefix][:port], comma-separated; this visit only. Empty: anything reachable.")),
+      ui.el("p", { class: "note" }, ui.t("Refuse: addresses the modem must never dial, ip[/prefix][:port], comma-separated; this visit only. Entries match addresses: this computer takes both 127.0.0.1 and ::1. Empty: anything reachable.")),
       ui.el("p", { class: "note" }, ui.t("The token is kept for this visit only, never stored.")),
       ui.el("div", { class: "row" }, ui.button("Test Relay", test)),
       status, problem,
