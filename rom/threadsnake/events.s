@@ -366,3 +366,5 @@ ev_sdown: NAMESTR 4, "down"
 ev_sup:   NAMESTR 2, "up"
 ev_skey:  NAMESTR 3, "key"
 ev_sdrop: NAMESTR 7, "dropped"
+
+        .assert * <= $FE0000, "bank $FD runs into $FE (its signature at $FE:0000)"

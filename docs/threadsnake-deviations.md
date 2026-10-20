@@ -49,6 +49,16 @@ Each object is under 64 KB (one bank), so:
   f-string's or `.format`'s field that wide).
 One more item or character than that is `MemoryError`; CPython goes on.
 
+The collector marks and sweeps but never moves an object, so free space
+can end up in pieces. A list, dict or str needs one free piece its size,
+and growing one past tens of KB after a lot of churn (many small objects
+made and dropped) can raise `MemoryError` with hundreds of KB free in
+smaller pieces. How soon depends on the heap's history. Build big
+objects first, or keep containers small: `json` and `http` join each
+container's items on their own rather than in one long list. Pinned by
+`tests/threadsnake/heap_fragment_dev.py` (a list grown to ~6,000 items
+after churn).
+
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
 `tests/threadsnake/list_16383.py`, `tests/threadsnake/dict_5461.py`,
 `tests/threadsnake/repr_over_64k.py`, `tests/threadsnake/str_over_64k.py` and
@@ -945,6 +955,72 @@ running machine) and listed in Pythia's reference.
   picture stays on screen with the last 16 palettes it wrote, so the
   colours are right only for lines 184-199. A key ends it and is
   taken; Ctrl-C raises KeyboardInterrupt.
+
+## socket and ssl (the modem)
+
+`socket` and `ssl` are pure-Python packages on the library disk (beside
+`deck`, volume DECK in 3.5" drive 2), not ROM. They drive the machine's
+modem (Honeycrisp's, on the SCC's channel A) with Hayes AT commands
+through one native, `iigs.serial(data, n, ticks)`; the modem dials, and
+for `ssl` does the TLS handshake itself (Threadsnake can't in useful
+time). Off unless the machine's modem is on: then `OSError [Errno 19]`.
+
+- `recv` returns a `str` (strs are bytes here; there is no `bytes`), at
+  most 256 bytes a call; `sendall` and `send` take a str or a bytearray.
+  Code meant for both writes `bytearray('...', 'ascii')` and compares
+  bytearrays.
+- Timeouts are whole seconds (there are no floats).
+- One connection at a time (one modem). A second open socket's
+  `connect` is `OSError [Errno 16]`; a call no live socket owns (a
+  program ended holding it) is hung up by the next `connect`, and
+  `socket.hangup()` frees the line by hand.
+- `ConnectionRefusedError` is `socket.ConnectionRefusedError` (an
+  `OSError`); it isn't a builtin here. `socket.timeout` is
+  `TimeoutError`. An error's text carries `[Errno N]`, but it has no
+  `errno` attribute.
+- `ssl.wrap_socket` returns the same socket, upgraded in place (no
+  `SSLSocket` type); `ssl.SSLCertVerificationError` is an `SSLError`
+  only (CPython's is also a `ValueError`). `CERT_NONE` is per
+  connection and the machine logs it.
+- Only `AF_INET`, `SOCK_STREAM`, dialling out: no `bind`, `listen`,
+  `accept`, UDP, `makefile`, or name lookups (`connect` takes a name).
+
+Pinned by `tests/threadsnake_socket.rs`, which also runs one program on
+CPython (real sockets) and on the machine against the same echo server.
+
+## json and http (fetch mode)
+
+`json` and `http` are pure-Python packages on the library disk (U9). `http`
+makes each request as one fetch-mode call (`ATDT https://host`), so a
+program runs the same on the desktop (the modem's own client) and on the
+web (the page's `fetch`).
+
+- `json.loads` turns `\uXXXX` escapes (surrogate pairs too) into UTF-8
+  bytes, since strs are bytes here; `json.dumps` writes non-ASCII bytes as
+  they are (CPython escapes them by default). A number with a fraction or
+  an exponent loads as its text, a str (there are no floats). `dumps` takes
+  only the object: no `indent`, `sort_keys` or `separators`.
+- `http` is not `requests` or `urllib`: `get`, `post`, `request`, a
+  `Response` (`status`, `reason`, `headers` with lower-case names,
+  `content`, `text`, `json()`, `ok`, `url`) and a `Session`. `text` is the
+  body's UTF-8 for the ASCII text screen: ‘ ’ “ ” – — … no-break space
+  and • become ' " - ... space and *, and each other non-ASCII character
+  is `?`; `content` keeps the bytes. `http.ascii(s)` applies the same
+  rule to one string. It runs in the interpreter at about a second a
+  kilobyte, so a program that prints from a big JSON body uses `json()`
+  and converts only what it prints (the Bluesky demo does). A response
+  is at most 65,000 bytes, its head included (a str's most here; past
+  that, `HTTPError`), though the modem itself passes up to 1 MB.
+- `http.Secret` (repr `<secret>`) and `http.Session` have reprs that hide what they hold,
+  and `http.getpass(prompt)` (CPython's `getpass.getpass`, in `http`)
+  reads a line from the keyboard without echoing it and returns a `Secret`,
+  not a str. An attached agent is shown the screen and every global's repr,
+  so neither shows it a password or a token (mailbox #L11). Its code can
+  still use or reveal one if it chooses to; that is Pythia's full-control
+  posture, and the card says so.
+
+Pinned by `tests/threadsnake_http.rs`, which also runs one `json` program
+on CPython and on the machine.
 
 ## Not pinned by the oracle (the REPL, not the language)
 

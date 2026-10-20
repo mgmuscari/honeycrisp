@@ -73,6 +73,8 @@ rom_files!(
     // bank $FF from $E000, below the bridge, seen from bank 0 too
     "threadsnake/track.s",
     "threadsnake/track_emu.s",
+    // the modem port's natives, below the bridge too
+    "threadsnake/serial.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -230,6 +232,23 @@ mod tests {
     /// The fill's free runs in `bank` (64 KB of image): every run of `min`
     /// or more $FF bytes, as (offset, length). Data that happens to be $FF
     /// counts as free, so a trailer is an upper bound on free space.
+    /// Runs of at least `min` bytes the assembler didn't emit: (start, length).
+    fn free_runs_of(emitted: &[bool], min: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut start = None;
+        for (i, &e) in emitted.iter().chain([&true]).enumerate() {
+            match (e, start) {
+                (false, None) => start = Some(i),
+                (true, Some(s)) => {
+                    if i - s >= min { runs.push((s, i - s)); }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        runs
+    }
+
     fn free_runs(bank: &[u8], min: usize) -> Vec<(usize, usize)> {
         let mut runs = Vec::new();
         let mut start = None;
@@ -280,6 +299,26 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The layout lint (modem U7's bug, the verifier's gate on d7ca327):
+    /// no bank's bytes run into the next, and no two sections overlap;
+    /// the assembler says so (src/asm.rs), so the shipped ROM can't be
+    /// laid out that way. d7ca327's layout, rebuilt (its 159-byte
+    /// iigs.serial help line), is refused with bank $FD named.
+    #[test]
+    fn lint_rom_banks_neither_overlap_nor_cross() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert_eq!(&img.bytes[(0xFE0000 - ROM_BASE) as usize..][..10], b"PALIMPSEST", "$FE's signature");
+        let help = include_str!("../rom/threadsnake/helptext.s");
+        let now = help.lines().find(|l| l.contains(",\"serial(data, n, ticks)")).unwrap();
+        let then = r#"        .byte 159,"serial(data, n, ticks) -- send data (a str or bytearray) out of the modem port; return up to n bytes (256 at most) as a str, waiting ticks frames for the first""#;
+        let old = SOURCE.replace(now, then);
+        assert_ne!(old, SOURCE);
+        let e = assemble(&old, ROM_BASE, ROM_SIZE, 0xFF).unwrap_err();
+        // ($FE's signature was emitted first, so the first byte over is a
+        // byte emitted twice; with nothing there, it'd be the crossing.)
+        assert!(e.iter().any(|e| e.msg.starts_with("$FE0000 emitted twice") || e.msg.contains("runs past the end of bank $FD")), "{e:?}");
+    }
+
     /// T6b-0: each bank's trailer, measured, never estimated:
     /// `cargo test --lib bank_report -- --ignored --nocapture`.
     /// Used is the highest non-fill byte + 1 ($FF: below $C100, the part
@@ -287,15 +326,19 @@ mod tests {
     #[test]
     #[ignore]
     fn bank_report() {
-        let rom = image().unwrap();
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         for bank in 0xFCusize..=0xFF {
             let off = (bank << 16) - ROM_BASE as usize;
-            let b = &rom[off..off + 0x1_0000];
             let top = if bank == 0xFF { 0xC100 } else { 0x1_0000 };
-            let used = b[..top].iter().rposition(|&x| x != 0xFF).map_or(0, |i| i + 1);
-            let runs = free_runs(b, 64);
+            // From what the assembler emitted, not the fill: a gap of $FF
+            // mid-bank isn't room at its end, and a byte over the end isn't
+            // in this bank's slice at all (U7's "$FD 211 free").
+            let em = &img.emitted[off..off + 0x1_0000];
+            let used = em[..top].iter().rposition(|&x| x).map_or(0, |i| i + 1);
+            let end_free = top - used;
+            let runs = free_runs_of(em, 64);
             let free: usize = runs.iter().map(|r| r.1).sum();
-            println!("bank ${bank:02X}: used {used}{} free {free} in {} runs of 64+",
+            println!("bank ${bank:02X}: used to {used:#06X}{}, {end_free} free at its end; free {free} in {} runs of 64+",
                 if bank == 0xFF { " (below $C100)" } else { "" }, runs.len());
             for (s, n) in runs.iter().filter(|r| r.1 >= 1024) {
                 println!("    ${bank:02X}:{s:04X}-{:04X} {n}", s + n - 1);
@@ -3208,7 +3251,7 @@ S = (100, 50, 4, 64)\n";
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'clip', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wait', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'clip', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'serial', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wait', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)

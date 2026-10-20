@@ -27,6 +27,7 @@ iigs.hgr() hi-res page 1, cleared; iigs.hplot(x, y, c), iigs.hline(x0, y0, x1, y
 iigs.mouse(): (x, y, down) in SHR pixels. iigs.events(on=None): True queues input each frame
 (>>> stops; False too); no argument returns and empties it: ('down'|'up', x, y), ('key', code, mods), ('dropped', n).
 iigs.wait(frames) sleeps until an event or frames pass: True if events wait (an idle loop).
+iigs.serial(data, n, ticks): the modem port. Network: import socket, ssl (their disk's card).
 Pitches are centi-Hz: 44000 = A4 (2000-1000000). iigs.tone(pitch, frames) blocks till done (60 frames/s).
 Voices 0-7 play under the program: iigs.note(v, pitch, frames=60) sounds v now and stops it after frames
 unless renewed (0: a rest); iigs.instrument(v, wave='triangle', vol=192) (sine, square, saw,

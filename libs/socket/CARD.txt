@@ -1,0 +1,12 @@
+SOCKET and SSL: the internet through the modem (import socket, ssl). The machine's modem must be on (the launcher's Network, the page's Modem).
+  import socket, ssl
+  s = socket.create_connection(('example.com', 443), timeout=30)
+  s = ssl.create_default_context().wrap_socket(s, server_hostname='example.com')
+  s.sendall('GET / HTTP/1.0\r\nHost: example.com\r\n\r\n')
+  data = s.recv(256)          # a str (strs are bytes here); '' when the far end has closed
+  s.close()                   # or: with socket.create_connection(...) as s:
+socket: socket(), connect((host, port)), create_connection, sendall, send, recv(n) (at most 256 a call), settimeout(seconds or None), close.
+Errors: ConnectionRefusedError (socket.ConnectionRefusedError), TimeoutError, OSError; ssl.SSLCertVerificationError when the certificate doesn't check out.
+One connection at a time (one modem); a program that died holding one: socket.hangup().
+ssl: create_default_context() checks the certificate; ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE turns that off (the machine logs it).
+Raw: iigs.serial(data, n, ticks) sends data, then returns up to n bytes, waiting ticks frames.

@@ -3,7 +3,7 @@
 **Status:** DRAFT, for Maddy's review · **Weight:** Hard (network-facing:
 an inbound port, a relay, guest code with network access) · **Test
 command:** per-unit pins plus the global lints (Maddy's rule), gate.sh at
-part boundaries, then `/audit` on the relay, the listener and the PPP
+part boundaries, then `/audit` on the relay, guest TLS and the PPP
 NAT.
 
 ## Situation
@@ -34,7 +34,7 @@ SCC's `tx`/`rx` and a transport.
 
 - **Command mode:**
   - **Calls:** `AT` and `A/`; `ATDT`/`ATDP host:port`, also
-    `ATD"host:port"`; `ATH`, `ATA` and `ATO`.
+    `ATD"host:port"`; `ATH` and `ATO` (`ATA`, answering, is a later unit).
   - **Setup:** `ATZ`, `AT&F`; E0/E1 (echo), V0/V1 (verbose), Q0/Q1 (quiet);
     `ATI` (an identity line).
   - **S-registers:** 0 (auto-answer rings), 1 (ring count), 2 (the escape
@@ -57,9 +57,8 @@ SCC's `tx`/`rx` and a transport.
 ```rust
 trait Transport {
     fn dial(&mut self, host: &str, port: u16);   // async; completes as Event::Connected or Failed
-    fn listen(&mut self, port: u16);
     fn send(&mut self, b: &[u8]);
-    fn poll(&mut self) -> Option<Event>;         // Data, Connected, Closed, Incoming
+    fn poll(&mut self) -> Option<Event>;         // Data, Connected, Closed
     fn close(&mut self);
 }
 ```
@@ -149,8 +148,8 @@ local echo server through real sockets):
   `socket.timeout`, `ConnectionRefusedError` and `OSError`, as CPython has
   them.
 - **Where it lives: a pure-Python library on disk, not ROM.** ROM is
-  nearly full (2026-10-19: about 2.6 KB free in $FD, 2.2 KB in $FE, and
-  ~300 bytes in $FF). So `socket.py` and `ssl.py` ship as a library disk
+  tight (2026-10-19, after 0.2.7: ~415 B free in $FD, ~827 B in $FE,
+  ~4.5 KB in $FF:D993-EFFF; check `bank_report` and the RAM-map lint). So `socket.py` and `ssl.py` ship as a library disk
   (and in the agent reference). The ROM gains only small natives:
   `iigs.serial_write(data)`, `iigs.serial_read(n, timeout_ticks)` and
   `iigs.serial_lines()` (DCD, CTS), on the SCC's modem channel, with
@@ -169,10 +168,11 @@ local echo server through real sockets):
   included, can reach the network when the modem is on. So:
   - the modem is **off by default**, enabled per machine (launcher, web
     settings);
-  - an inbound listen (ATA, S0) is a second switch, off by default;
-  - the audit log records every dial, listen and PPP flow;
+  - dial-out only in this version: no listener, no ATA/S0 answering
+    (decision 3; a later unit behind its own switch);
+  - the audit log records every dial and PPP flow;
   - KILL hangs up.
-- **The relay and the listener are network-facing, so /audit:**
+- **The relay is network-facing, so /audit:**
   - token checks;
   - the allowlist;
   - binding;
@@ -185,7 +185,8 @@ local echo server through real sockets):
 - **Dependencies:** `smoltcp`, a WebSocket crate for the relay
   (`tungstenite`), `rustls` with `webpki-roots` for both TLS jobs. All
   pure Rust and self-hostable, with no services. The web build's guest TLS
-  happens in the relay; the page itself does no TLS beyond its wss://.
+  happens in the WASM (Part 2b); the relay only ever carries ciphertext
+  for TLS dials.
 - **TLS is a security surface:** the /audit adds certificate
   verification, the pinning path, CERT_NONE's logging, and the relay's
   wss configuration.
@@ -217,8 +218,7 @@ local echo server through real sockets):
    interrupts).
 2. **U2:** the AT command layer and result codes, with a loopback
    transport.
-3. **U3:** the desktop TCP transport, dial and listen, and the launcher
-   switch.
+3. **U3:** the desktop TCP transport (dial only) and the launcher switch.
 4. **U4:** `honeycrisp-relay` (the token, the localhost bind, the
    allowlist, wss with a configured certificate) and the web transport
    and settings.
@@ -229,7 +229,7 @@ local echo server through real sockets):
 7. **U7:** Threadsnake `socket`, and the `ssl` subset over U4b.
 8. **U8:** the reference, the docs and a demo (a telnet-BBS session from
    Threadsnake; Marinetti if a disk is available).
-9. **/audit** on U3, U4, U5 and U6.
+9. **/audit** on U4 (the relay), U4b (TLS), U5 and U6 (PPP and NAT).
 
 ## Decisions (Maddy, 2026-10-19)
 
@@ -242,3 +242,154 @@ local echo server through real sockets):
    checked later.
 3. **Dial-out only** in the first version. Answering (ATA, S0) is a later
    unit, behind its own switch.
+
+## Decisions (Maddy, 2026-10-19, second round)
+
+4. **Web reach.** The page reaches `wss://` services directly. Plain TCP
+   goes through `honeycrisp-relay`, run by the user (shipped with the
+   desktop app, localhost). There is no hosted relay. The modem, TLS and
+   PPP logic all run in the WASM; only the WebSocket-to-TCP pipe sits
+   outside the browser, because pages can't open TCP.
+5. **Two runs.**
+   - **Run 1:** U1, U2, U3, U4, U4b, U7 and U8, then `/audit` on U4 and
+     U4b.
+   - **Run 2:** U5 and U6 (PPP and NAT), then their `/audit`.
+6. **First demo: an HTTPS fetch** from Threadsnake with `socket` + `ssl`.
+   It runs direct on the desktop, and on the web through the local relay.
+   It's checked by eye on both before the run is called done.
+
+**Run 1's stopping condition:**
+- every unit is committed and gated;
+- the demo has been checked by eye from the shipped path on the desktop
+  and on the web;
+- the audit's HIGH and CRITICAL findings are fixed and verified.
+
+## Built in run 1 (where it differs from the text above, and why)
+
+- **One native, not three** (#L4): `iigs.serial(data, n, ticks)` in
+  `rom/threadsnake/serial.s`, at $FF:E776 below the bridge. Two natives
+  overflowed $FD's help table and $FF below $C100. DTR and the line's
+  state are peek/poke of $C039 from Python.
+  - ROM after U7: $FC 939, $FD 211, $FE 654, $FF 8,398 bytes free.
+  - The figures in Part 4 were stale: #4 (modem-verifier) measured $FD 367
+    and $FE 675, and $FF:D993-EFFF as two runs.
+- **socket and ssl** are on the library disk beside deck (volume DECK).
+  Threadsnake reads only 3.5" drive 2, and deck already has it.
+  - Close and upgrade work by DTR: &D1 gives command mode with the call
+    up, then ATH or AT+TLS. S2=128 keeps the escape off.
+- **TLS is a Transport adapter**: `Tls<Tcp>` on the desktop, `Tls<Pipe>`
+  in the WASM. `AT+TLS=host[,0]` upgrades in place, and `,0` is CERT_NONE
+  for that call, logged.
+  - Pins are an exact end-entity DER match scoped to the host name, set
+    with `--modem-pin` (#6).
+  - Plaintext that arrived before an upgrade is discarded (#9 R2).
+- **The trust boundary**: the plaintext exists only between the guest and
+  Honeycrisp. The relay carries ciphertext for TLS calls, and plaintext
+  for plain ones.
+- **Browsers**: treating localhost as trustworthy covers mixed content
+  only.
+  - Chrome blocks a public page from reaching the user's relay until the
+    user allows local network access ("loopback-network"; #5, #6).
+  - The page asks from a click (Test Relay) and names that case apart from
+    "no relay".
+  - The page's CSP gained `wss:` and `ws://` to localhost and 127.0.0.1.
+- **The web's crypto** is rustls-rustcrypto =0.0.2-alpha (Maddy, #L3).
+  - Verification parity with the desktop's ring is pinned natively.
+  - The wasm grew from 6.16 to 8.03 MB.
+  - It's a known risk, and the /audit covers it.
+- **Destinations**: allow-all by default, with an optional deny list
+  (Maddy, #L1/#L2; she approved the change in the implementer's session,
+  where it had twice been refused as a security weakening). U3 had shipped
+  deny-private. An enabled modem reaches this computer, the LAN and the
+  tailnet; `--modem-deny` / "Refuse" / the relay's `--deny` keep places
+  out, checked on the resolved address (and in the core, before the page
+  dials, audit F3).
+- **The log**: the modem keeps its own log, with each call's resolved
+  address (#9 R1). The desktop writes it to stderr, and the web page lists
+  the calls in Machine › Modem…. Mirroring calls into the Pythia card's
+  audit is later work (#L2).
+
+## Decisions (Maddy, 2026-10-19, third round): HTTPS on the web, without a relay
+
+7. **There's no hosted relay** ("too much risk exposure"). The local relay
+   stays as the power-user path for raw TCP.
+8. **Fetch mode (U9)** is the web's zero-setup `https://`. Her goal: Bluesky.
+   bsky.social and public.api.bsky.app send `Access-Control-Allow-Origin: *`,
+   and a preflight for POST with `authorization,content-type` passes (checked
+   2026-10-19), so reading, logging in and posting all work from the page.
+   - **Dialing:** `ATDT https://host[:port]`. The guest writes one HTTP/1.1
+     request (request line, headers, Content-Length body). On the **web**, the
+     core parses it and the page calls `fetch` with `credentials: 'omit'`,
+     `referrerPolicy: 'no-referrer'`, `redirect: 'follow'` and no cache. On
+     the **desktop**, the same dial is a native tls:// call and the request
+     goes out as written. Either way, the guest receives `HTTP/1.1 <status>
+     <reason>`, the headers the browser exposes, a Content-Length and the
+     body, then NO CARRIER. One request per call.
+   - **Rules:**
+     - HTTPS only;
+     - the destination policy and the dial log apply (host, method, path
+       without the query string, status);
+     - forbidden request headers (Cookie, Host, Origin and the rest) are
+       dropped and logged;
+     - a size cap on the request and response bodies.
+   - **A CORS refusal** comes back as `NO CARRIER` with the reason "the
+     browser refused or couldn't reach it (CORS, network or certificate; it
+     doesn't say which)" (`ATI` and the log say so, and `http` raises it),
+     not as a hang. A page can't tell CORS from a network or certificate
+     failure (#L10). CORS withholds the answer, not the request: a simple
+     request reaches the server even when it's refused.
+   - **Disk libraries:** `json` (loads/dumps, a CPython subset) and `http`
+     (`get(url, headers)` and `post(url, data=None, json=None, headers)`
+     returning a response with status, headers, text and json()). Each has a
+     CARD.txt. They use https:// dials, so the same program runs on desktop
+     and web.
+   - **Agent reach (noted for Maddy):** with the modem on, code the agent
+     writes can make HTTPS calls, Bluesky's included. It can post as Maddy
+     only if it's given her app password. The card says credentials come from
+     the user and never get written to a disk.
+   - **Demo:** a public Bluesky profile and the latest posts from a feed,
+     from Threadsnake, on desktop and web.
+
+## Built in U9 (where it differs from decision 8, and why)
+
+- **One HTTP mode, two executors** (#L10, reviewer #13). On both platforms
+  the core does the parsing, the filter, the caps, the log and the answer
+  the guest gets (`src/modem/https.rs`). Only the executor differs:
+  - the web: the page's `fetch` (credentials omit, no referrer, CORS,
+    redirects followed, no cache);
+  - the desktop: a minimal HTTP/1.1 client over the native TLS. It sends
+    identity encoding and Connection: close, de-chunks the body, and
+    follows up to 5 redirects with the destination policy checked on
+    each hop.
+  The desktop does not pass the request through as written, as decision 8
+  had it.
+- **Honest answers.**
+  - The reason phrase comes from a status table.
+  - Content-Encoding and Transfer-Encoding are stripped, since the body is
+    already decoded.
+  - A redirect adds `X-Honeycrisp-Final-URL`.
+  - The refusal's reason is "the browser refused or couldn't reach it
+    (CORS, network or certificate; it doesn't say which)", since a page
+    can't tell them apart; `http` raises it (verifier #22).
+  - On the web, a pinned host refuses `https://`: the browser would check
+    against its own roots, not the pin.
+- **The web's deny list sees only the first host.** The browser follows
+  redirects itself; the final URL is logged.
+- **Credentials** (#L11, verifier #19, reviewer #14). `http.getpass`
+  reads without echo and returns a `Secret`, and `Session` reprs hide the
+  token. The pin types the password at the keyboard and checks the screen,
+  the serial output and the globals' reprs. An attached agent's code can
+  still use a credential; the card says to detach it first.
+- **The carrier outlives the data** (a83b219). A remote close used to drop
+  DCD while received bytes were still queued, which sent the socket
+  library down its end-of-call path on every recv: 104 s for a 36 KB
+  response. DCD now stays up until those bytes are delivered.
+- **The UTF-8 rule costs time.** `.text` and `http.ascii` run in the
+  interpreter at about a second a kilobyte. The demo converts only what
+  it prints, and takes 33 s of machine time for a profile and five posts
+  (a 40 KB feed).
+- **Later, not this run: host-held credentials** (reviewer #14). The page
+  or launcher would hold the account, as it holds the relay token and the
+  model key, and the core would add `Authorization` to that host's
+  https:// dials, so the guest never sees the credential. Bluesky's login
+  returns its token in the body, so it needs host-side session handling.

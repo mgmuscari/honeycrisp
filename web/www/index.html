@@ -7,7 +7,7 @@
      model calls, which go to the endpoint the visitor names (HTTPS, or
      plain HTTP on this computer); its key goes only to the origin it was
      entered for (pythia.js). Links out are navigation, not connections. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; img-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; img-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Honeycrisp — schematic-accurate Apple IIgs</title>
 <meta name="description" content="Honeycrisp, the schematic-accurate Apple IIgs you can run and break in your browser">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -56,6 +56,7 @@
       <li class="sep"></li>
       <li data-act="board"><span class="t">Board Faults...</span></li>
       <li data-act="prefs"><span class="t">Preferences...</span></li>
+      <li data-act="modem"><span class="t">Modem...</span></li>
     </ul>
   </div>
   <div class="menu" data-menu="pythia"><span class="title t b">Pythia</span>
@@ -208,6 +209,8 @@
       <p class="t">Pythia, the AI card, if you set it up, sends</p>
       <p class="t">its model calls to the endpoint you name,</p>
       <p class="t">with your key, and nowhere else.</p>
+      <p class="t">The modem, if you turn it on, dials out</p>
+      <p class="t">through your own relay (or wss:// itself).</p>
     </div>
   </section>
 

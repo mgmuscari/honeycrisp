@@ -346,6 +346,8 @@ ts_truth_l:
         THUNK gmv_throw, gm_throw_l
         THUNK gmv_close, gm_close_l
 
+        .assert * <= $FF0000, "bank $FE runs into $FF"
+
 ; ---- bank $FC: strings.s, the str methods ------------------------------------
 
         .org $FC0000

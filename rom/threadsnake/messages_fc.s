@@ -245,3 +245,5 @@ ec_raisetype: .byte "TypeError: exceptions must derive from BaseException",0
 ec_causetype: .byte "TypeError: exception causes must derive from BaseException",0
 ec_noactive: .byte "RuntimeError: No active exception to reraise",0
 ec_catchtype: .byte "TypeError: catching classes that do not inherit from BaseException is not allowed",0
+
+        .assert * <= $FD0000, "bank $FC runs into $FD"

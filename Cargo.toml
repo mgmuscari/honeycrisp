@@ -20,7 +20,33 @@ minifb = "0.29.0"
 rfd = "0.17.2"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1.0.9"
+# The relay's WebSocket end (honeycrisp-relay): pure Rust, sync.
+tungstenite = "0.30.0"
+
+# The web build's guest TLS (design honeycrisp-modem Part 2b; Maddy,
+# mailbox #L3): rustls over rustls-rustcrypto, pure Rust, since ring needs
+# a C compiler with a wasm backend. An alpha, pinned exactly; a known risk
+# the /audit covers. The page's UnixTime comes from pki-types' `web`, and
+# randomness from getrandom's `js` (crypto.getRandomValues).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rustls = { version = "=0.23.45", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = "=0.0.2-alpha"
+# The web provider's RSA verifiers, sized as ring's (audit F2): the same
+# crates rustls-rustcrypto uses, at its versions.
+rsa = { version = "=0.9.10", features = ["sha2"] }
+sha2 = "0.10.9"
+signature = "2.2.0"
+rustls-pki-types = { version = "1", features = ["web"] }
+getrandom = { version = "0.2", features = ["js"] }
+webpki-roots = "1.0.9"
 
 [dev-dependencies]
+# The same provider natively, so the TLS pins run against both (parity).
+rustls-rustcrypto = "=0.0.2-alpha"
+rsa = { version = "=0.9.10", features = ["sha2"] }
+sha2 = "0.10.9"
+signature = "2.2.0"
+# Throwaway certificates for the relay's and the modem's TLS tests.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

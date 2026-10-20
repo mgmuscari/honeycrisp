@@ -84,6 +84,7 @@ mod tests {
             r("sony.s: a sector write", g("pd_wsav"), g("sn_ws") + g("SN_WLEN")),
             r("Tier 1's state", g("lx_tok0"), g("TS_STATE_END")),
             r("iigs.clip's state", g("cl_x0"), g("XR_END")),
+            r("the modem port's read buffer and state (serial.s)", g("sr_buf"), g("SR_END")),
             r("pdwrite.s's state", g("pw_pyl"), g("pw_mst") + 512),
             r("the name heads", g("nm_heads"), g("nm_heads") + (g("NM_HASH") + 1) * 2),
             r("a directory's name map (pd_map)", g("pd_map"), g("pd_map") + g("PD_MAP_MAX")),

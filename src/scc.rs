@@ -38,11 +38,18 @@ pub struct Channel {
     latched_rr0: Option<u8>,
     ext_ip: bool,
     tx_ip: bool,
+    /// The /DCD and /CTS pins, driven from outside the chip (a modem).
+    /// Stored as "deasserted" so the default, nothing attached, reads as
+    /// carrier present and clear to send, as before the modem existed.
+    dcd_off: bool,
+    cts_off: bool,
 }
 
 impl Channel {
     fn live_rr0(&self) -> u8 {
-        let mut v = DCD | CTS | TX_UNDERRUN;
+        let mut v = TX_UNDERRUN;
+        if !self.dcd_off { v |= DCD; }
+        if !self.cts_off { v |= CTS; }
         if !self.rx.is_empty() { v |= RX_AVAIL; }
         if self.tx_buf.is_none() { v |= TX_EMPTY; }
         if self.zc { v |= ZERO_COUNT; }
@@ -59,7 +66,9 @@ impl Channel {
 
     fn reset(&mut self) {
         let keep = (std::mem::take(&mut self.tx), std::mem::take(&mut self.rx));
-        *self = Channel { tx: keep.0, rx: keep.1, ..Default::default() };
+        // The modem-line pins are outside the chip: a reset doesn't move them.
+        let (dcd_off, cts_off) = (self.dcd_off, self.cts_off);
+        *self = Channel { tx: keep.0, rx: keep.1, dcd_off, cts_off, ..Default::default() };
         self.wr[11] = 0x08;
         self.wr[14] = 0x20;
         self.wr[15] = 0xF8;
@@ -82,6 +91,31 @@ impl Channel {
         }
     }
 
+    /// Drive the /DCD pin (true = carrier). A change is an external/status
+    /// event: RR0 latches and, with WR15 D3 and WR1 D0, the channel interrupts.
+    pub fn set_dcd(&mut self, carrier: bool) {
+        if self.dcd_off == !carrier { return; }
+        self.dcd_off = !carrier;
+        self.ext_event(DCD);
+    }
+
+    /// Drive the /CTS pin (true = clear to send); WR15 D5 enables its event.
+    pub fn set_cts(&mut self, clear: bool) {
+        if self.cts_off == !clear { return; }
+        self.cts_off = !clear;
+        self.ext_event(CTS);
+    }
+
+    /// The /DTR output, WR5 D7 (the DIN-8's HSKo on the IIgs).
+    pub fn dtr(&self) -> bool {
+        self.wr[5] & 0x80 != 0
+    }
+
+    /// The /RTS output, WR5 D1.
+    pub fn rts(&self) -> bool {
+        self.wr[5] & 0x02 != 0
+    }
+
     pub fn write_cmd(&mut self, v: u8) {
         if self.ptr == 0 {
             let reg = v & 7 | if (v >> 3) & 7 == 1 { 8 } else { 0 };
@@ -92,9 +126,15 @@ impl Channel {
             self.wr[0] = v;
             match (v >> 3) & 7 {
                 2 => {
-                    // Reset external/status interrupts: unlatch RR0.
-                    self.latched_rr0 = None;
+                    // Reset external/status interrupts: unlatch RR0. A pin
+                    // that moved while latched isn't lost: the latch closes
+                    // again on the new state and interrupts once more.
+                    let was = self.latched_rr0.take();
                     self.ext_ip = false;
+                    if let Some(l) = was {
+                        let moved = (l ^ self.live_rr0()) & (DCD | CTS) & self.wr[15];
+                        if moved != 0 { self.ext_event(moved); }
+                    }
                 }
                 5 => self.tx_ip = false, // reset Tx interrupt pending
                 _ => {}
@@ -146,7 +186,7 @@ impl Channel {
     }
 
     /// Ticks to shift one character (start + 8 data + stop) out.
-    fn char_ticks(&self) -> u64 {
+    pub fn char_ticks(&self) -> u64 {
         let mult = [1.0, 16.0, 32.0, 64.0][(self.wr[4] >> 6) as usize];
         // WR11 D4-D3 pick the transmit clock: RTxC pin (the 3.6864 MHz
         // crystal on sheet 4), TRxC pin, BRG output, or DPLL. The BRG output
@@ -382,6 +422,80 @@ mod tests {
         s.advance(200);
         s.write(1, 1);
         assert_eq!(s.read(1) & 1, 1);
+    }
+
+    /// Enable MIE, ext/status interrupts and the given WR15 sources on A.
+    fn ext_setup(s: &mut Scc, wr15: u8) {
+        wr(s, 1, 9, 0x0A); // MIE
+        wr(s, 1, 15, wr15);
+        s.write(1, 0x10); // reset ext/status
+        wr(s, 1, 1, 0x01); // ext int enable
+    }
+
+    #[test]
+    fn modem_lines_default_asserted() {
+        let mut s = Scc::new();
+        assert_eq!(s.read(1) & (DCD | CTS), DCD | CTS, "DCD and CTS assert with nothing attached");
+    }
+
+    #[test]
+    fn dcd_change_latches_rr0_and_raises_ext_interrupt() {
+        let mut s = Scc::new();
+        ext_setup(&mut s, 0x08); // DCD IE
+        assert!(!s.irq());
+        s.a.set_dcd(false);
+        assert!(s.irq(), "carrier loss interrupts");
+        assert_eq!(s.read(1) & DCD, 0, "RR0 shows carrier lost");
+        s.a.set_dcd(true);
+        assert_eq!(s.read(1) & DCD, 0, "latched until reset ext/status");
+        s.write(1, 0x10);
+        assert!(s.irq(), "the rise while latched is a second event");
+        assert_eq!(s.read(1) & DCD, DCD, "relatched: carrier back");
+        s.write(1, 0x10);
+        assert!(!s.irq());
+        s.write(1, 3);
+        assert_eq!(s.read(1), 0, "RR3 clear");
+    }
+
+    #[test]
+    fn cts_change_raises_ext_interrupt() {
+        let mut s = Scc::new();
+        ext_setup(&mut s, 0x20); // CTS IE
+        s.a.set_cts(false);
+        assert!(s.irq());
+        assert_eq!(s.read(1) & CTS, 0);
+        s.write(1, 3);
+        assert_eq!(s.read(1), 0x08, "RR3: channel A ext/status");
+    }
+
+    #[test]
+    fn disabled_source_changes_rr0_without_interrupt() {
+        let mut s = Scc::new();
+        ext_setup(&mut s, 0x20); // CTS only
+        s.a.set_dcd(false);
+        assert!(!s.irq());
+        assert_eq!(s.read(1) & DCD, 0, "live RR0 still follows the pin");
+        s.a.set_cts(true);
+        assert!(!s.irq(), "no change, no event");
+    }
+
+    #[test]
+    fn dtr_and_rts_read_from_wr5() {
+        let mut s = Scc::new();
+        assert!(!s.a.dtr() && !s.a.rts());
+        wr(&mut s, 1, 5, 0x80 | 0x68);
+        assert!(s.a.dtr() && !s.a.rts());
+        wr(&mut s, 1, 5, 0x02 | 0x68);
+        assert!(!s.a.dtr() && s.a.rts());
+        assert!(!s.b.dtr(), "per channel");
+    }
+
+    #[test]
+    fn modem_lines_survive_channel_reset() {
+        let mut s = Scc::new();
+        s.a.set_dcd(false);
+        wr(&mut s, 1, 9, 0xC0); // hardware reset
+        assert_eq!(s.read(1) & DCD, 0, "the pin is outside the chip");
     }
 
     #[test]

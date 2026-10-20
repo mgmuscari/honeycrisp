@@ -129,6 +129,16 @@ pub struct Emulator {
     status: String,
     /// The model call the page took, until it reads the body.
     body: Option<String>,
+    /// The modem's page end, while the modem is on (`set_modem`).
+    modem: Option<honeycrisp::modem::pipe::PipeHost>,
+    /// Certificates pinned this visit (`modem_pin`), kept across the
+    /// modem's switching; never saved.
+    pins: honeycrisp::modem::tls::Pins,
+    /// The body of the fetch the page last took (`modem_fetch_body`).
+    fetch_body: Option<(u64, Vec<u8>)>,
+    /// The destination policy's deny list for this visit (`modem_deny`),
+    /// as the desktop's --modem-deny; empty by default; never saved.
+    policy: honeycrisp::modem::policy::Policy,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -166,7 +176,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None,
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(),
         })
     }
 
@@ -199,6 +209,144 @@ impl Emulator {
     pub fn reset(&mut self) {
         self.agent_kill();
         self.m.reset();
+    }
+
+    // ---- The modem (docs/design/honeycrisp-modem.md, U4) ----------------
+    //
+    // The page does the I/O: it takes each dial, opens a WebSocket (to the
+    // user's relay, with the token added there, or to a wss:// service),
+    // and trades bytes by the dial's id. The token never enters here.
+
+    /// Switch the modem on the modem port on or off (host state only: the
+    /// guest can't). Off hangs up; the page closes its own sockets.
+    pub fn set_modem(&mut self, on: bool) {
+        if on == self.modem.is_some() { return; }
+        if on {
+            // TLS in the core (design Part 2b): the page and the relay only
+            // ever carry ciphertext for a tls:// call.
+            let (pipe, host) = honeycrisp::modem::pipe::pipe();
+            let tls = honeycrisp::modem::tls::Tls::new(pipe, honeycrisp::modem::tls::Trust::new(self.pins.clone()));
+            // https:// is fetch mode: the page's fetch makes it (U9); a
+            // pinned host refuses it (fetch can't use a pin).
+            let https = honeycrisp::modem::https::Https::new(tls, Some(self.pins.clone()));
+            let mut modem = honeycrisp::modem::Modem::new(Box::new(https));
+            // The policy before anything reaches the page (audit F3).
+            modem.set_policy(self.policy.clone());
+            self.m.sys.modem = Some(modem);
+            self.modem = Some(host);
+        } else {
+            if let Some(m) = self.m.sys.modem.as_mut() { m.power_cycle("modem off"); }
+            self.m.sys.modem = None;
+            self.modem = None;
+        }
+    }
+
+    /// Pin a certificate for `host` (the page's, from the user: host
+    /// only, this visit only): a tls:// call to that name then trusts
+    /// exactly this certificate (its DER) and nothing else, as the
+    /// desktop's --modem-pin. Logged.
+    pub fn modem_pin(&mut self, host: &str, pem: &str) -> Result<(), String> {
+        let host = host.trim();
+        if host.is_empty() || host.contains(['/', ' ', ':']) { return Err(format!("{host:?}: a host name, no port or scheme")); }
+        self.pins.add_pem(host, pem.as_bytes())?;
+        if let Some(m) = self.m.sys.modem.as_mut() { m.note(&format!("pinned a certificate for {host}")); }
+        Ok(())
+    }
+
+    /// Addresses the modem never dials, as the desktop's --modem-deny
+    /// (`ip[/prefix][:port]`, comma-separated; "" for none, the default:
+    /// anything reachable): the page's, host only, this visit only. Logged.
+    pub fn modem_deny(&mut self, list: &str) -> Result<(), String> {
+        let p = honeycrisp::modem::policy::Policy::parse(list)?;
+        self.policy = p.clone();
+        if let Some(m) = self.m.sys.modem.as_mut() {
+            m.set_policy(p);
+            m.note(&format!("refusing: {}", if list.trim().is_empty() { "nothing" } else { list.trim() }));
+        }
+        Ok(())
+    }
+
+    pub fn modem_on(&self) -> bool {
+        self.modem.is_some()
+    }
+
+    /// A dial for the page, as JSON {id, scheme: "tcp"|"tls"|"ws", host,
+    /// port, url}; "" when there's none.
+    pub fn modem_dial(&mut self) -> String {
+        let Some((id, t)) = self.modem.as_ref().and_then(|h| h.take_dial()) else { return String::new() };
+        let scheme = match t.scheme { honeycrisp::modem::Scheme::Tcp => "tcp", honeycrisp::modem::Scheme::Tls => "tls", honeycrisp::modem::Scheme::Ws => "ws", honeycrisp::modem::Scheme::Https => "https" };
+        serde_json::json!({"id": id, "scheme": scheme, "host": t.host, "port": t.port, "url": t.url}).to_string()
+    }
+
+    /// A fetch for the page (fetch mode, U9), as JSON {id, url, method,
+    /// headers: [[name, value]]} (headers already filtered); "" when none.
+    /// Its body is `modem_fetch_body(id)`. The page fetches it with
+    /// credentials omitted, no referrer, mode cors, redirects followed.
+    pub fn modem_fetch(&mut self) -> String {
+        let Some((id, url, req)) = self.modem.as_ref().and_then(|h| h.take_fetch()) else { return String::new() };
+        let json = serde_json::json!({"id": id, "url": url, "method": req.method, "headers": req.headers});
+        self.fetch_body = Some((id, req.body));
+        json.to_string()
+    }
+
+    /// The body of the fetch `modem_fetch` gave.
+    pub fn modem_fetch_body(&mut self, id: f64) -> Vec<u8> {
+        match self.fetch_body.take() { Some((i, b)) if i == id as u64 => b, _ => Vec::new() }
+    }
+
+    /// The page's fetch answered: the status, the headers it could see
+    /// (JSON [[name, value]]), the decoded body, and the final URL ("" if
+    /// no redirect).
+    pub fn modem_fetched(&mut self, id: f64, status: u16, headers: &str, body: Vec<u8>, final_url: &str) {
+        let headers: Vec<(String, String)> = serde_json::from_str(headers).unwrap_or_default();
+        let r = honeycrisp::modem::https::Response { status, reason: String::new(), headers, body };
+        let final_url = (!final_url.is_empty()).then(|| final_url.to_string());
+        if let Some(h) = &self.modem { h.fetched(id as u64, r, final_url); }
+    }
+
+    /// A call the page should close, or -1.
+    pub fn modem_close(&mut self) -> f64 {
+        self.modem.as_ref().and_then(|h| h.take_close()).map_or(-1.0, |id| id as f64)
+    }
+
+    /// Bytes to send on call `id`.
+    pub fn modem_out(&mut self, id: f64) -> Vec<u8> {
+        self.modem.as_ref().map_or(Vec::new(), |h| h.take_out(id as u64))
+    }
+
+    /// Call `id` is up; `addr` is where the relay connected ("": unknown).
+    pub fn modem_connected(&mut self, id: f64, addr: &str) {
+        if let Some(h) = &self.modem { h.connected(id as u64, addr); }
+    }
+
+    pub fn modem_data(&mut self, id: f64, bytes: &[u8]) {
+        if let Some(h) = &self.modem { h.data(id as u64, bytes); }
+    }
+
+    pub fn modem_closed(&mut self, id: f64) {
+        if let Some(h) = &self.modem { h.closed(id as u64); }
+    }
+
+    /// The call failed: `refused` answers BUSY, else NO CARRIER, with
+    /// `detail` the reason ATI shows.
+    pub fn modem_failed(&mut self, id: f64, refused: bool, detail: &str) {
+        if let Some(h) = &self.modem { h.failed(id as u64, refused, detail); }
+    }
+
+    /// Every call this visit, oldest first, as JSON: [{target, addr,
+    /// result, sent, received, ended, trust: "roots"|"pin"|"none"|null}]
+    /// (mailbox #9 R1, #12: the
+    /// page lists them; the log is the record of where calls went).
+    pub fn modem_log(&self) -> String {
+        let calls: Vec<serde_json::Value> = self.m.sys.modem.as_ref().map_or(Vec::new(), |m| m.log().iter().map(|c| serde_json::json!({
+            "target": c.target, "addr": c.addr, "result": c.result, "sent": c.sent, "received": c.received, "ended": c.ended, "trust": c.trust.map(|t| t.name()), "http": c.http,
+        })).collect());
+        serde_json::Value::Array(calls).to_string()
+    }
+
+    /// The modem's log lines since the last call, one a line.
+    pub fn modem_notes(&mut self) -> String {
+        self.m.sys.modem.as_mut().map_or(String::new(), |m| m.take_notes().join("\n"))
     }
 
     /// Control-Command-Option-Reset: the ROM's self-test.
@@ -590,6 +738,197 @@ mod tests {
 
     fn palimpsest() -> Emulator {
         Emulator::new(None, 1152, 0.0).unwrap()
+    }
+
+    // ---- The modem: the tests play the page and the guest ----------------
+
+    /// The guest's side: a byte to the modem port, then time for it to go.
+    fn guest_types(e: &mut Emulator, s: &str) {
+        for &b in s.as_bytes() {
+            e.m.sys.io_write(0xC03B, b);
+            e.run(1);
+        }
+    }
+
+    fn guest_reads(e: &mut Emulator) -> String {
+        // Until the line has been quiet for 10 frames (at most 10 s).
+        let (mut got, mut quiet) = (Vec::new(), 0);
+        for _ in 0..600 {
+            e.run(1);
+            let before = got.len();
+            while { e.m.sys.io_write(0xC039, 0); e.m.sys.io_read(0xC039) & 1 != 0 } { got.push(e.m.sys.io_read(0xC03B)); }
+            quiet = if got.len() == before { quiet + 1 } else { 0 };
+            if quiet == 10 { break; }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    #[test]
+    fn the_modem_is_off_until_the_page_turns_it_on() {
+        let mut e = palimpsest();
+        assert!(!e.modem_on() && e.m.sys.modem.is_none());
+        assert_eq!(e.modem_dial(), "");
+        e.set_modem(true);
+        assert!(e.modem_on() && e.m.sys.modem.is_some());
+        e.set_modem(false);
+        assert!(e.m.sys.modem.is_none());
+    }
+
+    #[test]
+    fn a_call_through_the_page() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        guest_types(&mut e, "ATDT example.test:23\r");
+        let d: serde_json::Value = serde_json::from_str(&e.modem_dial()).unwrap();
+        assert_eq!((d["scheme"].as_str(), d["host"].as_str(), d["port"].as_u64()), (Some("tcp"), Some("example.test"), Some(23)));
+        let id = d["id"].as_f64().unwrap();
+        e.modem_connected(id, "93.184.215.14:23");
+        assert!(guest_reads(&mut e).starts_with("\r\nCONNECT"));
+        guest_types(&mut e, "hi");
+        assert_eq!(e.modem_out(id), b"hi");
+        e.modem_data(id, b"welcome");
+        assert_eq!(guest_reads(&mut e), "welcome");
+        e.modem_closed(id);
+        assert_eq!(guest_reads(&mut e), "\r\nNO CARRIER\r\n");
+        let notes = e.modem_notes();
+        assert!(notes.contains("modem: dial example.test:23 (93.184.215.14:23): CONNECT") && notes.contains("example.test:23 ended (remote)"), "{notes}");
+        let log: serde_json::Value = serde_json::from_str(&e.modem_log()).unwrap();
+        assert_eq!(log[0]["addr"], "93.184.215.14:23", "the address the relay reported is in the log");
+        assert_eq!((log[0]["result"].as_str(), log[0]["sent"].as_u64(), log[0]["received"].as_u64()), (Some("CONNECT"), Some(2), Some(7)));
+    }
+
+    /// A tls:// call reaches the page as a plain TCP dial whose first
+    /// bytes are a TLS ClientHello: the TLS is the core's.
+    #[test]
+    fn a_tls_call_reaches_the_page_as_ciphertext() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_types(&mut e, "ATDT tls://example.org\r");
+        let d: serde_json::Value = serde_json::from_str(&e.modem_dial()).unwrap();
+        assert_eq!((d["scheme"].as_str(), d["host"].as_str(), d["port"].as_u64()), (Some("tcp"), Some("example.org"), Some(443)));
+        let id = d["id"].as_f64().unwrap();
+        e.modem_connected(id, "93.184.215.14:443");
+        e.run(2);
+        let out = e.modem_out(id);
+        assert!(out.len() > 100 && out[0] == 0x16, "a ClientHello: {:02X?}", &out[..out.len().min(8)]);
+        assert!(!String::from_utf8_lossy(&out).contains("GET "), "never plaintext");
+    }
+
+    /// Audit F3: the policy is checked in the core before the page is
+    /// asked to open anything: a ws:// dial to this computer went straight
+    /// from the browser, past the relay's check. Where the browser resolves
+    /// a name (ws:// and wss://), the log says so.
+    #[test]
+    fn the_policy_is_checked_before_the_page_dials() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        // By default (Maddy, #L1/#L2): this computer too, the page asked to dial.
+        guest_types(&mut e, "ATDTws://127.0.0.1:6502/\r");
+        assert!(e.modem_dial().contains("127.0.0.1"), "allow all by default");
+        e.reset();
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        // A deny list, checked before the page is asked (audit F3).
+        assert!(e.modem_deny("not an address").is_err());
+        e.modem_deny("127.0.0.1, ::1, 10.0.0.0/8").unwrap();
+        for number in ["ws://127.0.0.1:6502/", "ws://localhost:6502/x", "ws://[::1]:80/", "127.0.0.1:7", "tls://10.0.0.1:443"] {
+            guest_types(&mut e, &format!("ATDT{number}\r"));
+            assert_eq!(e.modem_dial(), "", "{number}: the page isn't asked to open it");
+            assert!(guest_reads(&mut e).contains("NO CARRIER"), "{number}");
+            let call = JSON_last(&e.modem_log());
+            assert!(call["result"].as_str().unwrap().contains("not allowed"), "{number}: {call}");
+        }
+        // Off the list: through.
+        guest_types(&mut e, "ATDT192.168.1.20:23\r");
+        assert!(e.modem_dial().contains("192.168.1.20"), "not denied: the page is asked to dial");
+        e.modem_notes();
+        e.reset();
+        guest_types(&mut e, "ATDTwss://echo.example/ws\r");
+        let d = e.modem_dial();
+        assert!(d.contains("wss://echo.example/ws"), "a public name goes ahead: {d}");
+        assert!(e.modem_notes().contains("modem: wss://echo.example/ws: echo.example is resolved by the browser"));
+    }
+
+    #[allow(non_snake_case)]
+    fn JSON_last(log: &str) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(log).unwrap().as_array().unwrap().last().unwrap().clone()
+    }
+
+    /// Fetch mode on the web (U9): the guest's request becomes the page's
+    /// fetch (the forbidden headers out), the page's answer becomes the
+    /// guest's HTTP/1.1; a failure is NO CARRIER with the honest reason; a
+    /// pinned host is refused.
+    #[test]
+    fn fetch_mode_through_the_page() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        guest_types(&mut e, "ATDT https://public.api.example\r");
+        assert!(guest_reads(&mut e).contains("CONNECT"));
+        assert_eq!(e.modem_dial(), "", "no socket: the page's fetch does it");
+        guest_types(&mut e, "POST /xrpc/x?y=1 HTTP/1.1\r\nHost: spoof\r\nCookie: s=1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+        let f: serde_json::Value = serde_json::from_str(&e.modem_fetch()).unwrap();
+        assert_eq!((f["url"].as_str(), f["method"].as_str()), (Some("https://public.api.example/xrpc/x?y=1"), Some("POST")));
+        assert_eq!(f["headers"], serde_json::json!([["Content-Type", "application/json"]]), "Host, Cookie, Content-Length dropped");
+        let id = f["id"].as_f64().unwrap();
+        assert_eq!(e.modem_fetch_body(id), b"{}");
+        e.modem_fetched(id, 200, r#"[["content-type","application/json"],["content-encoding","gzip"]]"#, b"{\"ok\":1}".to_vec(), "");
+        let got = guest_reads(&mut e);
+        assert!(got.starts_with("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 8\r\n\r\n{\"ok\":1}"), "{got:?}");
+        assert!(got.ends_with("NO CARRIER\r\n"));
+        let notes = e.modem_notes();
+        assert!(notes.contains("POST /xrpc/x -> 200") && notes.contains("dropped headers a page may not set: Host, Cookie, Content-Length"), "{notes}");
+        // A failure: the honest reason, in ATI.
+        guest_types(&mut e, "ATDT https://refuses.example\r");
+        guest_reads(&mut e);
+        guest_types(&mut e, "GET / HTTP/1.1\r\n\r\n");
+        let f: serde_json::Value = serde_json::from_str(&e.modem_fetch()).unwrap();
+        e.modem_failed(f["id"].as_f64().unwrap(), false, honeycrisp::modem::https::FETCH_REFUSED);
+        assert!(guest_reads(&mut e).contains("NO CARRIER"));
+        guest_types(&mut e, "ATI\r");
+        assert!(guest_reads(&mut e).contains("CORS, network or certificate"));
+    }
+
+    #[test]
+    fn pins_are_for_a_host_and_logged() {
+        let mut e = palimpsest();
+        e.set_modem(true);
+        assert!(e.modem_pin("bbs.example:443", "x").is_err(), "no port");
+        assert!(e.modem_pin("bbs.example", "not a pem").is_err());
+        // A throwaway self-signed certificate (no key anywhere): bbs.example.
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBdzCCAR2gAwIBAgITOU8VIMtbizbV1dcmwc+BrxPPNzAKBggqhkjOPQQDAjAW\nMRQwEgYDVQQDDAtiYnMuZXhhbXBsZTAeFw0yNjEwMTkyMjQyMzRaFw0zNjEwMTYy\nMjQyMzRaMBYxFDASBgNVBAMMC2Jicy5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZI\nzj0DAQcDQgAEfHwNJhHxgMiXND+7NrQ/ruJNH/zjFCZLQv0WUlMO2Hbt9rD8ln9C\npQWRo2X13576Mc++o7iaspnZfjuzb4U/TqNKMEgwHQYDVR0OBBYEFOILIILWSg5U\ncx+wDHElocyLm7BnMA8GA1UdEwEB/wQFMAMBAf8wFgYDVR0RBA8wDYILYmJzLmV4\nYW1wbGUwCgYIKoZIzj0EAwIDSAAwRQIhAKabFwXWo7IooQvcDKySnRQs32PmXQnj\nMFKUK//9yZDXAiAvxIycus7Q7oMI57QvLXG+8R8BeQWzSpUvkHtR5NGDdA==\n-----END CERTIFICATE-----\n";
+        e.modem_pin("bbs.example", pem).unwrap();
+        assert!(e.modem_notes().contains("modem: pinned a certificate for bbs.example"));
+    }
+
+    #[test]
+    fn a_failed_call_shows_its_reason_and_a_reset_closes_the_socket() {
+        let mut e = palimpsest();
+        e.run(60);
+        e.set_modem(true);
+        guest_types(&mut e, "ATE0\r");
+        guest_types(&mut e, "ATDT example.test:23\r");
+        let id = serde_json::from_str::<serde_json::Value>(&e.modem_dial()).unwrap()["id"].as_f64().unwrap();
+        e.modem_failed(id, false, "the relay isn't running");
+        guest_reads(&mut e);
+        guest_types(&mut e, "ATI\r");
+        assert!(guest_reads(&mut e).contains("LAST: the relay isn't running"));
+        guest_types(&mut e, "ATDT example.test:23\r");
+        let id = serde_json::from_str::<serde_json::Value>(&e.modem_dial()).unwrap()["id"].as_f64().unwrap();
+        e.modem_connected(id, "");
+        e.run(2);
+        e.reset();
+        assert_eq!(e.modem_close(), id, "the page is told to close the socket");
     }
 
     // ---- Pythia (design pythia-web U6): the tests play the page ----------

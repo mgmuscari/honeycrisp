@@ -245,6 +245,14 @@ struct Config {
     /// The deck UI library's disk in drive 2 (3.5"): deck_args.
     #[serde(default)]
     deck: bool,
+    /// A modem on the modem port (dial-out): modem_args. Off by default.
+    #[serde(default)]
+    modem: bool,
+    /// Addresses the modem never dials (--modem-deny). (An older
+    /// settings file's modem_allow, the allow list of the deny-private
+    /// default, is ignored: it never becomes a deny list.)
+    #[serde(default)]
+    modem_deny: String,
 }
 
 impl Config {
@@ -270,6 +278,8 @@ impl Config {
             agent_goal: None,
             agent: None,
             deck: false,
+            modem: false,
+            modem_deny: String::new(),
         }
     }
 }
@@ -301,6 +311,28 @@ fn settings_path() -> PathBuf {
 
 /// The emulator binary: next to this launcher (cargo puts both in the same
 /// target directory), else whatever `honeycrisp` is on PATH.
+/// The web relay: next to this launcher, else on PATH.
+fn relay_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("honeycrisp-relay")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("honeycrisp-relay"))
+}
+
+/// Start the relay on localhost with the launcher's token file; its log
+/// goes beside the machines' logs.
+fn start_relay() -> Result<Child, String> {
+    let log = support_dir().join("logs").join("relay.log");
+    if let Some(dir) = log.parent() { std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?; }
+    let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    Command::new(relay_path())
+        .args(["--token-file", &honeycrisp::relay::token_path().to_string_lossy()])
+        .stdout(out).stderr(err)
+        .spawn().map_err(|e| format!("could not start {}: {e}", relay_path().display()))
+}
+
 fn emulator_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -489,6 +521,13 @@ fn log_path(cfg: &Config) -> PathBuf {
 /// put in drive 2, which an 800K image makes the 3.5" drive 2, where
 /// Threadsnake's `import deck` looks ('/DECK' in sys.path). Refused when
 /// drive 2 already holds a disk.
+/// The modem: off unless switched on; a deny list rides along.
+fn modem_args(cfg: &Config) -> Vec<String> {
+    if !cfg.modem { return Vec::new(); }
+    let deny = cfg.modem_deny.trim();
+    if deny.is_empty() { vec!["--modem".into()] } else { vec!["--modem-deny".into(), deny.into()] }
+}
+
 fn deck_args(cfg: &Config, dir: &Path) -> Result<Vec<String>, String> {
     if !cfg.deck {
         return Ok(Vec::new());
@@ -521,6 +560,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
         if save { cmd.arg("--writeback-drive").arg((i + 1).to_string()); }
     }
     cmd.args(deck_args(cfg, &support_dir())?);
+    cmd.args(modem_args(cfg));
     if cfg.joystick {
         cmd.arg("--joystick");
     }
@@ -536,6 +576,28 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     cmd.spawn().map_err(|e| format!("could not start {}: {e}", emulator_path().display()))
 }
 
+/// The saved settings at `path`, and a one-line notice when there's
+/// something to say. Missing: the defaults. Unreadable: the file is moved
+/// to `launcher.json.bad-<stamp>` first, so the next save can't overwrite
+/// the machines in it. The bool is whether saving may go ahead: false
+/// when it couldn't be moved (the notice says so).
+fn read_saved(path: &std::path::Path, stamp: u64) -> (Saved, Option<String>, bool) {
+    let Ok(data) = std::fs::read(path) else { return (Saved::default(), None, true) };
+    match serde_json::from_slice::<Saved>(&data) {
+        Ok(s) => (s, None, true),
+        Err(e) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let bad = path.with_file_name(format!("{name}.bad-{stamp}"));
+            let (note, may_save) = match std::fs::rename(path, &bad) {
+                Ok(()) => (format!("{name} couldn't be read ({e}); kept as {}, starting from the defaults",
+                    bad.file_name().unwrap().to_string_lossy()), true),
+                Err(re) => (format!("{name} couldn't be read ({e}) or set aside ({re}); not saving over it"), false),
+            };
+            (Saved::default(), Some(note.replace('\n', " ")), may_save)
+        }
+    }
+}
+
 struct Running {
     name: String,
     child: Child,
@@ -544,19 +606,22 @@ struct Running {
 struct App {
     saved: Saved,
     running: Vec<Running>,
+    /// The web relay, when started here.
+    relay: Option<Child>,
     status: String,
     renaming: Option<String>,
+    /// An unreadable launcher.json that couldn't be set aside: never
+    /// overwritten.
+    save_off: bool,
 }
 
 impl App {
     fn load() -> Self {
-        let saved: Saved = std::fs::read(settings_path())
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        let mut saved = saved;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let (mut saved, note, may_save) = read_saved(&settings_path(), stamp);
+        let save_off = !may_save;
         migrate(&mut saved);
-        let mut app = App { saved, running: vec![], status: String::new(), renaming: None };
+        let mut app = App { saved, running: vec![], relay: None, status: note.unwrap_or_default(), renaming: None, save_off };
         if app.saved.configs.is_empty() {
             app.saved.configs.push(Config::new("Palimpsest (built-in ROM)"));
         }
@@ -565,6 +630,7 @@ impl App {
     }
 
     fn save(&mut self) {
+        if self.save_off { return; }
         let res = std::fs::create_dir_all(support_dir())
             .and_then(|_| std::fs::write(settings_path(), serde_json::to_vec_pretty(&self.saved).unwrap()));
         if let Err(e) = res {
@@ -583,6 +649,43 @@ impl App {
         });
         if let Some(f) = finished.pop() {
             self.status = f;
+        }
+    }
+
+    /// The web relay: start and stop it, and show the token the web page's
+    /// settings need. Only on localhost; it carries the web modem's calls.
+    fn relay_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Web relay");
+        if let Some(c) = self.relay.as_mut() {
+            if let Ok(Some(st)) = c.try_wait() {
+                self.status = format!("relay stopped ({st}); see logs/relay.log");
+                self.relay = None;
+            }
+        }
+        match self.relay.is_some() {
+            false => {
+                if ui.button("Start relay").on_hover_text("Lets Honeycrisp on the web dial out through this Mac (ws://127.0.0.1:6502). Only pages with the token can use it.").clicked() {
+                    match start_relay() {
+                        Ok(c) => { self.relay = Some(c); self.status = "relay on ws://127.0.0.1:6502".into(); }
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+            true => {
+                ui.label("ws://127.0.0.1:6502");
+                ui.horizontal(|ui| {
+                    if ui.button("Copy token").on_hover_text("Paste it into the web page's modem settings.").clicked() {
+                        match honeycrisp::relay::load_or_create_token(&honeycrisp::relay::token_path()) {
+                            Ok(t) => { ui.ctx().copy_text(t); self.status = "relay token copied".into(); }
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    if ui.button("Stop").clicked() {
+                        if let Some(mut c) = self.relay.take() { let _ = c.kill(); let _ = c.wait(); }
+                        self.status = "relay stopped".into();
+                    }
+                });
+            }
         }
     }
 
@@ -946,11 +1049,31 @@ impl App {
             ui.end_row();
 
             ui.label("Libraries");
-            if ui.checkbox(&mut cfg.deck, "Deck library in drive 2 (import deck: windows, buttons, menus)")
-                .on_hover_text("Puts the deck UI library's disk (3.5\", volume DECK) in drive 2 for Threadsnake programs. Its API card: /DECK/deck/CARD.txt")
+            if ui.checkbox(&mut cfg.deck, "Library disk in drive 2 (import deck; import socket, ssl)")
+                .on_hover_text("Puts the library disk (3.5\", volume DECK) in drive 2 for Threadsnake programs: deck, the UI library (windows, buttons, menus), and socket and ssl, for the modem. Their cards: /DECK/deck/CARD.txt, /DECK/socket/CARD.txt")
                 .changed() {
                 changed = true;
             }
+            ui.end_row();
+
+            ui.label("Network");
+            ui.vertical(|ui| {
+                if ui.checkbox(&mut cfg.modem, "Modem on the modem port (dial-out: ATDT host:port)")
+                    .on_hover_text("A Hayes modem on SCC channel A. While it's on, programs on this machine, an agent's included, can reach this computer, your LAN and your tailnet, as well as the internet. Every call is logged, with the address it reached.")
+                    .changed() {
+                    changed = true;
+                }
+                if cfg.modem {
+                    ui.horizontal(|ui| {
+                        ui.label("Refuse:");
+                        if ui.text_edit_singleline(&mut cfg.modem_deny)
+                            .on_hover_text("Addresses the modem must never dial, comma-separated ip[/prefix][:port] (e.g. 100.64.0.0/10 for the tailnet; this computer takes both 127.0.0.1 and ::1, since localhost may be either). Empty: anything reachable.")
+                            .changed() {
+                            changed = true;
+                        }
+                    });
+                }
+            });
             ui.end_row();
 
             ui.label("Input");
@@ -1100,7 +1223,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.reap();
         egui::Panel::left("machines").resizable(true).default_size(220.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("machines").auto_shrink([false, false]).show(ui, |ui| self.config_list(ui));
+            egui::ScrollArea::vertical().id_salt("machines").auto_shrink([false, false]).show(ui, |ui| {
+                self.config_list(ui);
+                ui.add_space(16.0);
+                self.relay_panel(ui);
+            });
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1124,6 +1251,13 @@ impl eframe::App for App {
     }
 }
 
+impl Drop for App {
+    /// The relay started here stops with the launcher.
+    fn drop(&mut self) {
+        if let Some(mut c) = self.relay.take() { let _ = c.kill(); let _ = c.wait(); }
+    }
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 720.0]).with_title("Honeycrisp"),
@@ -1136,6 +1270,33 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
 
+    /// Verifier #18 via the lead: a launcher.json that doesn't parse was
+    /// replaced by the defaults at the next save, losing every machine.
+    /// It's kept beside it as launcher.json.bad-<stamp>, and said.
+    #[test]
+    fn an_unreadable_launcher_json_is_kept_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("hc-launcher-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+
+        let (saved, note, ok) = read_saved(&path, 7);
+        assert!(saved.configs.is_empty() && note.is_none() && ok, "missing: the defaults, quietly");
+
+        std::fs::write(&path, b"{\"configs\": [{\"name\": \"Mine\"").unwrap();
+        let (saved, note, ok) = read_saved(&path, 1234);
+        assert!(saved.configs.is_empty() && ok, "the defaults; saving may go ahead (the old file is safe)");
+        let note = note.expect("a notice");
+        assert!(note.contains("launcher.json.bad-1234") && !note.contains('\n'), "{note}");
+        assert!(!path.exists(), "moved aside, so a save can't overwrite it");
+        assert_eq!(std::fs::read(dir.join("launcher.json.bad-1234")).unwrap(), b"{\"configs\": [{\"name\": \"Mine\"");
+
+        std::fs::write(&path, serde_json::to_vec(&Saved::default()).unwrap()).unwrap();
+        let (_, note, _) = read_saved(&path, 99);
+        assert!(note.is_none(), "a good file: no notice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn config_roundtrips_through_json() {
         let mut c = Config::new("GS/OS");
@@ -1146,6 +1307,24 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.configs[0].disks[1].as_deref(), Some("/x/b.po"));
         assert_eq!(back.configs[0].changes, Changes::Original);
+    }
+
+    #[test]
+    fn the_modem_is_off_by_default_and_passes_its_deny_list() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        let c = &saved.configs[0];
+        assert!(!c.modem && modem_args(c).is_empty(), "old settings: no modem");
+        assert!(modem_args(&Config::new("x")).is_empty(), "new machines: no modem");
+        let on = Config { modem: true, ..c.clone() };
+        assert_eq!(modem_args(&on), ["--modem"]);
+        let tailnet = Config { modem_deny: " 100.64.0.0/10 ".into(), ..on.clone() };
+        assert_eq!(modem_args(&tailnet), ["--modem-deny", "100.64.0.0/10"]);
+        assert!(modem_args(&Config { modem: false, ..tailnet }).is_empty(), "the list alone doesn't turn it on");
+        // An older file's allow list (the deny-private days) is dropped, never read as a deny list.
+        let older = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard","modem":true,"modem_allow":"192.168.1.20"}],"selected":0}"#;
+        let o: Saved = serde_json::from_str(older).unwrap();
+        assert_eq!(modem_args(&o.configs[0]), ["--modem"]);
     }
 
     /// deck (docs/design/deck-library.md U7): "Deck library" writes the
