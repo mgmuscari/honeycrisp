@@ -868,6 +868,41 @@ fn deck_u7_the_card_is_small_and_its_example_runs() {
     assert_eq!(screen_difference(&wscreen, &gscreen), None);
 }
 
+/// Maddy's minesweeper run (2026-10-20): with no recipe for a widget of
+/// its own, the agent read deck's sources for 12 steps, then drew its
+/// cells in palette numbers, black on black in 'amber'. The card's recipe
+/// (a Widget subclass: paint at self.at(), on_down, redraw) runs as
+/// written, in a window, on CPython and on the machine, screens compared;
+/// a press reaches on_down; and the card says colours are roles.
+#[test]
+fn deck_the_cards_widget_recipe_runs_and_colours_are_roles() {
+    let card = std::fs::read_to_string(repo().join("libs/deck/CARD.txt")).unwrap();
+    assert!(card.contains("Colours: always screen roles (DESK BG FG ACCENT DIM WARN OK), never palette numbers; themes remap them."), "{card}");
+    let lines: Vec<&str> = card.lines().collect();
+    let a = 1 + lines.iter().position(|l| l.starts_with("Own widgets:")).expect("the recipe");
+    assert!(lines[a..].iter().take_while(|l| l.starts_with(' ')).any(|l| l.trim_start().starts_with("class ") && l.contains("Widget)")), "a Widget subclass");
+    let b = a + lines[a..].iter().position(|l| l.trim_start().starts_with("w.add(")).expect("the recipe's w.add");
+    let indent = lines[a].len() - lines[a].trim_start().len();
+    let mut src = String::from("import deck\ndeck.start(320, 'amber')\nw = deck.Window('W', 20, 20, 120, 80)\n");
+    for l in &lines[a..=b] {
+        src.push_str(&l[indent.min(l.len() - l.trim_start().len())..]);
+        src.push('\n');
+    }
+    let made = lines[b].trim_start().strip_prefix("w.add(").unwrap().trim_end_matches(')');
+    src.push_str(&format!("c = w.children[-1]\nc.on_down(c.x, c.y)\ndeck.after(2, deck.quit)\ndeck.run(text=False)\nprint('made', {made:?}, len(w.children))\n"));
+    let Some(py) = python() else {
+        honeycrisp::machine::gate_missing("python3 on PATH");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("deck-recipe-{}.py", std::process::id()));
+    std::fs::write(&path, &src).unwrap();
+    let (want, wscreen, ok) = cpython(&py, &path);
+    assert!(ok && want.starts_with("made"), "CPython: {want}\n{src}");
+    let (got, gscreen) = machine(&src, &deck_disk(), DEFAULT_FRAMES).unwrap();
+    assert_eq!(got, want, "the machine");
+    assert_eq!(screen_difference(&wscreen, &gscreen), None);
+}
+
 /// U7: the app's own deck disk (honeycrisp::deck::image, 800K) in 3.5"
 /// drive 2, a user's 5.25" disk the root: `import deck` finds it through
 /// sys.path's '/DECK', and its card reads.
