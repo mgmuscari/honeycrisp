@@ -119,6 +119,8 @@ fn http_get_post_and_the_text_rule() {
         if req.starts_with("POST /echo") {
             let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
             reply("200 OK", "application/json", &format!("{{\"got\": {body}}}"))
+        } else if req.starts_with("GET /big") {
+            reply("200 OK", "text/plain", &"y".repeat(70_000))
         } else if req.starts_with("GET /moved") {
             "HTTP/1.1 302 Found\r\nLocation: /profile\r\nContent-Length: 0\r\n\r\n".into()
         } else {
@@ -136,7 +138,11 @@ print(len(r.content), len(r.text), r.text is r.text)
 q = http.post('https://localhost:{port}/echo', json={{'text': 'hi', 'n': 1}})
 print(q.json())
 m = http.get('https://localhost:{port}/moved')
-print(m.status, m.url)"#));
+print(m.status, m.url)
+try:
+    http.get('https://localhost:{port}/big')
+except http.HTTPError as e:
+    print('big', e)"#));
     let lines: Vec<&str> = o.lines().collect();
     assert_eq!(lines[0], "<Response 200> 200 True application/json; charset=utf-8", "{o}");
     assert_eq!(lines[1], "True 42 Caf? ?", "http.ascii: .text's rule, for one string");
@@ -144,6 +150,7 @@ print(m.status, m.url)"#));
     assert_eq!(lines[3], "51 47 True", ".content keeps the UTF-8 bytes (é 2, the emoji 4); .text one ? each, made once (verifier #21)");
     assert_eq!(lines[4], "{'got': {'text': 'hi', 'n': 1}}");
     assert_eq!(lines[5], format!("200 https://localhost:{port}/profile"), "redirected: url says where");
+    assert_eq!(lines[6], "big the response is over 65,000 bytes, more than a str holds here", "a str is at most 64 KB (deviations)");
     let posted = seen.lock().unwrap().iter().find(|s| s.starts_with("POST")).cloned().unwrap();
     assert!(posted.contains("Content-Type: application/json\r\n") && posted.ends_with("{\"text\": \"hi\", \"n\": 1}"), "{posted}");
 }
@@ -167,7 +174,7 @@ fn a_login_keeps_its_password_and_token_off_the_screen_and_out_of_every_repr() {
     let mut r = machine(pins);
     r.load_program(&format!(r#"import json, http
 pw = http.getpass('App password: ')
-s = http.atproto_login('https://localhost:{port}', 'me', pw)
+s = http.login('https://localhost:{port}', 'me', pw)
 print(pw, s)
 print(s.get('/xrpc/app.bsky.feed.getTimeline?limit=5').json())
 g = globals()
@@ -185,7 +192,7 @@ print(any(('hunter2' in repr(g[k]) or 'JWT-SECRET' in repr(g[k])) for k in g))
         r.frames(3);
     }
     let o = r.exec("", 40_000).unwrap().text;
-    assert!(o.contains(&format!("App password: \r\n<password, hidden> <Session https://localhost:{port}, credentials hidden>\r\n{{'feed': []}}\r\nFalse")) || o.contains(&format!("App password: \n<password, hidden> <Session https://localhost:{port}, credentials hidden>\n{{'feed': []}}\nFalse")), "{o:?}");
+    assert!(o.contains(&format!("App password: \r\n<secret> <Session https://localhost:{port}, credentials hidden>\r\n{{'feed': []}}\r\nFalse")) || o.contains(&format!("App password: \n<secret> <Session https://localhost:{port}, credentials hidden>\n{{'feed': []}}\nFalse")), "{o:?}");
     assert_eq!(seen.lock().unwrap().len(), 2, "logged in (the backspace was honoured) and used the token");
     let screen = honeycrisp::threadsnake::screen(&r.m).join("\n");
     let serial = String::from_utf8_lossy(&r.m.sys.scc.b.tx).into_owned();

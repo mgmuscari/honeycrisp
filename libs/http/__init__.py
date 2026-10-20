@@ -1,7 +1,7 @@
 """http: HTTPS requests from Threadsnake through the modem (get, post)."""
 # Each request is one fetch-mode call (ATDT https://host): on the desktop the
 # modem's own client makes it, on the web the page's fetch, so the same
-# program runs on both. Responses are capped at 1 MB (the modem's cap).
+# program runs on both. Responses are capped at 65,000 bytes (a str's most).
 #
 # Credentials (mailbox #L10, #L11): an agent attached to the machine is
 # shown the screen and each global's repr, so a password typed at >>> or
@@ -11,7 +11,9 @@
 import socket as _socket
 import json as _json
 
-MAX_BODY = 1048576
+# A str holds at most about 64 KB here (deviations), so a response (its
+# head included) is cut off there; the modem's own cap is 1 MB.
+MAX_RESPONSE = 65000
 
 
 class HTTPError(OSError):
@@ -21,12 +23,11 @@ class HTTPError(OSError):
 class Secret:
     """A value kept out of reprs: an app password, a token."""
 
-    def __init__(self, value, label='secret'):
+    def __init__(self, value):
         self._value = value
-        self._label = label
 
     def __repr__(self):
-        return '<' + self._label + ', hidden>'
+        return '<secret>'
 
     def __str__(self):
         return self.__repr__()
@@ -35,7 +36,7 @@ class Secret:
         return self._value
 
 
-def getpass(prompt='Password: ', label='password'):
+def getpass(prompt='Password: '):
     """CPython's getpass: read a line from the keyboard without echoing it.
     Returns a Secret, never a plain str."""
     print(prompt, end='')
@@ -54,7 +55,7 @@ def getpass(prompt='Password: ', label='password'):
         elif k >= 32:
             got.append(chr(k))
     print('')
-    return Secret(''.join(got), label)
+    return Secret(''.join(got))
 
 
 def _reveal(v):
@@ -163,8 +164,8 @@ def request(method, url, data=None, json=None, headers=None, timeout=60):
                 break
             parts.append(x)
             total += len(x)
-            if total > MAX_BODY + 16384:
-                raise HTTPError('the response is over ' + str(MAX_BODY) + ' bytes')
+            if total > MAX_RESPONSE:
+                raise HTTPError('the response is over 65,000 bytes, more than a str holds here')
     finally:
         s.close()
     got = ''.join(parts)
@@ -216,12 +217,13 @@ class Session:
         return post(self.base + path, data=data, json=json, headers=self._h(headers), timeout=timeout)
 
 
-def atproto_login(service, identifier, password):
+def login(service, identifier, password):
     """Log in to an AT Protocol service (Bluesky: https://bsky.social) with an
-    app password (a Secret): a Session that sends its token, hidden."""
+    app password (a Secret, from getpass): a Session that sends its token,
+    hidden. The password and the token are never in a plain variable."""
     r = post(service.rstrip('/') + '/xrpc/com.atproto.server.createSession', json={'identifier': identifier, 'password': _reveal(password)})
     if r.status != 200:
         raise HTTPError('login refused: ' + str(r.status) + ' ' + r.text[:120])
     tok = r.json()['accessJwt']
     r = None
-    return Session(service, {'Authorization': Secret('Bearer ' + tok, 'token')})
+    return Session(service, {'Authorization': Secret('Bearer ' + tok)})

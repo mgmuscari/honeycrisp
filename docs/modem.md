@@ -73,7 +73,8 @@ then NO CARRIER.
 - **What the modem changes.**
   - Headers a page may not set (Cookie, Host, Origin and the rest) are
     dropped and logged.
-  - Bodies are capped: 64 KB up, 1 MB down.
+  - Bodies are capped: 64 KB up, 1 MB down (and Threadsnake's `http`
+    holds 65,000 bytes, a str's most).
   - Redirects are followed (at most 5), and `X-Honeycrisp-Final-URL` says
     where they ended.
   - Each call is logged with its method, path and status.
@@ -102,7 +103,7 @@ print(http.ascii(p['displayName']), p['followersCount'])
 - **Credentials.** An attached agent's model is shown the screen and every
   global's repr. Type a password into `http.getpass()`, which doesn't echo
   it and returns a `Secret`, and keep the login in the `Session`
-  `http.atproto_login` returns. The agent's code can still use either, so
+  `http.login` returns. The agent's code can still use either, so
   detach it before logging in if that matters.
 
 **The demo:** `examples/modem_demo/bsky.py`. On the same disk as

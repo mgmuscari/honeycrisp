@@ -997,9 +997,10 @@ web (the page's `fetch`).
   ASCII); `content` keeps the bytes. `http.ascii(s)` applies the same
   rule to one string. It runs in the interpreter at about a second a
   kilobyte, so a program that prints from a big JSON body uses `json()`
-  and converts only what it prints (the Bluesky demo does). Responses are
-  capped at 1 MB.
-- `http.Secret` and `http.Session` have reprs that hide what they hold,
+  and converts only what it prints (the Bluesky demo does). A response
+  is at most 65,000 bytes, its head included (a str's most here; past
+  that, `HTTPError`), though the modem itself passes up to 1 MB.
+- `http.Secret` (repr `<secret>`) and `http.Session` have reprs that hide what they hold,
   and `http.getpass(prompt)` (CPython's `getpass.getpass`, in `http`)
   reads a line from the keyboard without echoing it and returns a `Secret`,
   not a str. An attached agent is shown the screen and every global's repr,

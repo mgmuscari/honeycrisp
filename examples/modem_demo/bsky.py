@@ -8,7 +8,7 @@ import http, json
 
 BASE = 'https://public.api.bsky.app'
 ACTOR = 'bsky.app'
-POSTS = 5        # five posts are about 40 KB of JSON; responses cap at 1 MB
+POSTS = 5        # five posts are about 40 KB of JSON; http holds 65,000 bytes
 
 
 def get(path):
