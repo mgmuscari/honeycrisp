@@ -61,6 +61,12 @@ def _reveal(v):
     return v.reveal() if isinstance(v, Secret) else v
 
 
+def ascii(b):
+    """b (UTF-8) for the text screen: each non-ASCII character as '?'.
+    About a second a kilobyte: use it on what you print, not a whole body."""
+    return _ascii(b)
+
+
 def _ascii(b):
     # UTF-8 to the text screen's ASCII: each non-ASCII character is '?'.
     out = []

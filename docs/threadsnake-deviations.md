@@ -994,7 +994,11 @@ web (the page's `fetch`).
   `Response` (`status`, `reason`, `headers` with lower-case names,
   `content`, `text`, `json()`, `ok`, `url`) and a `Session`. `text` is the
   body's UTF-8 with each non-ASCII character as `?` (the text screen is
-  ASCII); `content` keeps the bytes. Responses are capped at 1 MB.
+  ASCII); `content` keeps the bytes. `http.ascii(s)` applies the same
+  rule to one string. It runs in the interpreter at about a second a
+  kilobyte, so a program that prints from a big JSON body uses `json()`
+  and converts only what it prints (the Bluesky demo does). Responses are
+  capped at 1 MB.
 - `http.Secret` and `http.Session` have reprs that hide what they hold,
   and `http.getpass(prompt)` (CPython's `getpass.getpass`, in `http`)
   reads a line from the keyboard without echoing it and returns a `Secret`,

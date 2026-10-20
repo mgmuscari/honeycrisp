@@ -128,7 +128,7 @@ fn http_get_post_and_the_text_rule() {
     let o = run(&mut r, &format!(r#"r = http.get('https://localhost:{port}/profile?actor=x')
 print(r, r.status, r.ok, r.headers['content-type'])
 p = r.json()
-print(p['displayName'] == r.json()['displayName'], p['followersCount'])
+print(p['displayName'] == r.json()['displayName'], p['followersCount'], http.ascii(p['displayName']))
 print(r.text)
 print(len(r.content), len(r.text))
 q = http.post('https://localhost:{port}/echo', json={{'text': 'hi', 'n': 1}})
@@ -137,7 +137,7 @@ m = http.get('https://localhost:{port}/moved')
 print(m.status, m.url)"#));
     let lines: Vec<&str> = o.lines().collect();
     assert_eq!(lines[0], "<Response 200> 200 True application/json; charset=utf-8", "{o}");
-    assert_eq!(lines[1], "True 42");
+    assert_eq!(lines[1], "True 42 Caf? ?", "http.ascii: .text's rule, for one string");
     assert_eq!(lines[2], "{\"displayName\": \"Caf? ?\", \"followersCount\": 42}", "non-ASCII as '?' in .text");
     assert_eq!(lines[3], "51 47", ".content keeps the UTF-8 bytes (é 2, the emoji 4); .text one ? each");
     assert_eq!(lines[4], "{'got': {'text': 'hi', 'n': 1}}");
@@ -192,4 +192,59 @@ print(any(('hunter2' in repr(g[k]) or 'JWT-SECRET' in repr(g[k])) for k in g))
             assert!(!text.contains(secret), "{secret:?} on the {what}:\n{text}");
         }
     }
+}
+
+/// The shipped demo (examples/modem_demo/bsky.py), its BASE pointed at a
+/// localhost server answering as Bluesky's public API does, with a feed of
+/// the real one's size (five posts, about 40 KB: each embeds its author).
+#[test]
+fn the_bluesky_demo_against_a_localhost_api() {
+    let (port, pins, seen) = server(|req| {
+        if req.starts_with("GET /xrpc/app.bsky.actor.getProfile?actor=bsky.app ") {
+            reply("200 OK", "application/json; charset=utf-8", "{\"did\": \"did:plc:z\", \"handle\": \"bsky.app\", \"displayName\": \"Bluesky\", \"description\": \"official Bluesky account (check username\u{1F446})\\n\\nBugs, feature requests, feedback: support@bsky.app\", \"followersCount\": 35313399, \"postsCount\": 883}")
+        } else if req.starts_with("GET /xrpc/app.bsky.feed.getAuthorFeed?actor=bsky.app&limit=5&filter=posts_no_replies ") {
+            let pad = "x".repeat(7000);
+            let post = |who: &str, at: &str, text: &str| format!("{{\"post\": {{\"uri\": \"at://z\", \"author\": {{\"handle\": \"{who}\", \"avatar\": \"https://cdn/{pad}\", \"labels\": []}}, \"record\": {{\"$type\": \"app.bsky.feed.post\", \"createdAt\": \"{at}\", \"text\": \"{text}\"}}, \"likeCount\": 12}}}}");
+            let feed = [
+                post("bsky.app", "2026-10-19T20:53:01.192Z", "if you remember none pizza with left beef, it\u{2019}s time to start taking a daily multivitamin and calling your mother"),
+                post("someone.bsky.social", "2026-10-19T18:09:47.528Z", "a repost"),
+                post("bsky.app", "2026-10-15T22:05:11.068Z", "\u{1F642}"),
+                post("bsky.app", "2026-10-14T09:00:00.000Z", ""),
+                post("bsky.app", "2026-10-13T09:00:00.000Z", "short"),
+            ].join(", ");
+            reply("200 OK", "application/json; charset=utf-8", &format!("{{\"feed\": [{feed}], \"cursor\": \"c\"}}"))
+        } else {
+            reply("404 Not Found", "application/json", "{}")
+        }
+    });
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/modem_demo/bsky.py")).unwrap();
+    assert!(src.contains("BASE = 'https://public.api.bsky.app'\n"));
+    let src = src.replace("BASE = 'https://public.api.bsky.app'\n", &format!("BASE = 'https://localhost:{port}'\n"));
+    let mut r = machine(pins);
+    r.load_program(&src).unwrap();
+    let out = r.exec("run()", 40_000).unwrap();
+    eprintln!("the demo took {} frames ({:.1} s)", out.frames, out.frames as f64 / 60.0);
+    assert_eq!(out.text, format!("Dialling localhost:{port}...
+Bluesky
+@bsky.app
+35313399 followers, 883 posts
+official Bluesky account (check
+username?) Bugs, feature requests,
+feedback: support@bsky.app
+
+Latest posts:
+10-19 20:53
+  if you remember none pizza with left
+  beef, it?s time to start taking a...
+10-19 18:09 (repost)
+  a repost
+10-15 22:05
+  ?
+10-14 09:00
+  (no text)
+10-13 09:00
+  short
+"));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    for line in out.text.lines() { assert!(line.len() <= 39, "a 40-column line wraps: {line:?}"); }
 }
