@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 
+pub mod https;
 pub mod pipe;
 #[cfg(test)]
 mod rom_natives;
