@@ -222,37 +222,37 @@ fn room() -> usize {
     MAX_PAYLOAD - Action::Exec { frame: GLOBALS, source: vec![] }.encode().len()
 }
 
-/// The code that writes `_fw` to `path` and then forgets it, whatever
-/// happens; the file is closed, and so committed, either way.
-fn writer(path: &str) -> String {
-    format!("try:\n    _f = open({}, 'w')\n    try:\n        _f.write(_fw)\n    finally:\n        _f.close()\n        del _f\nfinally:\n    del _fw",
-        literal(path.as_bytes()))
-}
+/// How much of a file one exec writes, at most: a 3.5" disk takes
+/// ~530 bytes a second here, and a write() inside one call doesn't take
+/// the exec's 30 s timeout (measured: one 46 KB write() ran past the
+/// 60 s no-answer), so a big file goes a part per exec.
+const PART: usize = 1200;
 
-/// The execs that write `text` to `path`: the text as `_fw`, in parts
-/// when it is long, then the writer.
-pub fn write_execs(path: &str, text: &[u8]) -> Vec<String> {
-    let room = room();
-    let w = writer(path);
-    let one = format!("_fw = {}\n{w}", literal(text));
-    if one.len() <= room { return vec![one]; }
-    let mut out = vec![];
+/// The execs that write `text` to `path`: Ok(one exec) when it is small;
+/// else Err((the open, a write per part, the close)). The file is
+/// committed only at the close (pdwrite.s's copy-on-write), so a failed
+/// part leaves the old file as it was.
+pub fn write_execs(path: &str, text: &[u8]) -> Result<String, Vec<String>> {
+    let p = literal(path.as_bytes());
+    let one = format!("_f = open({p}, 'w')\ntry:\n    _f.write({})\nfinally:\n    _f.close()\n    del _f", literal(text));
+    if one.len() <= room() && text.len() <= PART { return Ok(one); }
+    let mut out = vec![format!("_f = open({p}, 'w')")];
     let mut part: Vec<u8> = vec![];
-    let mut size = 2;
-    let head = |first: bool| if first { "_fw = " } else { "_fw += " };
+    let mut size = 0;
+    let head = "_f.write(".len() + 3;
     for &c in text {
         let n = literal(&[c]).len() - 2;
-        if head(out.is_empty()).len() + size + n > room {
-            out.push(format!("{}{}", head(out.is_empty()), literal(&part)));
+        if head + size + n > room() || part.len() == PART {
+            out.push(format!("_f.write({})", literal(&part)));
             part.clear();
-            size = 2;
+            size = 0;
         }
         part.push(c);
         size += n;
     }
-    out.push(format!("{}{}", head(out.is_empty()), literal(&part)));
-    out.push(w);
-    out
+    if !part.is_empty() { out.push(format!("_f.write({})", literal(&part))); }
+    out.push("try:\n    _f.close()\nfinally:\n    del _f".into());
+    Err(out)
 }
 
 /// Run code the host wrote in the session's globals: Ok(its result), or
@@ -313,11 +313,16 @@ pub async fn read<E: Env>(env: &mut E, path: &str, b: &Budget) -> Result<Result<
 /// Write `text` to `path` through the guest's open(path, 'w'):
 /// Ok(Ok(())), or Ok(Err(why nothing was written)).
 pub async fn write<E: Env>(env: &mut E, path: &str, text: &[u8], b: &Budget) -> Result<Result<(), String>, String> {
-    let execs = write_execs(path, text);
+    let execs = match write_execs(path, text) {
+        Ok(one) => return guest(env, false, one, b).await.map(|r| r.map(|_| ())),
+        Err(parts) => parts,
+    };
     let last = execs.len() - 1;
     for (i, code) in execs.into_iter().enumerate() {
         if let Err(e) = guest(env, false, code, b).await? {
-            if i < last { let _ = guest(env, false, "del _fw".into(), b).await?; }
+            // An open that failed left no _f; a part that failed closes
+            // it (the handle is poisoned: nothing is committed).
+            if i > 0 && i < last { let _ = guest(env, false, "try:\n    _f.close()\nfinally:\n    del _f".into(), b).await?; }
             return Ok(Err(e));
         }
     }
@@ -402,16 +407,16 @@ mod tests {
     #[test]
     fn a_long_write_goes_in_parts_each_within_one_exec() {
         let text: Vec<u8> = (0..9000).map(|i| b"ab'\n\\"[i % 5]).collect();
-        let execs = write_execs("/W/BIG.py", &text);
-        assert!(execs.len() > 4, "{}", execs.len());
+        let execs = write_execs("/W/BIG.py", &text).unwrap_err();
+        assert!(execs.len() > 6, "{}", execs.len());
         assert!(execs.iter().all(|e| e.len() <= room()), "every part fits one exec");
-        assert!(execs[0].starts_with("_fw = '") && execs[1].starts_with("_fw += '"));
-        assert!(execs.last().unwrap().contains("open('/W/BIG.py', 'w')"));
-        let back: Vec<u8> = execs[..execs.len() - 1].iter()
-            .flat_map(|e| unrepr(e.split_once("= ").unwrap().1.as_bytes()).unwrap()).collect();
-        assert_eq!(back, text, "the parts are the text");
-        let one = write_execs("/A.py", b"x = 1\n");
-        assert_eq!(one.len(), 1);
-        assert!(one[0].starts_with("_fw = 'x = 1\\n'\ntry:"), "{}", one[0]);
+        assert_eq!(execs[0], "_f = open('/W/BIG.py', 'w')");
+        assert!(execs.last().unwrap().contains("_f.close()"));
+        let parts: Vec<Vec<u8>> = execs[1..execs.len() - 1].iter()
+            .map(|e| unrepr(e.strip_prefix("_f.write(").unwrap().strip_suffix(')').unwrap().as_bytes()).unwrap()).collect();
+        assert!(parts.iter().all(|p| p.len() <= PART), "a part per exec, each small enough to write in seconds");
+        assert_eq!(parts.concat(), text, "the parts are the text");
+        let one = write_execs("/A.py", b"x = 1\n").unwrap();
+        assert!(one.starts_with("_f = open('/A.py', 'w')\ntry:\n    _f.write('x = 1\\n')"), "{one}");
     }
 }

@@ -1106,7 +1106,7 @@ in <module>, line 5"), "{p}");
         let t9 = turn(&page, 9);
         assert!(t9.contains("read /W/BIG.py: lines 50-53 of 124"), "{t9}");
         assert!(t9.contains("51| def twin():\n  52|     return 2\n  53| LINE_050"), "{t9}");
-        assert!(!t9.contains("_fr") && !t9.contains("_fw"), "the host's names are gone from the globals: {t9}");
+        assert!(!t9.contains("_fr") && !t9.contains("_f:"), "the host's names are gone from the globals: {t9}");
         // Nothing printed on the screen: the reads are EVALs.
         assert!(!crate::threadsnake::screen(&m).iter().any(|l| l.contains("LINE_0")), "{}", crate::threadsnake::screen(&m).join("\n"));
         let img = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
@@ -1183,6 +1183,57 @@ in <module>, line 5"), "{p}");
     }
 
     #[test]
+    fn a_big_write_and_its_read_back_fit_the_exec_clock() {
+        // One write() of 46 KB ran past the 60 s no-answer (a write()
+        // doesn't take the exec's 30 s timeout), though the file landed:
+        // so a big file is written a part per exec. Measured 2026-10-20:
+        // 46,090 bytes in 5,943 frames (~99 s), read back in 1,237.
+        let (mut m, mut d, mut w) = palimpsest("write a big file");
+        with_blank_disk(&mut m);
+        let mut big = vec!["/W/BIG.py".to_string()];
+        big.extend((0..700).map(|i| format!("ROW_{i:04} = 'a line of a fairly long program, as games are'  # {i}")));
+        let mut page = Page::new(&[act("write", &big), act("read", &strings(&["/W/BIG.py", "700"])), reply("done", &["It is written."])]);
+        let mut frames = vec![];
+        run(&mut m, &mut d, &mut w, &mut page, |_, d| { frames.push((d.link.with(|s| s.next_call), d.link.with(|s| s.frames))); false });
+        let at = |k: u64| frames.iter().find(|f| f.0 == k).unwrap().1;
+        let (wrote, read) = (at(2) - at(1), d.link.with(|s| s.frames) - at(2));
+        eprintln!("a {}-byte write: {wrote} frames; its read: {read} frames", big[1..].iter().map(|l| l.len() + 1).sum::<usize>());
+        assert!(turn(&page, 1).contains("write /W/BIG.py: wrote 700 lines"), "{}", turn(&page, 1));
+        assert!(turn(&page, 2).contains("700| ROW_0699"), "{}", turn(&page, 2));
+        assert!(turn(&page, 2).contains("0 of 0"), "no names left: {}", turn(&page, 2));
+    }
+
+    /// A web run log's opening steps, replayed on the real ROM against the
+    /// replies the model gave (no model is called): what the agent is shown
+    /// now, for those same decisions. PYTHIA_REPLAY=the .jsonl (its first
+    /// run), PYTHIA_REPLAY_STEPS=how many (6); its disks are DECK in 3.5"
+    /// drive 1 and a blank MINESWPR in drive 2, as Maddy's minesweeper run.
+    #[test]
+    #[ignore = "needs PYTHIA_REPLAY, a run log"]
+    fn replay_a_run_logs_opening_steps() {
+        let path = std::env::var("PYTHIA_REPLAY").expect("PYTHIA_REPLAY: a run log (.jsonl)");
+        let n: usize = std::env::var("PYTHIA_REPLAY_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
+        let log: Vec<serde_json::Value> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let first = log[0]["run"].clone();
+        let goal = log[0]["goal"].as_str().unwrap().to_string();
+        let mut replies: Vec<String> = log.iter().filter(|l| l["type"] == "call" && l["run"] == first)
+            .map(|l| l["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string()).take(n).collect();
+        replies.push(reply("done", &["The replay is over."]));
+        let (mut m, mut d, mut w) = palimpsest(&goal);
+        m.insert_disk(0, &crate::deck::image().unwrap(), "deck.po").unwrap();
+        m.insert_disk(1, &crate::prodos::build_at(&[], "MINESWPR", crate::prodos::BLOCKS_800K, [0; 4]).unwrap(), "m.po").unwrap();
+        let mut page = Page::new(&replies);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let system = page.asked[0]["messages"][0]["content"].as_str().unwrap().to_string();
+        eprintln!("SYSTEM PROMPT's actions:\n{}", system.lines().filter(|l| l.starts_with("- ")).collect::<Vec<_>>().join("\n"));
+        eprintln!("SCHEMA's actions: {}", page.asked[0]["response_format"]["json_schema"]["schema"]["properties"]["do"]["enum"]);
+        let last = turn(&page, page.asked.len() - 1);
+        eprintln!("THE LAST TURN's HISTORY:\n{}", &last[last.find("HISTORY").unwrap()..]);
+        for a in ["do \"look\"", "do \"run\"", "do \"read\"", "do \"write\"", "do \"edit\""] { assert!(system.contains(a), "{a}"); }
+        assert!(turn(&page, 0).contains("Own widgets: subclass Widget"), "the card's recipe is in the first turn");
+    }
+
+    #[test]
     fn a_write_to_a_full_or_write_protected_disk_is_refused_and_the_disk_kept() {
         let (mut m, mut d, mut w) = palimpsest("write a file");
         // A disk with a few blocks free, and a file already on it.
@@ -1206,7 +1257,7 @@ in <module>, line 5"), "{p}");
         assert!(t1.contains("write /W/OLD.py: not written: OSError: [Errno 28] No space left on device"), "{t1}");
         let t2 = turn(&page, 2);
         assert!(t2.contains("= 'old = 1\\n'"), "the old file as it was: {t2}");
-        assert!(!t2.contains("_fw"), "{t2}");
+        assert!(!t2.contains("_f:"), "{t2}");
         let img = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
         assert!(crate::prodos::check(&img).ok(), "{:?}", crate::prodos::check(&img));
 
