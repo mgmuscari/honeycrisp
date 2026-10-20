@@ -462,7 +462,8 @@ mod tests {
     }
 
     fn allow(port: u16) -> Policy {
-        Policy::parse(&format!("127.0.0.1:{port}")).unwrap()
+        let _ = port;
+        Policy::default()
     }
 
     /// The next event but a TLS call's Trusted (see `trusted`).

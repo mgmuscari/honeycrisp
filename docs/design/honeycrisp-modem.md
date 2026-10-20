@@ -297,11 +297,52 @@ local echo server through real sockets):
   - Verification parity with the desktop's ring is pinned natively.
   - The wasm grew from 6.16 to 8.03 MB.
   - It's a known risk, and the /audit covers it.
-- **Destinations**: Maddy ruled allow-all by default, with an optional
-  deny list (#L1/#L2). The build still has U3's deny-private default: the
-  flip was refused in the implementer's session as a security weakening,
-  and waits on her approval.
+- **Destinations**: allow-all by default, with an optional deny list
+  (Maddy, #L1/#L2; she approved the change in the implementer's session,
+  where it had twice been refused as a security weakening). U3 had shipped
+  deny-private. An enabled modem reaches this computer, the LAN and the
+  tailnet; `--modem-deny` / "Refuse" / the relay's `--deny` keep places
+  out, checked on the resolved address (and in the core, before the page
+  dials, audit F3).
 - **The log**: the modem keeps its own log, with each call's resolved
   address (#9 R1). The desktop writes it to stderr, and the web page lists
   the calls in Machine › Modem…. Mirroring calls into the Pythia card's
   audit is later work (#L2).
+
+## Decisions (Maddy, 2026-10-19, third round): HTTPS on the web, without a relay
+
+7. **There's no hosted relay** ("too much risk exposure"). The local relay
+   stays as the power-user path for raw TCP.
+8. **Fetch mode (U9)** is the web's zero-setup `https://`. Her goal: Bluesky.
+   bsky.social and public.api.bsky.app send `Access-Control-Allow-Origin: *`,
+   and a preflight for POST with `authorization,content-type` passes (checked
+   2026-10-19), so reading, logging in and posting all work from the page.
+   - **Dialing:** `ATDT https://host[:port]`. The guest writes one HTTP/1.1
+     request (request line, headers, Content-Length body). On the **web**, the
+     core parses it and the page calls `fetch` with `credentials: 'omit'`,
+     `referrerPolicy: 'no-referrer'`, `redirect: 'follow'` and no cache. On
+     the **desktop**, the same dial is a native tls:// call and the request
+     goes out as written. Either way, the guest receives `HTTP/1.1 <status>
+     <reason>`, the headers the browser exposes, a Content-Length and the
+     body, then NO CARRIER. One request per call.
+   - **Rules:**
+     - HTTPS only;
+     - the destination policy and the dial log apply (host, method, path
+       without the query string, status);
+     - forbidden request headers (Cookie, Host, Origin and the rest) are
+       dropped and logged;
+     - a size cap on the request and response bodies.
+   - **A CORS refusal** comes back as `NO CARRIER` with the reason "this site
+     doesn't allow access from a web page" (`ATI` and the log say so), not as
+     a hang.
+   - **Disk libraries:** `json` (loads/dumps, a CPython subset) and `http`
+     (`get(url, headers)` and `post(url, data=None, json=None, headers)`
+     returning a response with status, headers, text and json()). Each has a
+     CARD.txt. They use https:// dials, so the same program runs on desktop
+     and web.
+   - **Agent reach (noted for Maddy):** with the modem on, code the agent
+     writes can make HTTPS calls, Bluesky's included. It can post as Maddy
+     only if it's given her app password. The card says credentials come from
+     the user and never get written to a disk.
+   - **Demo:** a public Bluesky profile and the latest posts from a feed,
+     from Threadsnake, on desktop and web.

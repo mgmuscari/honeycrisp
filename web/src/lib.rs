@@ -134,8 +134,8 @@ pub struct Emulator {
     /// Certificates pinned this visit (`modem_pin`), kept across the
     /// modem's switching; never saved.
     pins: honeycrisp::modem::tls::Pins,
-    /// The destination policy's list for this visit (`modem_allow`), as
-    /// the desktop's --modem-allow; never saved.
+    /// The destination policy's deny list for this visit (`modem_deny`),
+    /// as the desktop's --modem-deny; empty by default; never saved.
     policy: honeycrisp::modem::policy::Policy,
 }
 
@@ -248,15 +248,15 @@ impl Emulator {
         Ok(())
     }
 
-    /// The private destinations the modem may also dial, as the desktop's
-    /// --modem-allow (`ip[/prefix][:port]`, comma-separated; "" for none):
-    /// the page's, host only, this visit only. Logged.
-    pub fn modem_allow(&mut self, list: &str) -> Result<(), String> {
+    /// Addresses the modem never dials, as the desktop's --modem-deny
+    /// (`ip[/prefix][:port]`, comma-separated; "" for none, the default:
+    /// anything reachable): the page's, host only, this visit only. Logged.
+    pub fn modem_deny(&mut self, list: &str) -> Result<(), String> {
         let p = honeycrisp::modem::policy::Policy::parse(list)?;
         self.policy = p.clone();
         if let Some(m) = self.m.sys.modem.as_mut() {
             m.set_policy(p);
-            m.note(&format!("also allowed: {}", if list.trim().is_empty() { "nothing" } else { list.trim() }));
+            m.note(&format!("refusing: {}", if list.trim().is_empty() { "nothing" } else { list.trim() }));
         }
         Ok(())
     }
@@ -799,6 +799,15 @@ mod tests {
         e.set_modem(true);
         guest_types(&mut e, "ATE0\r");
         guest_reads(&mut e);
+        // By default (Maddy, #L1/#L2): this computer too, the page asked to dial.
+        guest_types(&mut e, "ATDTws://127.0.0.1:6502/\r");
+        assert!(e.modem_dial().contains("127.0.0.1"), "allow all by default");
+        e.reset();
+        guest_types(&mut e, "ATE0\r");
+        guest_reads(&mut e);
+        // A deny list, checked before the page is asked (audit F3).
+        assert!(e.modem_deny("not an address").is_err());
+        e.modem_deny("127.0.0.1, ::1, 10.0.0.0/8").unwrap();
         for number in ["ws://127.0.0.1:6502/", "ws://localhost:6502/x", "ws://[::1]:80/", "127.0.0.1:7", "tls://10.0.0.1:443"] {
             guest_types(&mut e, &format!("ATDT{number}\r"));
             assert_eq!(e.modem_dial(), "", "{number}: the page isn't asked to open it");
@@ -806,11 +815,9 @@ mod tests {
             let call = JSON_last(&e.modem_log());
             assert!(call["result"].as_str().unwrap().contains("not allowed"), "{number}: {call}");
         }
-        // The page's "Also allow" (as --modem-allow) lets a listed one through.
-        assert!(e.modem_allow("not an address").is_err());
-        e.modem_allow("127.0.0.1:7").unwrap();
-        guest_types(&mut e, "ATDT127.0.0.1:7\r");
-        assert!(e.modem_dial().contains("127.0.0.1"), "allowed: the page is asked to dial");
+        // Off the list: through.
+        guest_types(&mut e, "ATDT192.168.1.20:23\r");
+        assert!(e.modem_dial().contains("192.168.1.20"), "not denied: the page is asked to dial");
         e.modem_notes();
         e.reset();
         guest_types(&mut e, "ATDTwss://echo.example/ws\r");

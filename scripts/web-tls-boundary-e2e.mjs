@@ -61,7 +61,7 @@ const tlsPort = pTls.srv.address().port, tcpPort = pTcp.srv.address().port;
 const token = "e2e".padEnd(64, "0");
 writeFileSync(join(work, "token"), token);
 const relayPort = 20000 + Math.floor(Math.random() * 20000);
-const relay = spawn(join(BIN, "honeycrisp-relay"), ["--bind", `127.0.0.1:${relayPort}`, "--token-file", join(work, "token"), "--private", "127.0.0.1"], { stdio: ["ignore", "ignore", "pipe"] });
+const relay = spawn(join(BIN, "honeycrisp-relay"), ["--bind", `127.0.0.1:${relayPort}`, "--token-file", join(work, "token")], { stdio: ["ignore", "ignore", "pipe"] });
 let relayLog = "";
 await new Promise((resolve, reject) => { relay.stderr.on("data", (d) => { relayLog += d; if (relayLog.includes("listening")) resolve(); }); relay.on("exit", (c) => reject(new Error(`relay exited ${c}`))); });
 const relayUrl = `ws://127.0.0.1:${relayPort}`;
@@ -128,7 +128,7 @@ try {
   await send("Browser.setPermission", { permission: { name: "loopback-network" }, setting: "granted", origin });
   await act("modem");
   await until("the Modem dialog", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);
-  await page$(`async (url, token) => { const d = document.getElementById("dialog"); const set = (label, v) => { const i = d.querySelector('input[aria-label="' + label + '"]'); i.value = v; i.dispatchEvent(new Event("input", { bubbles: true })); }; const c = [...d.querySelectorAll("label.check")].find((l) => l.querySelector(".t")?.dataset.text.startsWith("Modem on")); if (!c.querySelector("input").checked) c.querySelector("input").click(); set("Relay", url); set("Token", token); set("Also allow", "127.0.0.1"); }`, relayUrl, token);
+  await page$(`async (url, token) => { const d = document.getElementById("dialog"); const set = (label, v) => { const i = d.querySelector('input[aria-label="' + label + '"]'); i.value = v; i.dispatchEvent(new Event("input", { bubbles: true })); }; const c = [...d.querySelectorAll("label.check")].find((l) => l.querySelector(".t")?.dataset.text.startsWith("Modem on")); if (!c.querySelector("input").checked) c.querySelector("input").click(); set("Relay", url); set("Token", token); }`, relayUrl, token);
   await page$(`async () => [...document.querySelectorAll("#dialog .btn .t")].find((t) => t.dataset.text === "Save").closest("button").click()`);
   await act("power");
   await until("the machine on", `() => window.honeycrisp.running`);

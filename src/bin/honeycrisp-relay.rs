@@ -7,7 +7,7 @@ use std::sync::Arc;
 use honeycrisp::relay::{self, Config};
 
 const USAGE: &str = "usage: honeycrisp-relay [--bind ADDR] [--cert PEM --key PEM] [--allow LIST]
-                        [--private LIST] [--origin URL]... [--max-conns N]
+                        [--deny LIST] [--origin URL]... [--max-conns N]
                         [--token-file PATH] [--print-token]
 
 A WebSocket-to-TCP pipe for Honeycrisp on the web: the page's modem dials
@@ -18,8 +18,9 @@ through it. Every connection presents the token (made at first run).
   --cert, --key     PEM certificate chain and key: serve wss://
   --allow LIST      host:port destinations, comma-separated: the only ones
                     allowed (required off localhost)
-  --private LIST    private addresses that may be dialled, ip[/prefix][:port]
-                    (loopback, LAN, link-local, 100.64/10 are refused otherwise)
+  --deny LIST       addresses never to dial, ip[/prefix][:port], comma-separated
+                    (none by default: anything reachable is, this computer and
+                    the LAN included)
   --origin URL      a web page origin allowed besides local pages and the
                     published Honeycrisp page (repeatable)
   --max-conns N     connections at once (default 8)
@@ -44,7 +45,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--cert" => a.cert = Some(val()?),
             "--key" => a.key = Some(val()?),
             "--allow" => a.cfg.dests = Some(relay::parse_dests(&val()?).map_err(|e| format!("--allow: {e}"))?),
-            "--private" => a.cfg.policy = honeycrisp::modem::policy::Policy::parse(&val()?).map_err(|e| format!("--private: {e}"))?,
+            "--deny" => a.cfg.policy = honeycrisp::modem::policy::Policy::parse(&val()?).map_err(|e| format!("--deny: {e}"))?,
             "--origin" => a.cfg.origins.push(val()?),
             "--max-conns" => a.cfg.max_conns = val()?.parse().map_err(|e| format!("--max-conns: {e}"))?,
             "--token-file" => a.token_file = val()?.into(),
@@ -100,15 +101,15 @@ mod tests {
         let a = p(&[]).unwrap();
         assert_eq!(a.cfg.bind.to_string(), "127.0.0.1:6502");
         assert!(a.cfg.dests.is_none() && a.cfg.tls.is_none());
-        assert!(a.cfg.policy.allow.is_empty());
+        assert!(a.cfg.policy.deny.is_empty(), "nothing denied by default");
     }
 
     #[test]
     fn flags_parse() {
-        let a = p(&["--bind", "0.0.0.0:7000", "--allow", "bbs.example:23", "--private", "192.168.1.0/24", "--origin", "https://me.example", "--max-conns", "2"]).unwrap();
+        let a = p(&["--bind", "0.0.0.0:7000", "--allow", "bbs.example:23", "--deny", "192.168.1.0/24", "--origin", "https://me.example", "--max-conns", "2"]).unwrap();
         assert_eq!(a.cfg.bind.port(), 7000);
         assert_eq!(a.cfg.dests.as_deref(), Some(&[("bbs.example".to_string(), 23)][..]));
-        assert_eq!(a.cfg.policy.allow.len(), 1);
+        assert_eq!(a.cfg.policy.deny.len(), 1);
         assert!(a.cfg.origins.contains(&"https://me.example".to_string()));
         assert_eq!(a.cfg.max_conns, 2);
         assert!(p(&["--allow", "bbs.example"]).is_err());

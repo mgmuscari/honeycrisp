@@ -104,7 +104,7 @@ async function startRelay(echoPort) {
   const dir = mkdtempSync(join(tmpdir(), "hc-relay-"));
   writeFileSync(join(dir, "token"), TOKEN);
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const p = spawn(RELAY, ["--bind", `127.0.0.1:${port}`, "--token-file", join(dir, "token"), "--private", `127.0.0.1:${echoPort}`], { stdio: ["ignore", "ignore", "pipe"] });
+  const p = spawn(RELAY, ["--bind", `127.0.0.1:${port}`, "--token-file", join(dir, "token")], { stdio: ["ignore", "ignore", "pipe"] });
   await new Promise((resolve, reject) => {
     p.stderr.on("data", (d) => { if (String(d).includes("listening")) resolve(); });
     p.on("exit", (c) => reject(new Error(`relay exited ${c}`)));

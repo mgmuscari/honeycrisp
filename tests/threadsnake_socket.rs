@@ -83,7 +83,7 @@ fn tls_echo() -> (u16, rustls::pki_types::CertificateDer<'static>) {
 fn machine(pins: Pins) -> Repl {
     let mut r = Repl::boot().unwrap();
     r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
-    let t = Tls::new(Tcp::new(Policy::parse("127.0.0.1").unwrap()), Trust::new(pins));
+    let t = Tls::new(Tcp::new(Policy::default()), Trust::new(pins));
     r.m.sys.modem = Some(Modem::new(Box::new(t)));
     let o = r.exec("import socket, ssl", 20_000).unwrap();
     assert_eq!(o.text, "", "import: {}", o.text);
@@ -277,7 +277,7 @@ fn the_https_demo_from_its_disk() {
     let mut r = Repl::boot().unwrap();
     r.insert_disk_at(0, &disk).unwrap();
     r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
-    let t = Tls::new(Tcp::new(Policy::parse("127.0.0.1").unwrap()), Trust::new(pins));
+    let t = Tls::new(Tcp::new(Policy::default()), Trust::new(pins));
     r.m.sys.modem = Some(Modem::new(Box::new(t)));
     let o = r.exec("import https", 40_000).unwrap().text;
     assert_eq!(o, format!("Dialling localhost:{port} over TLS...\nHTTP/1.0 200 OK\n  Content-Type: text/html\n  Server: test\nTitle: Hello, IIgs\n965 bytes of page, verified TLS\n"));

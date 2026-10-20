@@ -53,7 +53,6 @@ const token = "e2e".padEnd(64, "0");
 writeFileSync(join(work, "token"), token);
 const relayPort = 20000 + Math.floor(Math.random() * 20000);
 const relayArgs = ["--bind", `127.0.0.1:${relayPort}`, "--token-file", join(work, "token")];
-if (!LIVE) relayArgs.push("--private", "127.0.0.1");
 const relay = spawn(join(BIN, "honeycrisp-relay"), relayArgs, { stdio: ["ignore", "ignore", "pipe"] });
 let relayLog = "";
 await new Promise((resolve, reject) => {
@@ -220,9 +219,6 @@ try {
     const c = [...d.querySelectorAll("label.check")].find((l) => l.querySelector(".t")?.dataset.text.startsWith("Modem on"));
     if (!c.querySelector("input").checked) c.querySelector("input").click();
     set("Relay", url); set("Token", token);
-    // The local servers are on this computer: allowed for this visit, as
-    // the desktop's --modem-allow (the core checks it before the page dials).
-    set("Also allow", "127.0.0.1");
   }`, relayUrl, token);
   };
   await setup();

@@ -22,8 +22,8 @@
 //! - it binds 127.0.0.1 by default; any other bind needs TLS (`wss://`,
 //!   a configured certificate) and a host:port allowlist, or it won't start;
 //! - a browser's Origin must be a local page or a listed one;
-//! - destinations go through the modem's own policy (no private addresses
-//!   unless allowed), checked on the resolved address;
+//! - destinations go through the modem's own policy (allow all by default,
+//!   Maddy's call; --deny entries refused), checked on the resolved address;
 //! - limits: connections at once, message size, the hello's deadline.
 
 use std::io::{Read, Write};
@@ -422,7 +422,8 @@ mod tests {
     }
 
     fn local_cfg(echo: u16) -> Config {
-        Config { policy: Policy::parse(&format!("127.0.0.1:{echo}")).unwrap(), ..Config::local(TOKEN) }
+        let _ = echo;
+        Config::local(TOKEN)
     }
 
     type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
@@ -510,14 +511,13 @@ mod tests {
     #[test]
     fn relay_applies_the_modem_policy_and_its_allowlist() {
         let (echo, seen) = echo_server();
-        let port = relay(Config::local(TOKEN)); // no private destinations
+        let port = relay(Config { policy: Policy::parse("127.0.0.1").unwrap(), ..Config::local(TOKEN) }); // a deny entry
         let mut ws = open(port, None).unwrap();
         let r = hello(&mut ws, TOKEN, "127.0.0.1", echo);
         assert_eq!(r["error"], "denied", "{r}");
-        // The policy allows all of 127.0.0.1 here, so only the allowlist can deny.
+        // The policy allows all (the default), so only the allowlist can deny.
         let (other, other_seen) = echo_server();
-        let any_local = Policy::parse("127.0.0.1").unwrap();
-        let port = relay(Config { dests: Some(vec![("127.0.0.1".into(), echo)]), policy: any_local, ..Config::local(TOKEN) });
+        let port = relay(Config { dests: Some(vec![("127.0.0.1".into(), echo)]), ..Config::local(TOKEN) });
         let mut ws = open(port, None).unwrap();
         let r = hello(&mut ws, TOKEN, "127.0.0.1", other);
         assert_eq!(r["error"], "denied");

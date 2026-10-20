@@ -186,7 +186,8 @@ mod tests {
     }
 
     fn allow(port: u16) -> Policy {
-        Policy::parse(&format!("127.0.0.1:{port}")).unwrap()
+        let _ = port;
+        Policy::default()
     }
 
     #[test]
@@ -222,6 +223,15 @@ mod tests {
         assert!(notes.contains(&format!("modem: dial localhost:{port} (127.0.0.1:{port}): CONNECT")), "{notes:?}");
     }
 
+    /// #L1/#L2 (Maddy): the default lets this computer through, no flags.
+    #[test]
+    fn tcp_connects_to_this_computer_with_no_flags() {
+        let (port, _) = echo_server();
+        let mut t = Tcp::new(Policy::default());
+        t.dial(&Target { host: "localhost".into(), ..local(port) });
+        assert!(matches!(wait_for(&mut t, 5), Some(Event::Connected(Some(_)))));
+    }
+
     #[test]
     fn tcp_refused_is_refused() {
         let port = { TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() };
@@ -233,10 +243,11 @@ mod tests {
     #[test]
     fn tcp_policy_denies_before_connecting() {
         let (port, seen) = echo_server();
-        let mut t = Tcp::new(Policy::default());
+        // A deny entry for this computer: the name resolves, the policy refuses.
+        let mut t = Tcp::new(Policy::parse("127.0.0.1, ::1").unwrap());
         t.dial(&Target { host: "localhost".into(), ..local(port) });
         match wait_for(&mut t, 5) {
-            Some(Event::Failed(Failure::Failed(why))) => assert!(why.contains("loopback"), "{why}"),
+            Some(Event::Failed(Failure::Failed(why))) => assert!(why.contains("deny list"), "{why}"),
             e => panic!("{e:?}"),
         }
         std::thread::sleep(Duration::from_millis(100));

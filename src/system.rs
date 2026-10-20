@@ -804,7 +804,7 @@ mod tests {
             }
         });
         let mut s = sys();
-        let policy = Policy::parse(&format!("127.0.0.1:{port}")).unwrap();
+        let policy = Policy::default(); // (allow all: #L1/#L2)
         s.modem = Some(Modem::new(Box::new(Tcp::new(policy))));
         let lines = |s: &mut System, n: usize| for _ in 0..n {
             s.ticks = s.line_start + TICKS_LINE;

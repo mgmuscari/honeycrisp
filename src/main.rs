@@ -44,12 +44,13 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     0-2 (buzz=0.5; default 1); and alias, the DOC held a
                     scan line at a time (the old crunch; 0-1)
   --modem           a Hayes modem on the modem port (SCC channel A), dial-out
-                    only: ATDT host:port reaches the internet over TCP.
-                    Off by default; every call is logged here
-  --modem-allow L   private destinations the modem may also dial (implies
-                    --modem), comma-separated ip[/prefix][:port], e.g.
-                    192.168.1.20:6400. Loopback, LAN, link-local and
-                    100.64/10 are refused unless listed
+                    only: ATDT host:port over TCP. Off by default. Once on,
+                    programs on the machine (an agent's included) can reach
+                    this computer, your LAN and your tailnet, as well as the
+                    internet; every call is logged here, with its address
+  --modem-deny L    addresses the modem never dials (implies --modem),
+                    comma-separated ip[/prefix][:port], e.g. 100.64.0.0/10.
+                    None by default
   --modem-pin H=PEM for tls:// calls to host H, trust exactly this certificate
                     (a self-signed server); repeatable (implies --modem).
                     ATDT tls://host:port does TLS here, checked against the
@@ -145,7 +146,7 @@ struct Args {
     adb_rom: Option<String>,
     /// A modem on the modem port, and the private places it may dial.
     modem: bool,
-    modem_allow: honeycrisp::modem::policy::Policy,
+    modem_deny: honeycrisp::modem::policy::Policy,
     modem_pins: honeycrisp::modem::tls::Pins,
 }
 
@@ -189,7 +190,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_allow: Default::default(), modem_pins: Default::default() };
+    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -213,8 +214,8 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.modem_pins.add_arg(&val()?).map_err(|e| format!("--modem-pin: {e}"))?;
                 a.modem = true;
             }
-            "--modem-allow" => {
-                a.modem_allow = honeycrisp::modem::policy::Policy::parse(&val()?).map_err(|e| format!("--modem-allow: {e}"))?;
+            "--modem-deny" => {
+                a.modem_deny = honeycrisp::modem::policy::Policy::parse(&val()?).map_err(|e| format!("--modem-deny: {e}"))?;
                 a.modem = true;
             }
             "--pythia" => a.pythia = true,
@@ -306,9 +307,9 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         m.sys.set_board(p);
     }
     if args.modem {
-        let allowed: Vec<String> = args.modem_allow.allow.iter().map(|a| format!("{a:?}")).collect();
-        eprintln!("modem: on the modem port, dial-out only{}", if allowed.is_empty() { String::new() } else { format!("; private destinations allowed: {}", allowed.len()) });
-        let tcp = honeycrisp::modem::tcp::Tcp::new(args.modem_allow.clone());
+        let denied = args.modem_deny.deny.len();
+        eprintln!("modem: on the modem port, dial-out only; it can reach this computer, the LAN and the tailnet{}", if denied == 0 { String::new() } else { format!(" (less {denied} deny entries)") });
+        let tcp = honeycrisp::modem::tcp::Tcp::new(args.modem_deny.clone());
         let tls = honeycrisp::modem::tls::Tls::new(tcp, honeycrisp::modem::tls::Trust::new(args.modem_pins.clone()));
         m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tls)));
     }
@@ -1278,12 +1279,13 @@ mod tests {
         assert!(!off.modem);
         assert!(build_machine(&off).unwrap().sys.modem.is_none());
         let on = p(&["--modem"]).unwrap();
-        assert!(on.modem && on.modem_allow.allow.is_empty());
+        assert!(on.modem && on.modem_deny.deny.is_empty(), "nothing denied by default");
         assert!(build_machine(&on).unwrap().sys.modem.is_some());
-        let allow = p(&["--modem-allow", "127.0.0.1:7,192.168.1.0/24"]).unwrap();
-        assert!(allow.modem, "an allow list implies the modem");
-        assert_eq!(allow.modem_allow.allow.len(), 2);
-        assert!(p(&["--modem-allow", "bbs.local:23"]).is_err(), "names aren't allow entries: addresses are");
+        let deny = p(&["--modem-deny", "127.0.0.1:7,192.168.1.0/24"]).unwrap();
+        assert!(deny.modem, "a deny list implies the modem");
+        assert_eq!(deny.modem_deny.deny.len(), 2);
+        assert!(p(&["--modem-deny", "bbs.local:23"]).is_err(), "names aren't deny entries: addresses are");
+        assert!(p(&["--modem-allow", "127.0.0.1"]).is_err(), "the old flag is gone");
         assert!(p(&["--modem-pin", "bbs.example=/nonexistent.pem"]).is_err());
     }
 

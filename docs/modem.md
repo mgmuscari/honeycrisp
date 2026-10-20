@@ -14,18 +14,19 @@ turn it on** (design: `docs/design/honeycrisp-modem.md`).
   address it reached), how it went, and the bytes each way.
 - **Web:** **Machine › Modem…**. The switch is for this visit only and is
   never saved. TCP goes through your own relay (below). The same window
-  lists this visit's calls, takes an "Also allow" list (as the desktop's),
+  lists this visit's calls, takes a "Refuse" list (as the desktop's),
   and pins a certificate for a host. The page checks the destination
   before it opens anything (audit F3); a `ws(s)://` name the browser
   resolves is noted in the log, since where it points can't be checked.
 
 What an enabled modem means: programs on the machine, an agent's included,
-can reach the network. On the desktop today, private destinations
-(loopback, the LAN, link-local, 100.64/10) are refused unless you list them
-with `--modem-allow ip[/prefix][:port]` (the launcher's "Also allow").
-Maddy's ruling is to allow all destinations by default, with an optional
-deny list (mailbox #L1/#L2). That change is ready, but it waits on her
-approval in the session that makes it.
+can reach anything the computer can: **this computer, your LAN and your
+tailnet**, as well as the internet (Maddy's call, mailbox #L1/#L2). The
+protection is that the modem is off by default and every call is logged
+with the address it reached. To keep some places out, list them:
+`--modem-deny ip[/prefix][:port],…` (the launcher's "Refuse"; the page's
+"Refuse" in Machine › Modem…), e.g. `100.64.0.0/10` for the tailnet. The
+list is checked on the resolved address.
 
 ## From Threadsnake: socket and ssl
 
@@ -111,7 +112,7 @@ Pages can't open TCP, so on the web the modem dials through
   relay refused the token".
 - **Anywhere but localhost** needs `--cert`/`--key` (it then serves `wss://`)
   and an `--allow host:port,…` list, or it won't start. Other flags:
-  `--origin URL`, `--private LIST`, `--max-conns N`.
+  `--origin URL`, `--deny LIST` (as `--modem-deny`), `--max-conns N`.
 
 ## Tests
 
