@@ -1,0 +1,172 @@
+//! json and http in Threadsnake (design honeycrisp-modem U9, mailbox #L10):
+//! the libraries from their disk (DECK, drive 2), the desktop's modem in
+//! fetch mode, a localhost HTTPS server with a throwaway certificate pinned
+//! for localhost. No external network.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+use honeycrisp::modem::https::Https;
+use honeycrisp::modem::policy::Policy;
+use honeycrisp::modem::tcp::Tcp;
+use honeycrisp::modem::tls::{Pins, Tls, Trust};
+use honeycrisp::modem::Modem;
+use honeycrisp::threadsnake::Repl;
+
+type Seen = Arc<Mutex<Vec<String>>>;
+
+/// A localhost HTTPS server: each request (head and body) is recorded and
+/// `answer` gives the reply. Returns the port and the pins for it.
+fn server(answer: fn(&str) -> String) -> (u16, Pins, Seen) {
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = ck.cert.der().clone();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+    let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert.clone()], key).unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(c) = c else { break };
+            let (cfg, seen) = (cfg.clone(), s2.clone());
+            std::thread::spawn(move || {
+                let mut t = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg).unwrap(), c);
+                let mut req = Vec::new();
+                let mut b = [0u8; 2048];
+                loop {
+                    if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                        if req.len() >= end + 4 + len { break; }
+                    }
+                    match t.read(&mut b) { Ok(0) | Err(_) => return, Ok(n) => req.extend_from_slice(&b[..n]) }
+                }
+                let text = String::from_utf8_lossy(&req).into_owned();
+                seen.lock().unwrap().push(text.clone());
+                let _ = t.write_all(answer(&text).as_bytes());
+                let _ = t.flush();
+                t.conn.send_close_notify();
+                let _ = t.flush();
+            });
+        }
+    });
+    let mut pins = Pins::default();
+    pins.add("localhost", cert);
+    (port, pins, seen)
+}
+
+fn machine(pins: Pins) -> Repl {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(1, &honeycrisp::deck::image().unwrap()).unwrap();
+    let t = Https::new(Tls::new(Tcp::new(Policy::default()), Trust::new(pins)), None);
+    r.m.sys.modem = Some(Modem::new(Box::new(t)));
+    assert_eq!(r.exec("import json, http", 30_000).unwrap().text, "");
+    r
+}
+
+fn run(r: &mut Repl, code: &str) -> String {
+    r.load_program(&format!("import json, http\n{code}\n")).unwrap();
+    r.exec("run()", 40_000).unwrap().text
+}
+
+fn reply(status: &str, ctype: &str, body: &str) -> String {
+    format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+/// The oracle: the same json program on CPython and on the machine.
+#[test]
+fn json_on_cpython_and_on_the_machine() {
+    let prog = r#"import json
+v = json.loads('{"a": [1, -2, true, false, null], "b": "x\\"y\\\\z\\n", "c": {}, "d": [], "e": "\\u0041\\t"}')
+print(sorted(v.keys()))
+print(v['a'], repr(v['b']), v['c'], v['d'], repr(v['e']))
+print(json.dumps({'k': [1, 2, None, True], 's': 'q"\\\n', 'n': {}}))
+print(json.dumps([]), json.dumps('a\tb'), json.dumps(-7))
+for bad in ['{"a" 1}', '[1, 2', '"open', 'nul', '{"a": 1} x']:
+    try:
+        json.loads(bad)
+    except ValueError as e:
+        print('bad', type(e).__name__)
+"#;
+    let Ok(py) = std::process::Command::new("python3").arg("-c").arg(prog).output() else {
+        return honeycrisp::machine::gate_missing("python3 (the CPython oracle)");
+    };
+    assert!(py.status.success(), "{}", String::from_utf8_lossy(&py.stderr));
+    let want = String::from_utf8_lossy(&py.stdout).into_owned();
+    let mut r = machine(Pins::default());
+    r.load_program(prog).unwrap();
+    assert_eq!(r.exec("run()", 40_000).unwrap().text, want);
+}
+
+/// The deviations: escapes become UTF-8 bytes (strs are bytes); no floats.
+#[test]
+fn json_unicode_and_numbers() {
+    let mut r = machine(Pins::default());
+    let o = run(&mut r, r#"s = json.loads('"\\u00e9\\ud83d\\ude00!"')
+print([ord(c) for c in s])
+print(repr(json.loads('[1.5, 2e3, 7]')))"#);
+    assert_eq!(o, "[195, 169, 240, 159, 152, 128, 33]\n['1.5', '2e3', 7]\n");
+}
+
+#[test]
+fn http_get_post_and_the_text_rule() {
+    let (port, pins, seen) = server(|req| {
+        if req.starts_with("POST /echo") {
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            reply("200 OK", "application/json", &format!("{{\"got\": {body}}}"))
+        } else if req.starts_with("GET /moved") {
+            "HTTP/1.1 302 Found\r\nLocation: /profile\r\nContent-Length: 0\r\n\r\n".into()
+        } else {
+            // A display name with an accent and an emoji, as Bluesky's are.
+            reply("200 OK", "application/json; charset=utf-8", "{\"displayName\": \"Caf\u{e9} \u{1F600}\", \"followersCount\": 42}")
+        }
+    });
+    let mut r = machine(pins);
+    let o = run(&mut r, &format!(r#"r = http.get('https://localhost:{port}/profile?actor=x')
+print(r, r.status, r.ok, r.headers['content-type'])
+p = r.json()
+print(p['displayName'] == r.json()['displayName'], p['followersCount'])
+print(r.text)
+print(len(r.content), len(r.text))
+q = http.post('https://localhost:{port}/echo', json={{'text': 'hi', 'n': 1}})
+print(q.json())
+m = http.get('https://localhost:{port}/moved')
+print(m.status, m.url)"#));
+    let lines: Vec<&str> = o.lines().collect();
+    assert_eq!(lines[0], "<Response 200> 200 True application/json; charset=utf-8", "{o}");
+    assert_eq!(lines[1], "True 42");
+    assert_eq!(lines[2], "{\"displayName\": \"Caf? ?\", \"followersCount\": 42}", "non-ASCII as '?' in .text");
+    assert_eq!(lines[3], "51 47", ".content keeps the UTF-8 bytes (é 2, the emoji 4); .text one ? each");
+    assert_eq!(lines[4], "{'got': {'text': 'hi', 'n': 1}}");
+    assert_eq!(lines[5], format!("200 https://localhost:{port}/profile"), "redirected: url says where");
+    let posted = seen.lock().unwrap().iter().find(|s| s.starts_with("POST")).cloned().unwrap();
+    assert!(posted.contains("Content-Type: application/json\r\n") && posted.ends_with("{\"text\": \"hi\", \"n\": 1}"), "{posted}");
+}
+
+/// Credentials stay out of reprs (mailbox #L10, reviewer #13 F3): an
+/// attached agent is shown each global's repr.
+#[test]
+fn a_login_keeps_its_password_and_token_out_of_every_repr() {
+    let (port, pins, seen) = server(|req| {
+        if req.starts_with("POST /xrpc/com.atproto.server.createSession") {
+            if req.contains("\"password\": \"hunter2-app-pw\"") { reply("200 OK", "application/json", "{\"accessJwt\": \"JWT-SECRET-123\", \"handle\": \"me\"}") }
+            else { reply("401 Unauthorized", "application/json", "{}") }
+        } else if req.contains("Authorization: Bearer JWT-SECRET-123\r\n") {
+            reply("200 OK", "application/json", "{\"feed\": []}")
+        } else {
+            reply("401 Unauthorized", "application/json", "{}")
+        }
+    });
+    let mut r = machine(pins);
+    let o = run(&mut r, &format!(r#"pw = http.Secret('hunter2-app-pw', 'app password')
+s = http.atproto_login('https://localhost:{port}', 'me', pw)
+print(pw, s)
+print(s.get('/xrpc/app.bsky.feed.getTimeline?limit=5').json())
+g = globals()
+print(any(('hunter2' in repr(g[k]) or 'JWT-SECRET' in repr(g[k])) for k in g))"#));
+    assert_eq!(o, format!("<app password, hidden> <Session https://localhost:{port}, credentials hidden>\n{{'feed': []}}\nFalse\n"));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}

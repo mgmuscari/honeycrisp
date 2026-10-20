@@ -1,0 +1,4 @@
+JSON: import json. json.loads(text) -> dict/list/str/int/True/False/None; json.dumps(obj) -> str (', ' and ': ' as CPython).
+Strings are bytes here: \uXXXX escapes become UTF-8 bytes; dumps keeps non-ASCII bytes as they are.
+No floats: 1.5 or 2e3 load as their text (a str). json.JSONDecodeError (a ValueError) for bad JSON.
+Cost: strings scan natively; keep documents small (a few KB) for speed.

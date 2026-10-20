@@ -1,0 +1,219 @@
+"""http: HTTPS requests from Threadsnake through the modem (get, post)."""
+# Each request is one fetch-mode call (ATDT https://host): on the desktop the
+# modem's own client makes it, on the web the page's fetch, so the same
+# program runs on both. Responses are capped at 1 MB (the modem's cap).
+#
+# Credentials (mailbox #L10): an agent attached to the machine is shown each
+# global's repr, so a password or token kept in a plain str global goes to
+# the model. Keep them in a Secret (ask() makes one from the keyboard), and
+# a login's token inside a Session; their reprs hide what they hold. Never
+# write a credential to a disk.
+import socket as _socket
+import json as _json
+
+MAX_BODY = 1048576
+
+
+class HTTPError(OSError):
+    pass
+
+
+class Secret:
+    """A value kept out of reprs: an app password, a token."""
+
+    def __init__(self, value, label='secret'):
+        self._value = value
+        self._label = label
+
+    def __repr__(self):
+        return '<' + self._label + ', hidden>'
+
+    def __str__(self):
+        return self.__repr__()
+
+    def reveal(self):
+        return self._value
+
+
+def ask(prompt, label='secret'):
+    """Read a line from the keyboard, shown as *, as a Secret (never a plain str)."""
+    print(prompt, end='')
+    got = []
+    while True:
+        k = peek(0xC000)
+        if k < 128:
+            continue
+        poke(0xC010, 0)
+        k = k & 127
+        if k == 13:
+            break
+        if k == 8 or k == 127:
+            if got:
+                got.pop()
+                print('\b \b', end='')
+            continue
+        if k >= 32:
+            got.append(chr(k))
+            print('*', end='')
+    print('')
+    return Secret(''.join(got), label)
+
+
+def _reveal(v):
+    return v.reveal() if isinstance(v, Secret) else v
+
+
+def _ascii(b):
+    # UTF-8 to the text screen's ASCII: each non-ASCII character is '?'.
+    out = []
+    i = 0
+    n = len(b)
+    while i < n:
+        j = i
+        while j < n and ord(b[j]) < 128:
+            j += 1
+        out.append(b[i:j])
+        if j >= n:
+            break
+        out.append('?')
+        j += 1
+        while j < n and 128 <= ord(b[j]) < 192:
+            j += 1
+        i = j
+    return ''.join(out)
+
+
+class Response:
+    """status (int), reason, headers (a dict, names lower case), content (the
+    body's bytes, a str), text (non-ASCII as '?'), json(), url."""
+
+    def __init__(self, status, reason, headers, content, url):
+        self.status = status
+        self.reason = reason
+        self.headers = headers
+        self.content = content
+        self.url = url
+
+    def __repr__(self):
+        return '<Response ' + str(self.status) + '>'
+
+    @property
+    def text(self):
+        return _ascii(self.content)
+
+    @property
+    def ok(self):
+        return 200 <= self.status < 300
+
+    def json(self):
+        return _json.loads(self.content)
+
+
+def _split(url):
+    if not url.startswith('https://'):
+        raise ValueError('http: https:// URLs only, not ' + url)
+    rest = url[8:]
+    k = rest.find('/')
+    auth, path = (rest, '/') if k < 0 else (rest[:k], rest[k:])
+    port = 443
+    if ':' in auth:
+        auth, p = auth.split(':', 1)
+        port = int(p)
+    return auth, port, path
+
+
+def request(method, url, data=None, json=None, headers=None, timeout=60):
+    """One request, its Response. data: a str or bytearray body; json: a
+    value sent as JSON. Header values may be Secrets."""
+    host, port, path = _split(url)
+    body = ''
+    hdrs = [('Accept', '*/*'), ('User-Agent', 'Honeycrisp (Apple IIgs)')]
+    if json is not None:
+        body = _json.dumps(json)
+        hdrs.append(('Content-Type', 'application/json'))
+    elif data is not None:
+        body = data if isinstance(data, str) else ''.join([chr(b) for b in data])
+    if headers:
+        for k in headers:
+            hdrs.append((k, _reveal(headers[k])))
+    lines = [method + ' ' + path + ' HTTP/1.1']
+    for k, v in hdrs:
+        lines.append(k + ': ' + str(v))
+    if body or method in ('POST', 'PUT', 'PATCH'):
+        lines.append('Content-Length: ' + str(len(body)))
+    req = '\r\n'.join(lines) + '\r\n\r\n' + body
+    s = _socket.socket()
+    s.settimeout(timeout)
+    s._dial((host, port), 'https://')
+    try:
+        s.sendall(req)
+        parts = []
+        total = 0
+        while True:
+            x = s.recv(256)
+            if not x:
+                break
+            parts.append(x)
+            total += len(x)
+            if total > MAX_BODY + 16384:
+                raise HTTPError('the response is over ' + str(MAX_BODY) + ' bytes')
+    finally:
+        s.close()
+    got = ''.join(parts)
+    if not got.startswith('HTTP/'):
+        raise HTTPError('no response from ' + host)
+    head, _, rest = got.partition('\r\n\r\n')
+    first = head.split('\r\n')
+    st = first[0].split(' ', 2)
+    hd = {}
+    for line in first[1:]:
+        k, _, v = line.partition(':')
+        hd[k.strip().lower()] = v.strip()
+    n = int(hd.get('content-length', str(len(rest))))
+    return Response(int(st[1]), st[2] if len(st) > 2 else '', hd, rest[:n], hd.get('x-honeycrisp-final-url', url))
+
+
+def get(url, headers=None, timeout=60):
+    """GET url: a Response."""
+    return request('GET', url, headers=headers, timeout=timeout)
+
+
+def post(url, data=None, json=None, headers=None, timeout=60):
+    """POST url with data (a str or bytearray) or json (a value): a Response."""
+    return request('POST', url, data=data, json=json, headers=headers, timeout=timeout)
+
+
+class Session:
+    """Requests to one service with headers it adds (a token among them,
+    kept hidden): get(path), post(path, data=None, json=None)."""
+
+    def __init__(self, base, headers=None):
+        self.base = base.rstrip('/')
+        self._headers = headers or {}
+
+    def __repr__(self):
+        return '<Session ' + self.base + ', credentials hidden>'
+
+    def _h(self, extra):
+        h = dict(self._headers)
+        if extra:
+            for k in extra:
+                h[k] = extra[k]
+        return h
+
+    def get(self, path, headers=None, timeout=60):
+        return get(self.base + path, headers=self._h(headers), timeout=timeout)
+
+    def post(self, path, data=None, json=None, headers=None, timeout=60):
+        return post(self.base + path, data=data, json=json, headers=self._h(headers), timeout=timeout)
+
+
+def atproto_login(service, identifier, password):
+    """Log in to an AT Protocol service (Bluesky: https://bsky.social) with an
+    app password (a Secret): a Session that sends its token, hidden."""
+    r = post(service.rstrip('/') + '/xrpc/com.atproto.server.createSession', json={'identifier': identifier, 'password': _reveal(password)})
+    if r.status != 200:
+        raise HTTPError('login refused: ' + str(r.status) + ' ' + r.text[:120])
+    tok = r.json()['accessJwt']
+    r = None
+    return Session(service, {'Authorization': Secret('Bearer ' + tok, 'token')})

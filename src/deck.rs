@@ -36,6 +36,15 @@ pub const NET_FILES: &[(&str, &[(&str, &str)])] = &[
     ("ssl", &[
         ("__init__.py", include_str!("../libs/ssl/__init__.py")),
     ]),
+    // fetch mode's libraries (U9): json, and http over https:// dials.
+    ("json", &[
+        ("CARD.txt", include_str!("../libs/json/CARD.txt")),
+        ("__init__.py", include_str!("../libs/json/__init__.py")),
+    ]),
+    ("http", &[
+        ("CARD.txt", include_str!("../libs/http/CARD.txt")),
+        ("__init__.py", include_str!("../libs/http/__init__.py")),
+    ]),
 ];
 
 /// The package folder as the disk carries it: each .py stripped
@@ -220,7 +229,7 @@ mod tests {
         let mut libs: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/libs")).unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect();
         libs.sort();
-        assert_eq!(libs, ["deck", "socket", "ssl"], "a package in libs/ that the disk doesn't carry");
+        assert_eq!(libs, ["deck", "http", "json", "socket", "ssl"], "a package in libs/ that the disk doesn't carry");
     }
 
     /// strip: comments, blank lines and all but a docstring's first line

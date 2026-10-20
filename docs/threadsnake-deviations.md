@@ -978,6 +978,31 @@ time). Off unless the machine's modem is on: then `OSError [Errno 19]`.
 Pinned by `tests/threadsnake_socket.rs`, which also runs one program on
 CPython (real sockets) and on the machine against the same echo server.
 
+## json and http (fetch mode)
+
+`json` and `http` are pure-Python packages on the library disk (U9). `http`
+makes each request as one fetch-mode call (`ATDT https://host`), so a
+program runs the same on the desktop (the modem's own client) and on the
+web (the page's `fetch`).
+
+- `json.loads` turns `\uXXXX` escapes (surrogate pairs too) into UTF-8
+  bytes, since strs are bytes here; `json.dumps` writes non-ASCII bytes as
+  they are (CPython escapes them by default). A number with a fraction or
+  an exponent loads as its text, a str (there are no floats). `dumps` takes
+  only the object: no `indent`, `sort_keys` or `separators`.
+- `http` is not `requests` or `urllib`: `get`, `post`, `request`, a
+  `Response` (`status`, `reason`, `headers` with lower-case names,
+  `content`, `text`, `json()`, `ok`, `url`) and a `Session`. `text` is the
+  body's UTF-8 with each non-ASCII character as `?` (the text screen is
+  ASCII); `content` keeps the bytes. Responses are capped at 1 MB.
+- `http.Secret` and `http.Session` have reprs that hide what they hold,
+  and `http.ask(prompt)` reads a line from the keyboard as a `Secret`
+  (there is no `input()`), so an attached agent, which sees every global's
+  repr, never sees a password or a token.
+
+Pinned by `tests/threadsnake_http.rs`, which also runs one `json` program
+on CPython and on the machine.
+
 ## Not pinned by the oracle (the REPL, not the language)
 
 - The REPL continues with `...` after a line ending in `:` (until an
