@@ -67,6 +67,11 @@ pub trait SlotCard {
     fn wants_picture(&self) -> bool { false }
     /// The picture (`slot::pythia::picture`), or "" when super hi-res is off.
     fn screen_picture(&mut self, _text: &str) {}
+    /// Wants the agent's code in flight stopped now, by the ROM's own
+    /// exec timeout (Pythia's run). NOT-FROM-SCHEMATIC: an emulator tap.
+    fn wants_stop(&self) -> bool { false }
+    /// Whether there was code to stop.
+    fn code_stopped(&mut self, _running: bool) {}
     fn drive_busy(&mut self, _on: bool) {}
     /// /RST.
     fn reset(&mut self) {}

@@ -137,6 +137,16 @@ pub trait Env {
     /// A text picture of the super hi-res screen, read fresh
     /// (`picture::text_picture`); "" when it is off or the host can't tell.
     async fn picture(&mut self) -> String { String::new() }
+    /// Propose, and wait for the verdict at most `limit`: None then, and
+    /// the verdict is still owed (`verdict` waits for it). Pythia's run.
+    async fn propose_until(&mut self, a: crate::slot::pythia::Action, _limit: Duration) -> Result<Option<Verdict>, String> {
+        self.propose(a).await.map(Some)
+    }
+    /// The verdict a `propose_until` that gave up still owes (60 s).
+    async fn verdict(&mut self) -> Result<Verdict, String> { Err(NO_VERDICT.into()) }
+    /// Stop the agent's code in flight now, through the ROM's own exec
+    /// timeout (`rom::PY_TICKS`): true if code was running.
+    async fn stop_code(&mut self) -> bool { false }
     async fn sleep(&mut self, d: Duration);
     /// The machine is busy with something no screen shows: a drive motor
     /// runs (a load, a save). A wait never counts as settled while it is.

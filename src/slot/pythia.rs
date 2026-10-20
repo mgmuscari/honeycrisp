@@ -1742,6 +1742,16 @@ impl SlotCard for Pythia {
         self.backend.screen_picture(text);
     }
 
+    /// Only while this card's proposal is in flight in a session that
+    /// posted code (the Palimpsest driver's EXEC or EVAL).
+    fn wants_stop(&self) -> bool {
+        !self.killed && self.code_posted && !self.outstanding.is_empty() && self.backend.wants_stop()
+    }
+
+    fn code_stopped(&mut self, running: bool) {
+        self.backend.code_stopped(running);
+    }
+
     fn video_mode(&mut self, mode: u8) {
         if !self.killed { self.backend.video_mode(mode); }
     }

@@ -149,8 +149,24 @@ pub fn image_128k() -> Result<Vec<u8>, String> {
         .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n"))
 }
 
+/// An agent EXEC's clock (vm.s vm_poll; mailbox #61): `PY_INEXEC` is
+/// nonzero while the agent's code runs, `PY_TICKS` counts its frames,
+/// and at `PY_LIMIT` its TimeoutError is raised (a second later, a hard
+/// stop). Pythia's `run` ends a program early by setting the count to
+/// one short of the limit (System's stop tap): the ROM's own timeout,
+/// sooner, so the EXEC still answers.
+pub const PY_INEXEC: u32 = 0x03_3110;
+pub const PY_TICKS: u32 = 0x03_3120;
+pub const PY_LIMIT: u16 = 1800;
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_exec_clocks_addresses_are_the_roms() {
+        let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
+        assert_eq!((PY_INEXEC, PY_TICKS, PY_LIMIT as u32), (img.symbols["py_inexec"], img.symbols["py_ticks"], img.symbols["PY_LIMIT"]));
+    }
+
     use super::*;
     use crate::iwm::GCR62;
     use crate::machine::Machine;

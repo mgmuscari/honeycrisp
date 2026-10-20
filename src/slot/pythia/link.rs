@@ -117,6 +117,9 @@ struct Shared {
     /// The screen's text picture: asked for, then delivered at a frame wrap.
     want_pic: bool,
     picture: String,
+    /// A stop of the agent's code (run): asked for, then whether code ran.
+    want_stop: bool,
+    stopped: bool,
     /// What the user typed into the running session, not yet read (P7).
     said: VecDeque<String>,
     /// The user's take-over (P7 (3)): asked for, and the machine holding.
@@ -218,6 +221,14 @@ impl Backend for LinkBackend {
 
     fn screen_picture(&mut self, text: &str) {
         self.0.with(|s| { s.picture = text.to_string(); s.want_pic = false; });
+    }
+
+    fn wants_stop(&self) -> bool {
+        self.0.with(|s| s.want_stop)
+    }
+
+    fn code_stopped(&mut self, running: bool) {
+        self.0.with(|s| { s.stopped = running; s.want_stop = false; });
     }
 
     fn pause(&mut self, p: Option<&Pause>) {
@@ -483,6 +494,34 @@ impl Env for WebEnv {
     async fn propose(&mut self, a: super::Action) -> Result<Verdict, String> {
         if self.cancelled() { return Err("cancelled".into()); }
         self.emit(Event::Propose(a));
+        self.verdict().await
+    }
+
+    async fn propose_until(&mut self, a: super::Action, limit: Duration) -> Result<Option<Verdict>, String> {
+        if self.cancelled() { return Err("cancelled".into()); }
+        self.emit(Event::Propose(a));
+        let until = self.frames() + (limit.as_millis() as u64 * FPS).div_ceil(1000);
+        loop {
+            if let Some(v) = self.link.with(|s| s.results.pop_front()) {
+                if self.late > 0 { self.late -= 1; continue; }
+                return Ok(Some(v));
+            }
+            if self.cancelled() { return Err("cancelled".into()); }
+            if self.frames() >= until { return Ok(None); }
+            next_poll().await;
+        }
+    }
+
+    async fn stop_code(&mut self) -> bool {
+        self.link.with(|s| { s.want_stop = true; s.stopped = false; });
+        let until = self.frames() + FRAME_FRAMES;
+        while self.link.with(|s| s.want_stop) && !self.cancelled() && self.frames() < until {
+            next_poll().await;
+        }
+        self.link.with(|s| { let asked = std::mem::take(&mut s.want_stop); !asked && s.stopped })
+    }
+
+    async fn verdict(&mut self) -> Result<Verdict, String> {
         let until = self.frames() + VERDICT_FRAMES;
         loop {
             if let Some(v) = self.link.with(|s| s.results.pop_front()) {
@@ -1101,6 +1140,46 @@ in <module>, line 5"), "{p}");
         let calls: Vec<u64> = d.take_lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
             .filter(|l| l["type"] == "call").map(|l| l["step"].as_u64().unwrap()).collect();
         assert_eq!(calls, [1, 2, 2], "{calls:?}");
+    }
+
+    #[test]
+    fn run_stops_a_program_that_loops_forever_at_its_seconds_and_the_session_goes_on() {
+        // Maddy's run (2026-10-20): MINES.main() (deck.run()) held the
+        // machine until the 60 s no-answer. run lets it go N seconds, then
+        // stops it through the ROM's own exec timeout, sooner; the screen
+        // at that moment comes with the next turn.
+        let (mut m, mut d, mut w) = palimpsest("run the game");
+        let spin = strings(&["import iigs", "def spin():", "    iigs.shr(320)", "    iigs.fill(0, 0, 159, 199, 15)", "    n = 0", "    while True:", "        n += 1"]);
+        let stubborn = strings(&["def stubborn():", "    try:", "        while True:", "            pass", "    except TimeoutError:", "        print('caught')",
+            "    while True:", "        pass"]);
+        let mut page = Page::new(&[
+            act("exec", &spin),
+            act("run", &strings(&["spin()", "2"])),
+            act("exec", &stubborn),
+            act("run", &strings(&["stubborn()", "1"])),
+            act("run", &strings(&["print(6 * 7)"])),
+            reply("eval", &["1 + 1"]),
+            reply("done", &["It ran."]),
+        ]);
+        let mut frames = vec![];
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, d| { frames.push((d.link.with(|s| s.next_call), d.link.with(|s| s.frames))); false });
+        assert_eq!(end, Some(SessionEnd::Done("It ran.".into())));
+        // How long each call's step took, in frames: call k's posting to call k+1's.
+        let at = |k: u64| frames.iter().find(|f| f.0 == k).unwrap().1;
+        let spun = at(3) - at(2);
+        assert!((120..400).contains(&spun), "run spin() 2 s took {spun} frames, not the exec's 1,800");
+        let t = turn(&page, 2);
+        assert!(t.contains("run spin(): still running at 2 s, so it was stopped there (a TimeoutError in its code;"), "{t}");
+        assert!(t.contains("in spin, line 6") || t.contains("in spin, line 7"), "where it was: {t}");
+        assert!(t.contains("At 2 s into your run, before it was stopped:\nPICTURE (") && t.contains("|FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF0000"), "the screen then: {t}");
+        assert!(page.asked[2]["messages"][1]["content"][1]["type"] == "image_url", "and its screenshot");
+        let caught = at(5) - at(4);
+        assert!((60..300).contains(&caught), "a caught stop ends a second later: {caught} frames");
+        let t = turn(&page, 4);
+        assert!(t.contains("run stubborn(): still running at 1 s, so it was stopped there") && t.contains("printed \"caught\\x0A\""), "{t}");
+        let t = turn(&page, 5);
+        assert!(t.contains("run print(6 * 7): it ended within 5 s: printed \"42\\x0A\""), "{t}");
+        assert!(turn(&page, 6).contains("eval 1 + 1: = 2"), "the session goes on: {}", turn(&page, 6));
     }
 
     #[test]

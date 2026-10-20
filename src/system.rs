@@ -337,6 +337,19 @@ impl System {
                     if card.wants_picture() { card.screen_picture(&text); }
                 }
             }
+            // Stop tap (Pythia's run): the agent's EXEC, if its code runs,
+            // gets the ROM's own timeout at its next frame (rom::PY_TICKS).
+            if self.slots.iter().flatten().any(|c| c.wants_stop()) {
+                let word = |m: &Vec<u8>, a: u32| m.get(a as usize..a as usize + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                let running = word(&self.mem.fast, crate::rom::PY_INEXEC) != 0;
+                if running {
+                    let t = crate::rom::PY_TICKS as usize;
+                    self.mem.fast[t..t + 2].copy_from_slice(&(crate::rom::PY_LIMIT - 1).to_le_bytes());
+                }
+                for card in self.slots.iter_mut().flatten() {
+                    if card.wants_stop() { card.code_stopped(running); }
+                }
+            }
 
         }
         // Scanline interrupt fires as the VGC starts a line whose SCB has bit 6.

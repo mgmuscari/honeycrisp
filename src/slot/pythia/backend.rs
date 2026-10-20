@@ -60,6 +60,10 @@ pub trait Backend: Send {
     /// `screen_picture` ("" when super hi-res is off).
     fn wants_picture(&self) -> bool { false }
     fn screen_picture(&mut self, _text: &str) {}
+    /// Wants the agent's code in flight stopped (`run`), answered with
+    /// `code_stopped`: whether code was running.
+    fn wants_stop(&self) -> bool { false }
+    fn code_stopped(&mut self, _running: bool) {}
     fn drive_busy(&mut self, _on: bool) {}
     /// The guest's pause, each time it changes (its PAUSED notes, a reset,
     /// a KILL): the one truth of whether one is open (mailbox #15).
