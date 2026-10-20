@@ -224,48 +224,54 @@ def _quote(s):
     return '"' + s + '"'
 
 
-def _dump(o, out):
+def _key(k):
+    if isinstance(k, str):
+        return _quote(k)
+    if k is True:
+        return '"true"'
+    if k is False:
+        return '"false"'
+    if k is None:
+        return '"null"'
+    if isinstance(k, int):
+        return '"' + str(k) + '"'
+    raise TypeError('keys must be str, int, bool or None, not ' + type(k).__name__)
+
+
+def _dump(o):
+    # Each container joins its own items once, so no list is much longer
+    # than its container and one big str is made, not three. The collector
+    # doesn't move objects: after churn, a long list or str wants one free
+    # piece that size (deviations, "Memory is the IIgs's").
     if o is None:
-        out.append('null')
-    elif o is True:
-        out.append('true')
-    elif o is False:
-        out.append('false')
-    elif isinstance(o, int):
-        out.append(str(o))
-    elif isinstance(o, str):
-        out.append(_quote(o))
-    elif isinstance(o, (list, tuple)):
-        out.append('[')
-        first = True
+        return 'null'
+    if o is True:
+        return 'true'
+    if o is False:
+        return 'false'
+    if isinstance(o, int):
+        return str(o)
+    if isinstance(o, str):
+        return _quote(o)
+    if isinstance(o, (list, tuple)):
+        parts = ['[']
         for v in o:
-            if not first:
-                out.append(', ')
-            first = False
-            _dump(v, out)
-        out.append(']')
-    elif isinstance(o, dict):
-        out.append('{')
-        first = True
+            if len(parts) > 1:
+                parts.append(', ')
+            parts.append(_dump(v))
+        parts.append(']')
+        return ''.join(parts)
+    if isinstance(o, dict):
+        parts = ['{']
         for k in o:
-            if not first:
-                out.append(', ')
-            first = False
-            if isinstance(k, str):
-                out.append(_quote(k))
-            elif k is True or k is False or k is None or isinstance(k, int):
-                out.append('"' + ('true' if k is True else 'false' if k is False else 'null' if k is None else str(k)) + '"')
-            else:
-                raise TypeError('keys must be str, int, bool or None, not ' + type(k).__name__)
-            out.append(': ')
-            _dump(o[k], out)
-        out.append('}')
-    else:
-        raise TypeError('Object of type ' + type(o).__name__ + ' is not JSON serializable')
+            if len(parts) > 1:
+                parts.append(', ')
+            parts.append(_key(k) + ': ' + _dump(o[k]))
+        parts.append('}')
+        return ''.join(parts)
+    raise TypeError('Object of type ' + type(o).__name__ + ' is not JSON serializable')
 
 
 def dumps(obj):
     """obj as JSON text (CPython's default separators)."""
-    out = []
-    _dump(obj, out)
-    return ''.join(out)
+    return _dump(obj)

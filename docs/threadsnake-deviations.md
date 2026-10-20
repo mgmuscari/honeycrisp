@@ -49,6 +49,16 @@ Each object is under 64 KB (one bank), so:
   f-string's or `.format`'s field that wide).
 One more item or character than that is `MemoryError`; CPython goes on.
 
+The collector marks and sweeps but never moves an object, so free space
+can end up in pieces. A list, dict or str needs one free piece its size,
+and growing one past tens of KB after a lot of churn (many small objects
+made and dropped) can raise `MemoryError` with hundreds of KB free in
+smaller pieces. How soon depends on the heap's history. Build big
+objects first, or keep containers small: `json` and `http` join each
+container's items on their own rather than in one long list. Pinned by
+`tests/threadsnake/heap_fragment_dev.py` (a list grown to ~6,000 items
+after churn).
+
 Pinned by `tests/threadsnake/memory.py`, `tests/threadsnake/strmax.py`,
 `tests/threadsnake/list_16383.py`, `tests/threadsnake/dict_5461.py`,
 `tests/threadsnake/repr_over_64k.py`, `tests/threadsnake/str_over_64k.py` and

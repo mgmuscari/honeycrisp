@@ -264,3 +264,28 @@ Latest posts:
     assert_eq!(seen.lock().unwrap().len(), 2);
     for line in out.text.lines() { assert!(line.len() <= 39, "a 40-column line wraps: {line:?}"); }
 }
+
+/// A str as a Threadsnake literal, byte for byte (\xNN for the rest).
+fn literal(s: &str) -> String {
+    s.bytes().map(|b| if (32..127).contains(&b) && b != b'\\' && b != b'\'' { (b as char).to_string() } else { format!("\\x{b:02x}") }).collect()
+}
+
+/// The lead, after the heap-fragmentation verdict: json.dumps of a real
+/// feed's shape (tests/fixtures/bsky_feed_shape.json: the bsky.app feed's
+/// structure and sizes, 38 KB, every string replaced, escapes and
+/// non-ASCII put back) matches CPython. One flat list of every token ran
+/// past what the heap holds in one piece; each container joins its own.
+#[test]
+fn json_round_trips_a_real_shaped_feed() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bsky_feed_shape.json");
+    let feed = std::fs::read_to_string(path).unwrap();
+    let Ok(py) = std::process::Command::new("python3").arg("-c")
+        .arg("import json,sys; sys.stdout.write(json.dumps(json.loads(open(sys.argv[1], encoding='utf-8').read()), ensure_ascii=False) + chr(10))")
+        .arg(path).output() else { return honeycrisp::machine::gate_missing("python3 (the CPython oracle)") };
+    assert!(py.status.success(), "{}", String::from_utf8_lossy(&py.stderr));
+    let want = String::from_utf8(py.stdout).unwrap();
+    let mut r = machine(Pins::default());
+    r.load_program(&format!("import json\nB = '{}'\nv = json.loads(B)\nB = None\nprint(json.dumps(v))\n", literal(&feed))).unwrap();
+    let got = r.exec("run()", 40_000).unwrap().text;
+    assert!(got == want, "differs from CPython at byte {:?}: {:?}", got.bytes().zip(want.bytes()).position(|(a, b)| a != b), &got[..got.len().min(200)]);
+}
