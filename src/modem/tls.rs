@@ -146,6 +146,11 @@ impl Pins {
         self.add_pem(host, &pem)
     }
 
+    /// A pin is set for `host`.
+    pub fn has(&self, host: &str) -> bool {
+        self.0.read().unwrap().contains_key(&host.to_ascii_lowercase())
+    }
+
     fn get(&self, host: &str) -> Option<Vec<CertificateDer<'static>>> {
         self.0.read().unwrap().get(&host.to_ascii_lowercase()).cloned()
     }
@@ -394,6 +399,10 @@ impl<T: Transport> Transport for Tls<T> {
         self.mode = Mode::Plain;
         self.ready.clear();
         self.inner.close();
+    }
+
+    fn fetch(&mut self, url: &str, req: &super::https::Request) -> bool {
+        matches!(self.mode, Mode::Plain) && self.inner.fetch(url, req)
     }
 
     fn start_tls(&mut self, host: &str, verify: bool) -> bool {

@@ -269,7 +269,7 @@ impl Emulator {
     /// port, url}; "" when there's none.
     pub fn modem_dial(&mut self) -> String {
         let Some((id, t)) = self.modem.as_ref().and_then(|h| h.take_dial()) else { return String::new() };
-        let scheme = match t.scheme { honeycrisp::modem::Scheme::Tcp => "tcp", honeycrisp::modem::Scheme::Tls => "tls", honeycrisp::modem::Scheme::Ws => "ws" };
+        let scheme = match t.scheme { honeycrisp::modem::Scheme::Tcp => "tcp", honeycrisp::modem::Scheme::Tls => "tls", honeycrisp::modem::Scheme::Ws => "ws", honeycrisp::modem::Scheme::Https => "https" };
         serde_json::json!({"id": id, "scheme": scheme, "host": t.host, "port": t.port, "url": t.url}).to_string()
     }
 

@@ -311,7 +311,9 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         eprintln!("modem: on the modem port, dial-out only; it can reach this computer, the LAN and the tailnet{}", if denied == 0 { String::new() } else { format!(" (less {denied} deny entries)") });
         let tcp = honeycrisp::modem::tcp::Tcp::new(args.modem_deny.clone());
         let tls = honeycrisp::modem::tls::Tls::new(tcp, honeycrisp::modem::tls::Trust::new(args.modem_pins.clone()));
-        m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(tls)));
+        // https:// is fetch mode, its client the core's own (U9).
+        let https = honeycrisp::modem::https::Https::new(tls, None);
+        m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(https)));
     }
     if args.pythia && args.agent.is_none() && !args.agent_debug {
         m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));

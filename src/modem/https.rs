@@ -238,6 +238,221 @@ pub fn forbidden(name: &str) -> bool {
     NAMES.contains(&n.as_str()) || n.starts_with("proxy-") || n.starts_with("sec-")
 }
 
+// ---- the mode: a transport adapter -------------------------------------
+
+use std::collections::VecDeque;
+
+use super::tls::Pins;
+use super::{Event, Failure, Scheme, Target, Transport};
+
+/// The most redirects the desktop's client follows (as browsers, about).
+pub const MAX_REDIRECTS: u8 = 5;
+
+/// The honest reason when the page's fetch fails (mailbox #L10): the browser
+/// gives the same error for all of these and won't say which.
+pub const FETCH_REFUSED: &str = "the browser refused or couldn't reach it (CORS, network or certificate; it doesn't say which)";
+
+enum Mode {
+    /// Not fetch mode: bytes pass to the inner transport.
+    Pass,
+    /// Collecting the guest's request for `host:port`.
+    Collect { host: String, port: u16, buf: Vec<u8> },
+    /// The page is fetching it (web).
+    Fetching { host: String, req: Request },
+    /// The core's client, on hop `hops`: dialled (`up` once connected),
+    /// collecting the raw response.
+    Native { host: String, port: u16, req: Request, hops: u8, up: bool, resp: Vec<u8>, moved: Option<String>, asked: String },
+    /// Done: the response is with the guest, the call ends.
+    Done,
+}
+
+/// Fetch mode over any transport (the modem's outermost): `Https<Tls<Tcp>>`
+/// on the desktop, `Https<Tls<Pipe>>` on the web. Every scheme but https://
+/// passes straight through.
+pub struct Https<T: Transport> {
+    inner: T,
+    mode: Mode,
+    ready: VecDeque<Event>,
+    /// The web's pins: a pinned host refuses https:// (the browser's fetch
+    /// uses its own roots, so a pin can't apply; mailbox #L10).
+    web_pins: Option<Pins>,
+}
+
+impl<T: Transport> Https<T> {
+    /// `web_pins`: Some on the web (the page's pins, refused for https://),
+    /// None on the desktop (the TLS beneath applies them).
+    pub fn new(inner: T, web_pins: Option<Pins>) -> Self {
+        Https { inner, mode: Mode::Pass, ready: VecDeque::new(), web_pins }
+    }
+
+    fn fail(&mut self, why: String) {
+        self.inner.close();
+        self.mode = Mode::Done;
+        self.ready.push_back(Event::Failed(Failure::Failed(why)));
+    }
+
+    /// The request is all in: filter it, log it, run it.
+    fn start(&mut self, host: String, port: u16, req: Request) {
+        let (req, dropped) = filter(req);
+        if !dropped.is_empty() {
+            self.ready.push_back(Event::Note(format!("https://{host}: dropped headers a page may not set: {}", dropped.join(", "))));
+        }
+        let url = if port == 443 { format!("https://{host}{}", req.target) } else { format!("https://{host}:{port}{}", req.target) };
+        if let Some(pins) = &self.web_pins {
+            if pins.has(&host) {
+                return self.fail(format!("{host} is pinned: use tls:// through the relay (the browser's fetch can't use a pin)"));
+            }
+        }
+        if self.inner.fetch(&url, &req) {
+            self.mode = Mode::Fetching { host, req };
+            return;
+        }
+        let asked = format!("{} {}", req.method, req.path());
+        self.dial_hop(host, port, req, 0, None, asked);
+    }
+
+    fn dial_hop(&mut self, host: String, port: u16, req: Request, hops: u8, moved: Option<String>, asked: String) {
+        self.inner.dial(&Target { scheme: Scheme::Tls, host: host.clone(), port, url: String::new(), verify: true });
+        self.mode = Mode::Native { host, port, req, hops, up: false, resp: Vec::new(), moved, asked };
+    }
+
+    /// The response is in: summarize it (what the guest asked, the status,
+    /// where it ended), hand it over, end the call.
+    fn done(&mut self, asked: &str, r: Response, final_url: Option<String>) {
+        let via = final_url.as_deref().map_or(String::new(), |u| format!(" (redirected to {u})"));
+        self.ready.push_back(Event::Http(format!("{asked} -> {}{via}", r.status)));
+        self.ready.push_back(Event::Data(synthesize(&r, final_url.as_deref())));
+        self.ready.push_back(Event::Closed);
+        self.inner.close();
+        self.mode = Mode::Done;
+    }
+
+    /// The desktop client's response so far (`closed`: the server's done).
+    fn native_progress(&mut self, closed: bool) {
+        let Mode::Native { host, port, req, hops, resp, moved, asked, .. } = &self.mode else { return };
+        let r = match parse_response(resp, closed) {
+            Parsed::More => return,
+            Parsed::Bad(why) => return self.fail(format!("https://{host}: {why}")),
+            Parsed::Done(r) => r,
+        };
+        let (host, port, req, hops, moved, asked) = (host.clone(), *port, req.clone(), *hops, moved.clone(), asked.clone());
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone()) {
+                if hops >= MAX_REDIRECTS { return self.fail(format!("https://{host}: more than {MAX_REDIRECTS} redirects")); }
+                let Some((nh, np, nt)) = resolve(&host, port, &loc) else {
+                    return self.fail(format!("https://{host}: a redirect to {loc}, not an https:// URL"));
+                };
+                self.inner.close();
+                let mut next = req;
+                next.target = nt.clone();
+                // 303, and 301/302 after a POST, become a GET (as browsers do).
+                if r.status == 303 || (matches!(r.status, 301 | 302) && next.method == "POST") {
+                    next.method = "GET".into();
+                    next.body.clear();
+                }
+                let url = if np == 443 { format!("https://{nh}{nt}") } else { format!("https://{nh}:{np}{nt}") };
+                self.ready.push_back(Event::Note(format!("https://{host}: {} redirect to {url}", r.status)));
+                // The next hop's TCP checks the policy on its own resolved address.
+                return self.dial_hop(nh, np, next, hops + 1, Some(url), asked);
+            }
+        }
+        let _ = req;
+        self.done(&asked, r, moved);
+    }
+}
+
+/// A redirect's Location against `host:port`: (host, port, path), https only.
+fn resolve(host: &str, port: u16, loc: &str) -> Option<(String, u16, String)> {
+    if let Some(rest) = loc.strip_prefix("https://") {
+        let (auth, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+        let t = Target::parse(auth)?;
+        let port = if auth.contains(':') { t.port } else { 443 };
+        return Some((t.host, port, path.to_string()));
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") { return Some((host.to_string(), port, loc.to_string())); }
+    None
+}
+
+impl<T: Transport> Transport for Https<T> {
+    fn dial(&mut self, target: &Target) {
+        self.ready.clear();
+        if target.scheme == Scheme::Https {
+            // CONNECT now: the guest writes its request, then the call is made.
+            self.mode = Mode::Collect { host: target.host.clone(), port: target.port, buf: Vec::new() };
+            self.ready.push_back(Event::Connected(None));
+        } else {
+            self.mode = Mode::Pass;
+            self.inner.dial(target);
+        }
+    }
+
+    fn send(&mut self, b: &[u8]) {
+        match &mut self.mode {
+            Mode::Pass => self.inner.send(b),
+            Mode::Collect { host, port, buf } => {
+                buf.extend_from_slice(b);
+                match parse_request(buf) {
+                    Parsed::More => {}
+                    Parsed::Bad(why) => { let h = host.clone(); self.fail(format!("https://{h}: {why}")); }
+                    Parsed::Done(req) => { let (h, p) = (host.clone(), *port); self.start(h, p, req); }
+                }
+            }
+            // One request a call: more from the guest goes nowhere.
+            _ => {}
+        }
+    }
+
+    fn poll(&mut self) -> Option<Event> {
+        if let Some(e) = self.ready.pop_front() { return Some(e); }
+        while let Some(e) = self.inner.poll() {
+            match (&mut self.mode, e) {
+                (Mode::Pass, e) => self.ready.push_back(e),
+                (Mode::Fetching { host, req }, Event::Fetched(r, final_url)) => {
+                    let (h, asked) = (host.clone(), format!("{} {}", req.method, req.path()));
+                    if r.body.len() > MAX_RESPONSE_BODY { self.fail(format!("https://{h}: {}", too_big())); } else { self.done(&asked, r, final_url); }
+                }
+                (Mode::Fetching { host, .. }, Event::Failed(f)) => {
+                    let h = host.clone();
+                    let why = match f { Failure::Refused => "refused".to_string(), Failure::Failed(w) => w };
+                    self.fail(format!("https://{h}: {why}"));
+                }
+                (Mode::Native { up, .. }, Event::Connected(addr)) => {
+                    *up = true;
+                    let Mode::Native { host, port, req, .. } = &self.mode else { unreachable!() };
+                    let w = wire(req, host, *port);
+                    if let Some(a) = addr { self.ready.push_back(Event::Note(format!("https://{host}: connected to {a}"))); }
+                    self.inner.send(&w);
+                }
+                (Mode::Native { .. }, Event::Trusted(b)) => self.ready.push_back(Event::Trusted(b)),
+                (Mode::Native { resp, .. }, Event::Data(d)) => {
+                    resp.extend_from_slice(&d);
+                    self.native_progress(false);
+                }
+                (Mode::Native { .. }, Event::Closed) => self.native_progress(true),
+                (Mode::Native { host, .. }, Event::Failed(f)) => {
+                    let h = host.clone();
+                    let why = match f { Failure::Refused => "refused".to_string(), Failure::Failed(w) => w };
+                    self.fail(format!("https://{h}: {why}"));
+                }
+                (_, Event::Note(n)) => self.ready.push_back(Event::Note(n)),
+                _ => {}
+            }
+            if !self.ready.is_empty() { break; }
+        }
+        self.ready.pop_front()
+    }
+
+    fn close(&mut self) {
+        self.mode = Mode::Pass;
+        self.ready.clear();
+        self.inner.close();
+    }
+
+    fn start_tls(&mut self, host: &str, verify: bool) -> bool {
+        matches!(self.mode, Mode::Pass) && self.inner.start_tls(host, verify)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +540,172 @@ mod tests {
         for h in ["Authorization", "Content-Type", "Accept", "User-Agent", "atproto-accept-labelers"] {
             assert!(!forbidden(h), "{h}");
         }
+    }
+
+    // ---- the mode on the desktop: localhost HTTPS servers ----------------
+
+    use super::super::policy::Policy;
+    use super::super::tcp::Tcp;
+    use super::super::tls::{Tls, Trust};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// A localhost HTTPS server for `localhost` (a throwaway certificate,
+    /// pinned by the caller): each connection's request is recorded and
+    /// `answer` writes the reply.
+    fn server(answer: fn(&str, u16) -> Vec<u8>) -> (u16, rustls::pki_types::CertificateDer<'static>, Arc<Mutex<Vec<String>>>) {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = ck.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+        let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(super::super::tls::provider()).with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth().with_single_cert(vec![cert.clone()], key).unwrap());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(c) = c else { break };
+                let (cfg, seen) = (cfg.clone(), s2.clone());
+                std::thread::spawn(move || {
+                    let mut t = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg).unwrap(), c);
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match t.read(&mut b) { Ok(0) | Err(_) => return, Ok(n) => req.extend_from_slice(&b[..n]) }
+                    }
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    seen.lock().unwrap().push(text.clone());
+                    let _ = t.write_all(&answer(&text, port));
+                    let _ = t.flush();
+                    // keep-alive, as servers do: the client must end on the length
+                    std::thread::sleep(Duration::from_millis(300));
+                });
+            }
+        });
+        (port, cert, seen)
+    }
+
+    fn pins(cert: &rustls::pki_types::CertificateDer<'static>) -> Pins {
+        let mut p = Pins::default();
+        p.add("localhost", cert.clone());
+        p
+    }
+
+    /// Run one fetch-mode call through `t` with the guest's `request`: what
+    /// came back, in order, until the call ended.
+    fn call(t: &mut impl Transport, port: u16, request: &[u8]) -> Vec<Event> {
+        t.dial(&Target { scheme: Scheme::Https, host: "localhost".into(), port, url: String::new(), verify: true });
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut sent = false;
+        while Instant::now() < end {
+            match t.poll() {
+                Some(Event::Connected(None)) if !sent => { t.send(request); sent = true; got.push(Event::Connected(None)); }
+                Some(e) => {
+                    let last = matches!(e, Event::Closed | Event::Failed(_));
+                    got.push(e);
+                    if last { return got; }
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        panic!("never ended: {got:?}");
+    }
+
+    fn body_of(got: &[Event]) -> String {
+        got.iter().filter_map(|e| if let Event::Data(d) = e { Some(String::from_utf8_lossy(d).into_owned()) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_desktops_client_normalizes_a_chunked_answer() {
+        let (port, cert, seen) = server(|_, _| b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\": 1\r\n1\r\n}\r\n0\r\n\r\n".to_vec());
+        let mut t = Https::new(Tls::new(Tcp::new(Policy::default()), Trust::new(pins(&cert))), None);
+        let got = call(&mut t, port, b"GET /xrpc/x?actor=me HTTP/1.1\r\nHost: spoof\r\nCookie: session=1\r\nAccept: application/json\r\n\r\n");
+        assert_eq!(body_of(&got), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"a\": 1}");
+        assert!(matches!(got.last(), Some(Event::Closed)), "then the call ends (the server kept it open)");
+        assert!(got.contains(&Event::Http("GET /xrpc/x -> 200".into())), "{got:?}");
+        assert!(got.iter().any(|e| matches!(e, Event::Note(n) if n.contains("dropped headers") && n.contains("Host, Cookie"))), "{got:?}");
+        assert!(got.contains(&Event::Trusted(super::super::TrustBasis::Pin)));
+        let req = seen.lock().unwrap()[0].clone();
+        assert_eq!(req, format!("GET /xrpc/x?actor=me HTTP/1.1\r\nHost: localhost:{port}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"));
+    }
+
+    #[test]
+    fn redirects_are_followed_and_said() {
+        let (port, cert, seen) = server(|req, port| {
+            if req.starts_with("POST /old") { format!("HTTP/1.1 303 See Other\r\nLocation: https://localhost:{port}/new\r\nContent-Length: 0\r\n\r\n").into_bytes() }
+            else { b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec() }
+        });
+        let mut t = Https::new(Tls::new(Tcp::new(Policy::default()), Trust::new(pins(&cert))), None);
+        let got = call(&mut t, port, b"POST /old HTTP/1.1\r\nContent-Length: 1\r\n\r\nx");
+        let body = body_of(&got);
+        assert!(body.contains(&format!("X-Honeycrisp-Final-URL: https://localhost:{port}/new\r\n")) && body.ends_with("\r\n\r\nok"), "{body}");
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].starts_with("GET /new HTTP/1.1"), "303: a GET, no body: {}", seen[1]);
+        assert!(got.contains(&Event::Http(format!("POST /old -> 200 (redirected to https://localhost:{port}/new)"))), "{got:?}");
+    }
+
+    #[test]
+    fn a_redirect_hop_meets_the_deny_list() {
+        let (target, cert2, _) = server(|_, _| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno".to_vec());
+        let (port, cert, _) = server(|_, _| b"HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n".to_vec());
+        let _ = (target, cert2);
+        // Denied: the port the redirect goes on to (the same host here; a hop's dial checks).
+        let deny = Policy::parse(&format!("127.0.0.1:{port}, [::1]:{port}")).unwrap();
+        let mut t = Https::new(Tls::new(Tcp::new(deny), Trust::new(pins(&cert))), None);
+        let got = call(&mut t, port, b"GET / HTTP/1.1\r\n\r\n");
+        match got.last() { Some(Event::Failed(Failure::Failed(w))) => assert!(w.contains("deny list"), "{w}"), e => panic!("{e:?}") }
+    }
+
+    #[test]
+    fn a_bad_request_and_a_pinned_host_on_the_web_fail_with_reasons() {
+        let mut t = Https::new(super::super::Loopback::default(), None);
+        let got = call(&mut t, 443, b"BREW /pot HTCPCP/1.0\r\n\r\n");
+        assert!(matches!(got.last(), Some(Event::Failed(Failure::Failed(w))) if w.contains("request line")), "{got:?}");
+        let mut p = Pins::default();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        p.add("localhost", ck.cert.der().clone());
+        let mut t = Https::new(super::super::Loopback::default(), Some(p));
+        let got = call(&mut t, 443, b"GET / HTTP/1.1\r\n\r\n");
+        assert!(matches!(got.last(), Some(Event::Failed(Failure::Failed(w))) if w.contains("pinned: use tls://") || w.contains("is pinned")), "{got:?}");
+    }
+
+    /// The whole desktop path: AT commands on the SCC, the modem, fetch
+    /// mode, the native client, a localhost HTTPS server; and ATI after a
+    /// failure.
+    #[test]
+    fn the_modem_does_fetch_mode_end_to_end() {
+        use super::super::Modem;
+        use crate::scc::Scc;
+        let (port, cert, _) = server(|_, _| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec());
+        let mut m = Modem::new(Box::new(Https::new(Tls::new(Tcp::new(Policy::default()), Trust::new(pins(&cert))), None)));
+        let mut scc = Scc::new();
+        let (mut now, mut got) = (0u64, Vec::<u8>::new());
+        let mut say = |m: &mut Modem, scc: &mut Scc, got: &mut Vec<u8>, typed: &[u8], want: &str| {
+            let from = got.len();
+            scc.a.tx.extend_from_slice(typed);
+            let end = Instant::now() + Duration::from_secs(5);
+            while !String::from_utf8_lossy(&got[from..]).contains(want) {
+                assert!(Instant::now() < end, "never {want:?}: {:?}", String::from_utf8_lossy(got));
+                now += crate::timing::TICKS_LINE * 20;
+                m.step(&mut scc.a, now);
+                while let Some(b) = scc.a.rx.pop_front() { got.push(b); }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        };
+        say(&mut m, &mut scc, &mut got, b"ATE0\r", "OK");
+        say(&mut m, &mut scc, &mut got, format!("ATDT https://localhost:{port}\r").as_bytes(), "CONNECT");
+        say(&mut m, &mut scc, &mut got, b"GET /hi HTTP/1.1\r\n\r\n", "NO CARRIER");
+        let text = String::from_utf8_lossy(&got).into_owned();
+        assert!(text.contains("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello\r\nNO CARRIER"), "{text:?}");
+        assert_eq!(m.log()[0].http.as_deref(), Some("GET /hi -> 200"));
+        assert_eq!(m.log()[0].target, format!("https://localhost:{port}"));
+        say(&mut m, &mut scc, &mut got, format!("ATDT https://localhost:{port}\r").as_bytes(), "CONNECT");
+        say(&mut m, &mut scc, &mut got, b"NOT HTTP\r\n\r\n", "NO CARRIER");
+        say(&mut m, &mut scc, &mut got, b"ATI\r", "OK");
+        assert!(String::from_utf8_lossy(&got).contains("LAST: https://localhost"), "{:?}", String::from_utf8_lossy(&got));
     }
 }

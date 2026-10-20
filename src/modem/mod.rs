@@ -30,6 +30,9 @@ pub enum Scheme {
     Tls,
     /// A WebSocket service (`ATDT wss://…`), dialled as a URL.
     Ws,
+    /// Fetch mode (`ATDT https://host`, U9): one HTTP request and its
+    /// response, the same on both platforms (https.rs).
+    Https,
 }
 
 /// A dialled destination.
@@ -65,7 +68,9 @@ impl Target {
             let (host, port) = split_port(auth, if tls { 443 } else { 80 })?;
             return Some(Target { scheme: Scheme::Ws, host, port, url: s, verify: true });
         }
-        let (scheme, rest, default) = if lower.starts_with("tls://") {
+        let (scheme, rest, default) = if lower.starts_with("https://") {
+            (Scheme::Https, s[8..].trim_end_matches('/'), 443)
+        } else if lower.starts_with("tls://") {
             (Scheme::Tls, &s[6..], 443)
         } else if lower.starts_with("tcp://") {
             (Scheme::Tcp, &s[6..], 23)
@@ -82,6 +87,8 @@ impl Target {
             Scheme::Tcp => format!("{}:{}", self.host, self.port),
             Scheme::Tls => format!("tls://{}:{}{}", self.host, self.port, if self.verify { "" } else { ",0" }),
             Scheme::Ws => self.url.clone(),
+            Scheme::Https if self.port == 443 => format!("https://{}", self.host),
+            Scheme::Https => format!("https://{}:{}", self.host, self.port),
         }
     }
 }
@@ -145,6 +152,13 @@ pub enum Event {
     /// The far end closed (or the connection broke).
     Closed,
     Failed(Failure),
+    /// A line for the host's log (fetch mode's dropped headers, say).
+    Note(String),
+    /// Fetch mode's summary of the call (`GET /path -> 200`), for its log.
+    Http(String),
+    /// The page's fetch is done (web): the response, and the final URL
+    /// when a redirect was followed.
+    Fetched(https::Response, Option<String>),
 }
 
 /// Carries a call's bytes. Nothing here blocks: `dial` starts a call that
@@ -159,6 +173,13 @@ pub trait Transport: Send {
     /// as `Event::Connected` (secured) or `Event::Failed`. False: this
     /// transport can't.
     fn start_tls(&mut self, _host: &str, _verify: bool) -> bool {
+        false
+    }
+    /// Make fetch mode's request with the platform's own HTTP (the page's
+    /// fetch): `url`, the filtered request. It completes as
+    /// `Event::Fetched` or `Event::Failed`. False: this transport can't (the
+    /// desktop: the core's own client does it).
+    fn fetch(&mut self, _url: &str, _req: &https::Request) -> bool {
         false
     }
 }
@@ -206,6 +227,8 @@ pub struct Call {
     pub received: u64,
     /// How it ended: `remote`, `ATH`, `DTR`, `host: KILL`, ...
     pub ended: Option<String>,
+    /// Fetch mode: the request and its status (`GET /path -> 200`).
+    pub http: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -720,7 +743,7 @@ impl Modem {
     fn dial(&mut self, number: &str) -> Result<(), ()> {
         if self.connected { return Err(()); }
         let Some(target) = Target::parse(number) else { return Err(()) };
-        self.log.push(Call { at: self.now, target: target.describe(), addr: None, trust: None, result: String::new(), sent: 0, received: 0, ended: None });
+        self.log.push(Call { at: self.now, target: target.describe(), addr: None, trust: None, result: String::new(), sent: 0, received: 0, ended: None, http: None });
         if target.scheme == Scheme::Tls && !target.verify { self.mark_cert_none(); }
         if let Some(why) = self.refused_by_policy(&target) {
             self.finish_dial(&format!("NO CARRIER: {why}"));
@@ -821,6 +844,24 @@ impl Modem {
             }
             (Event::Closed, _) if self.connected => {
                 self.end_call("remote");
+                self.state = State::Command;
+                self.result(Code::NoCarrier);
+            }
+            (Event::Note(n), _) => self.notes.push(format!("modem: {n}")),
+            (Event::Http(h), _) => {
+                if let Some(call) = self.log.last_mut() {
+                    let note = format!("modem: {}: {h}", call.target);
+                    call.http = Some(h);
+                    self.notes.push(note);
+                }
+            }
+            // A call that fails after CONNECT (fetch mode's: no answer the
+            // modem can give, a refused hop): NO CARRIER, the reason in ATI.
+            (Event::Failed(f), _) if self.connected => {
+                let why = match f { Failure::Refused => "refused".to_string(), Failure::Failed(w) => w };
+                self.reason = Some(why.clone());
+                self.end_call(&format!("failed: {why}"));
+                self.transport.close();
                 self.state = State::Command;
                 self.result(Code::NoCarrier);
             }
