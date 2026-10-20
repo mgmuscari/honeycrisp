@@ -51,6 +51,12 @@ pub enum CodeAct {
     /// Write these definitions, with the module-level constants, to the
     /// disk as NAME.py through the guest's `save` (U0).
     Save(String, Vec<String>),
+    /// A file's lines, numbered: all, or a range (from, to) (`files`).
+    Read(String, (usize, Option<usize>)),
+    /// Replace or make a file with this text, given verbatim (`files`).
+    Write(String, Vec<u8>),
+    /// Change whole lines of a file, each block's old lines found once.
+    Edit(String, Vec<super::files::Change>),
 }
 
 #[derive(Default)]
@@ -305,6 +311,7 @@ impl Profile for Palimpsest {
         p.push_str("- NOTEBOOK:");
         p.push_str(rest);
         if self.vision { p.push_str(LOOK); }
+        p.push_str(FILES);
         p.push_str(SOURCE);
         p.push_str(PAUSES);
         p.push_str(ACTIONS);
@@ -322,7 +329,7 @@ impl Profile for Palimpsest {
     fn schema(&self, cfg: &Config) -> serde_json::Value {
         let mut kinds = vec!["exec", "eval", "state"];
         if self.vision { kinds.push("look"); }
-        kinds.extend(["source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
+        kinds.extend(["read", "write", "edit", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
         serde_json::json!({
@@ -404,6 +411,24 @@ impl Profile for Palimpsest {
                 let name = name.strip_suffix(".py").or_else(|| name.strip_suffix(".PY")).unwrap_or(name).to_string();
                 Step::Act(CodeAct::Save(name, words.map(str::to_string).collect()))
             }
+            k @ ("read" | "write" | "edit") => {
+                let path = lines.first().map(|l| l.trim()).filter(|l| !l.is_empty())
+                    .ok_or_else(|| format!("{k} needs a file's path first (as open() takes it)"))?.to_string();
+                let rest = &lines[1..];
+                match k {
+                    "read" => {
+                        let r = rest.iter().map(|l| l.trim()).find(|l| !l.is_empty());
+                        let range = match r {
+                            None => (1, None),
+                            Some(r) => super::files::parse_range(r)
+                                .ok_or_else(|| format!("read's range {r:?}: give it as \"40-80\", \"40-\" or \"40\""))?,
+                        };
+                        Step::Act(CodeAct::Read(path, range))
+                    }
+                    "write" => Step::Act(CodeAct::Write(path, super::files::text_of(rest))),
+                    _ => Step::Act(CodeAct::Edit(path, super::files::parse_changes(rest)?)),
+                }
+            }
             "frames" => Step::Act(CodeAct::Frames),
             k @ ("exec_in" | "eval_in") => {
                 // The frame first, then the code (design P6, "Inspection").
@@ -447,7 +472,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} source, unsource, save, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state,{} read, write, edit, source, unsource, save, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done",
                 if self.vision { " look," } else { "" })),
         })
     }
@@ -472,6 +497,13 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Unsource(n) if n.is_empty() => "unsource".into(),
             CodeAct::Unsource(n) => format!("unsource {}", n.join(" ")),
             CodeAct::Save(name, n) => format!("save {name} {}", n.join(" ")),
+            CodeAct::Read(p, (from, to)) => match to {
+                Some(t) => format!("read {p} {from}-{t}"),
+                None if *from == 1 => format!("read {p}"),
+                None => format!("read {p} {from}-"),
+            },
+            CodeAct::Write(p, t) => format!("write {p} ({} lines, {} bytes)", t.iter().filter(|&&c| c == b'\n').count(), t.len()),
+            CodeAct::Edit(p, c) => format!("edit {p} ({} block{})", c.len(), if c.len() == 1 { "" } else { "s" }),
         }
     }
 
@@ -569,6 +601,25 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 out
             }
+            CodeAct::Read(path, (from, to)) => match super::files::read(env, &path, &b).await? {
+                Ok(file) => super::files::numbered(&path, &file, from, to, b.printed),
+                Err(e) => format!("read {path}: {e}"),
+            },
+            CodeAct::Write(path, text) => match super::files::write(env, &path, &text, &b).await? {
+                Ok(()) => format!("write {path}: wrote {} lines ({} bytes)", text.iter().filter(|&&c| c == b'\n').count(), text.len()),
+                Err(e) => format!("write {path}: not written: {e}"),
+            },
+            CodeAct::Edit(path, changes) => match super::files::read(env, &path, &b).await? {
+                Err(e) => format!("edit {path}: not changed: {e}"),
+                Ok(file) => match super::files::apply(&file, &changes) {
+                    Err(why) => format!("edit {path}: not changed: {why}"),
+                    Ok((new, said)) => match super::files::write(env, &path, &new, &b).await? {
+                        Ok(()) => format!("edit {path}: {}; it has {} lines now", said.join("; "),
+                            new.split(|&c| c == b'\n').count() - usize::from(new.ends_with(b"\n"))),
+                        Err(e) => format!("edit {path}: not changed: writing it back: {e}"),
+                    },
+                },
+            },
             CodeAct::Eval(e) => match env.propose(Action::Eval { frame: GLOBALS, source: e.clone().into_bytes() }).await? {
                 (0, value, data) => format!("eval {e}: {}", ran(env, value, data, true, &b).await?.text),
                 (v, why, _) => format!("eval {e}: {}", refused(v, why)),
@@ -656,7 +707,7 @@ fn render_cards(cards: &str, chars: usize) -> String {
     out
 }
 
-async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, b: &Budget) -> Result<Ran, String> {
+pub(super) async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, b: &Budget) -> Result<Ran, String> {
     let mut frames = None;
     // (An unwind's run may raise afresh, in a finally: a few rounds.)
     for _ in 0..3 {
@@ -688,8 +739,8 @@ async fn ran<E: Env>(env: &mut E, mut value: u8, mut data: Vec<u8>, eval: bool, 
 
 /// What `ran` found: the outcome's text, whether the code raised, and the
 /// line of the exec's own code the error left it at (when its frames came).
-struct Ran {
-    text: String,
+pub(super) struct Ran {
+    pub(super) text: String,
     raised: bool,
     base_line: Option<u16>,
 }
@@ -913,6 +964,15 @@ An exec or eval has 30 seconds: past that it is stopped with an error line. One 
 /// Offered only with vision (mailbox #64).
 const SCREEN: &str = "- SCREEN: a screenshot, only on the turn after you asked for one with do \"look\".\n";
 const LOOK: &str = "- do \"look\": attach a screenshot to your next turn: for graphics, which STATE can't show.\n";
+
+/// File tools (Maddy's minesweeper run, 2026-10-20): text never goes
+/// through Python quoting.
+const FILES: &str = "- do \"read\": input is a path (as open() takes it), then a range if you like (\"40-80\"): \
+its lines, numbered.\n\
+- do \"write\": input is a path, then the file's lines, verbatim (no Python quoting): it makes or replaces the file.\n\
+- do \"edit\": input is a path, then \"<<<\", lines exactly as in the file, \"===\", their replacement, \">>>\" \
+(more blocks may follow). Each block's old lines must be in the file once, else nothing changes and you're told \
+why. Keep a program in a file this way, not in Python strings.\n";
 
 /// Source memory (Maddy, 2026-10-18).
 const SOURCE: &str = "- do \"source\": input is names of your own top-level defs and classes (YOUR DEFINITIONS, \
@@ -1687,9 +1747,42 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "read", "write", "edit", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
+    }
+
+    #[test]
+    fn the_file_tools_take_their_text_verbatim() {
+        // Maddy's minesweeper run (2026-10-20): six steps died on quoting
+        // a program's lines inside Python strings. write's lines are the
+        // file's, as given; edit's blocks are lines too.
+        let p = Palimpsest::new(true);
+        let cfg = Config::default();
+        let w = p.parse(&reply("write", &["/W/M.py", "s = 'it\\'s'", "    print(\"x\")", ""]), &cfg);
+        assert_eq!(w, Ok(Step::Act(CodeAct::Write("/W/M.py".into(), b"s = 'it\\'s'\n    print(\"x\")\n\n".to_vec()))));
+        assert_eq!(p.parse(&reply("read", &["/W/M.py"]), &cfg), Ok(Step::Act(CodeAct::Read("/W/M.py".into(), (1, None)))));
+        assert_eq!(p.parse(&reply("read", &["/W/M.py", "40-80"]), &cfg), Ok(Step::Act(CodeAct::Read("/W/M.py".into(), (40, Some(80))))));
+        assert!(p.parse(&reply("read", &["/W/M.py", "lots"]), &cfg).unwrap_err().contains("\"40-80\""));
+        assert!(p.parse(&reply("read", &[]), &cfg).unwrap_err().contains("path first"));
+        let e = p.parse(&reply("edit", &["/W/M.py", "<<<", "a = 1", "===", "a = 2", ">>>"]), &cfg);
+        assert_eq!(e, Ok(Step::Act(CodeAct::Edit("/W/M.py".into(), vec![super::super::files::Change { old: vec!["a = 1".into()], new: vec!["a = 2".into()] }]))));
+        assert!(p.parse(&reply("edit", &["/W/M.py", "a = 1"]), &cfg).unwrap_err().starts_with("edit's input is"));
+        let sys = p.system_prompt(&cfg);
+        for a in ["do \"read\"", "do \"write\"", "do \"edit\"", "verbatim (no Python quoting)"] { assert!(sys.contains(a), "{a}: {sys}"); }
+        assert_eq!(p.describe(&CodeAct::Write("/W/M.py".into(), b"a\nb\n".to_vec())), "write /W/M.py (2 lines, 4 bytes)");
+    }
+
+    #[test]
+    fn the_system_prompt_fits_its_share_of_the_frame() {
+        // budget.rs FRAME (20,000) is the system prompt, the schema, STATE
+        // (a card frame, 2,034 bytes before quoting) and DISKS: the prompt
+        // and schema, with every option on, leave 4,000 of it for those.
+        let p = Palimpsest::new(true);
+        let cfg = Config { revise: true, conversation: true, ..Config::default() };
+        let n = p.system_prompt(&cfg).len() + p.schema(&cfg).to_string().len();
+        eprintln!("the system prompt and schema: {n} bytes");
+        assert!(n <= crate::slot::pythia::budget::FRAME - 4_000, "{n} bytes");
     }
 
     // ---- P6: exceptions to the agent -----------------------------------

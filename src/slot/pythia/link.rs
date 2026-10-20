@@ -964,4 +964,133 @@ in <module>, line 5"), "{p}");
         }
         assert_eq!(polls, 30, "half a second is 30 frames");
     }
+
+    /// What call `i`'s turn showed the model (its user message's text).
+    fn turn(page: &Page, i: usize) -> String {
+        let c = &page.asked[i]["messages"][1]["content"];
+        c.as_str().map(str::to_string).unwrap_or_else(|| c[0]["text"].as_str().unwrap().to_string())
+    }
+
+    /// A blank 800K disk named W in 3.5" drive 1: '/' is its root.
+    fn with_blank_disk(m: &mut Iigs) {
+        let img = crate::prodos::build_at(&[], "W", crate::prodos::BLOCKS_800K, [0; 4]).unwrap();
+        m.insert_disk(0, &img, "w.po").unwrap();
+    }
+
+    /// The same checksum on the host and in Threadsnake (no floats there).
+    fn sum(b: &[u8]) -> u64 {
+        b.iter().enumerate().map(|(i, &c)| c as u64 * (i as u64 % 251 + 1)).sum::<u64>() % 1_000_003
+    }
+    const SUM: &str = "sum(ord(c) * (i % 251 + 1) for i, c in enumerate(t)) % 1000003";
+
+    fn act(d: &str, input: &[String]) -> String {
+        json!({ "thought": "t", "do": d, "input": input }).to_string()
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn a_write_reads_back_byte_for_byte_and_an_edit_must_find_its_lines_once() {
+        // Maddy's minesweeper run (2026-10-20): ~35 steps kept a program
+        // as a list of lines, six lost to quoting. write and edit take the
+        // lines verbatim; the guest's own open() reads them back as sent.
+        let (mut m, mut d, mut w) = palimpsest("write a file");
+        with_blank_disk(&mut m);
+        let small = strings(&["s = 'it\\'s'", "print(\"a 'b' \\\\ c\")", "\tx = 1  # tab"]);
+        let mut big: Vec<String> = (0..120).map(|i| format!("LINE_{i:03} = 'quote \" and \\' and \\\\ ok'  # {i}")).collect();
+        big.insert(50, "def twin():".into());
+        big.insert(51, "    return 1".into());
+        big.insert(60, "def other():".into());
+        big.insert(61, "    return 1".into());
+        let text = |l: &[String]| l.iter().flat_map(|x| x.bytes().chain([b'\n'])).collect::<Vec<u8>>();
+        let (small_text, big_text) = (text(&small), text(&big));
+        assert!(big_text.len() > 4000, "several execs' worth: {}", big_text.len());
+        let mut wr = vec!["/W/S.py".to_string()];
+        wr.extend(small.iter().cloned());
+        let mut wb = vec!["/W/BIG.py".to_string()];
+        wb.extend(big.iter().cloned());
+        let check = strings(&["t = open('/W/BIG.py').read()", &format!("print(len(t), {SUM})")]);
+        let mut page = Page::new(&[
+            act("write", &wr),
+            reply("eval", &["open('/W/S.py').read()"]),
+            act("write", &wb),
+            act("exec", &check),
+            act("edit", &strings(&["/W/BIG.py", "<<<", "    return 1", "===", "    return 3", ">>>"])),
+            act("edit", &strings(&["/W/BIG.py", "<<<", "def twin():", "    return 1", "===", "def twin():", "    return 2", ">>>"])),
+            act("edit", &strings(&["/W/BIG.py", "<<<", "def nowhere():", "===", "pass", ">>>"])),
+            act("exec", &check),
+            act("read", &strings(&["/W/BIG.py", "50-53"])),
+            reply("done", &["The files are written."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("The files are written.".into())));
+        let t1 = turn(&page, 1);
+        assert!(t1.contains(&format!("write /W/S.py: wrote 3 lines ({} bytes)", small_text.len())), "{t1}");
+        let t2 = turn(&page, 2);
+        let want = super::super::files::literal(&small_text);
+        assert!(t2.contains(&format!("eval open('/W/S.py').read(): = {want}")), "the guest reads what was sent: {want}\n{t2}");
+        let t4 = turn(&page, 4);
+        assert!(t4.contains(&format!("printed \"{} {}\\x0A\"", big_text.len(), sum(&big_text))), "byte for byte: {t4}");
+        let t5 = turn(&page, 5);
+        assert!(t5.contains("edit /W/BIG.py: not changed: the old lines are in the file 2 times (at lines 52, 62)"), "{t5}");
+        let t6 = turn(&page, 6);
+        assert!(t6.contains("edit /W/BIG.py: lines 51-52 (2 lines) became 2 lines; it has 124 lines now"), "{t6}");
+        let t7 = turn(&page, 7);
+        assert!(t7.contains("edit /W/BIG.py: not changed: the old lines are not in the file (no line of the file is its first line)"), "{t7}");
+        let mut edited = big.clone();
+        edited[51] = "    return 2".into();
+        let et = text(&edited);
+        let t8 = turn(&page, 8);
+        assert!(t8.contains(&format!("printed \"{} {}\\x0A\"", et.len(), sum(&et))), "one edit made, the refused ones none: {t8}");
+        let t9 = turn(&page, 9);
+        assert!(t9.contains("read /W/BIG.py: lines 50-53 of 124"), "{t9}");
+        assert!(t9.contains("51| def twin():\n  52|     return 2\n  53| LINE_050"), "{t9}");
+        assert!(!t9.contains("_fr") && !t9.contains("_fw"), "the host's names are gone from the globals: {t9}");
+        // Nothing printed on the screen: the reads are EVALs.
+        assert!(!crate::threadsnake::screen(&m).iter().any(|l| l.contains("LINE_0")), "{}", crate::threadsnake::screen(&m).join("\n"));
+        let img = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+        assert!(crate::prodos::check(&img).ok(), "{:?}", crate::prodos::check(&img));
+    }
+
+    #[test]
+    fn a_write_to_a_full_or_write_protected_disk_is_refused_and_the_disk_kept() {
+        let (mut m, mut d, mut w) = palimpsest("write a file");
+        // A disk with a few blocks free, and a file already on it.
+        let blank = crate::prodos::build_at(&[], "W", crate::prodos::BLOCKS_800K, [0; 4]).unwrap();
+        let free = crate::prodos::Volume::new(&blank).free_blocks();
+        let f = |n: &str, b: Vec<u8>| crate::prodos::Node::File(n.into(), b);
+        let fill = vec![b'x'; (free - 30) * 512];
+        let img = crate::prodos::build_at(&[f("FILL.txt", fill), f("OLD.py", b"old = 1\n".to_vec())], "W", crate::prodos::BLOCKS_800K, [0; 4]).unwrap();
+        let left = crate::prodos::Volume::new(&img).free_blocks();
+        assert!(left < 25, "{left} blocks free");
+        m.insert_disk(0, &img, "w.po").unwrap();
+        let big: Vec<String> = std::iter::once("/W/OLD.py".to_string()).chain((0..400).map(|i| format!("V{i} = {i}  # {}", "pad".repeat(8)))).collect();
+        let mut page = Page::new(&[
+            act("write", &big),
+            reply("eval", &["open('/W/OLD.py').read()"]),
+            reply("done", &["The disk is full."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("The disk is full.".into())));
+        let t1 = turn(&page, 1);
+        assert!(t1.contains("write /W/OLD.py: not written: OSError: [Errno 28] No space left on device"), "{t1}");
+        let t2 = turn(&page, 2);
+        assert!(t2.contains("= 'old = 1\\n'"), "the old file as it was: {t2}");
+        assert!(!t2.contains("_fw"), "{t2}");
+        let img = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+        assert!(crate::prodos::check(&img).ok(), "{:?}", crate::prodos::check(&img));
+
+        // Write-protected: refused, and nothing written.
+        let (mut m, mut d, mut w) = palimpsest("write a file");
+        with_blank_disk(&mut m);
+        m.sys.iwm.drives35[0].disk.as_mut().unwrap().write_protect = true;
+        let before = m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image();
+        let mut page = Page::new(&[act("write", &strings(&["/W/NEW.py", "x = 1"])), reply("done", &["It is write-protected."])]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let t1 = turn(&page, 1);
+        assert!(t1.contains("write /W/NEW.py: not written: OSError: [Errno 30] Read-only file system"), "{t1}");
+        assert!(m.sys.iwm.drives35[0].disk.as_mut().unwrap().to_image() == before, "nothing written");
+    }
 }

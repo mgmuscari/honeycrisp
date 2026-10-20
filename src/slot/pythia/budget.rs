@@ -39,7 +39,8 @@ pub const MAX_TOKENS: usize = 128_000;
 /// Characters per token, roughly.
 pub const CHARS_PER_TOKEN: usize = 4;
 /// The prompt's fixed part, in characters: the system prompt (Palimpsest's,
-/// the longest, is ~14,300 with its reference capped at 9,000), the schema,
+/// the longest: with its schema ~15,500, pinned under 16,000 by
+/// palimpsest.rs; its reference capped at 9,000), the schema,
 /// STATE (one card frame, at most 2,034 bytes before quoting) and DISKS.
 pub const FRAME: usize = 20_000;
 /// Steps always kept verbatim, however big.

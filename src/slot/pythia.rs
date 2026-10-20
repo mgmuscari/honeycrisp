@@ -49,6 +49,8 @@ pub mod profile;
 pub mod context;
 /// The Palimpsest target: Threadsnake through EXEC, EVAL and STATE (P4).
 pub mod palimpsest;
+/// The agent's file tools: read, write and edit through the guest's own I/O.
+pub mod files;
 /// Prompts, schemas, the request body and reply parsing: no transport.
 pub mod wire;
 /// The browser's backend: the agent polled per frame, the model called by the page.
