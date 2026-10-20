@@ -85,7 +85,9 @@ print(sorted(v.keys()))
 print(v['a'], repr(v['b']), v['c'], v['d'], repr(v['e']))
 print(json.dumps({'k': [1, 2, None, True], 's': 'q"\\\n', 'n': {}}))
 print(json.dumps([]), json.dumps('a\tb'), json.dumps(-7))
-for bad in ['{"a" 1}', '[1, 2', '"open', 'nul', '{"a": 1} x']:
+print(json.loads('["a\\"b", "c\\\\", "\\\\\\"q", {"k\\"": [1,{"x":[]},-3]}]'))
+print(json.loads(' {"a" : [ true , false , null ] , "b":{} } '), json.loads('7'), json.loads('"s"'), json.loads('[]'))
+for bad in ['{"a" 1}', '[1, 2', '"open', 'nul', '{"a": 1} x', '[1 2]', '{"a":1,}', '[,1]', '{"a":1 "b":2}', '[1,]', '{]', '[}', 'tru', '[]]', '{"a":}', '', '{"a":1}}', '["x" "y"]', '{1:2}', '"a\\"', '{"a":"b":"c"}', '[1:2]', ',', '"x"]']:
     try:
         json.loads(bad)
     except ValueError as e:
@@ -130,7 +132,7 @@ print(r, r.status, r.ok, r.headers['content-type'])
 p = r.json()
 print(p['displayName'] == r.json()['displayName'], p['followersCount'], http.ascii(p['displayName']))
 print(r.text)
-print(len(r.content), len(r.text))
+print(len(r.content), len(r.text), r.text is r.text)
 q = http.post('https://localhost:{port}/echo', json={{'text': 'hi', 'n': 1}})
 print(q.json())
 m = http.get('https://localhost:{port}/moved')
@@ -139,7 +141,7 @@ print(m.status, m.url)"#));
     assert_eq!(lines[0], "<Response 200> 200 True application/json; charset=utf-8", "{o}");
     assert_eq!(lines[1], "True 42 Caf? ?", "http.ascii: .text's rule, for one string");
     assert_eq!(lines[2], "{\"displayName\": \"Caf? ?\", \"followersCount\": 42}", "non-ASCII as '?' in .text");
-    assert_eq!(lines[3], "51 47", ".content keeps the UTF-8 bytes (é 2, the emoji 4); .text one ? each");
+    assert_eq!(lines[3], "51 47 True", ".content keeps the UTF-8 bytes (é 2, the emoji 4); .text one ? each, made once (verifier #21)");
     assert_eq!(lines[4], "{'got': {'text': 'hi', 'n': 1}}");
     assert_eq!(lines[5], format!("200 https://localhost:{port}/profile"), "redirected: url says where");
     let posted = seen.lock().unwrap().iter().find(|s| s.starts_with("POST")).cloned().unwrap();

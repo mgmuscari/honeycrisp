@@ -2,8 +2,9 @@
 # loads and dumps. Strings are bytes here: a \uXXXX escape (surrogate pairs
 # too) becomes its UTF-8 bytes, and dumps writes non-ASCII bytes as they are
 # (CPython escapes them). There are no floats: a number with a fraction or
-# an exponent loads as its text, a str. Inside strings the scan is str.find
-# (native), so a long text costs little; it's the punctuation that's Python.
+# an exponent loads as its text, a str. loads splits the text at its quotes
+# (native), then one loop walks the tokens: long strings cost little, and
+# each token is seen once.
 
 
 class JSONDecodeError(ValueError):
@@ -12,7 +13,6 @@ class JSONDecodeError(ValueError):
 
 _WS = ' \t\n\r'
 _ESC = {'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
-_NUM = '-+0123456789.eE'
 
 
 def _utf8(cp):
@@ -29,36 +29,26 @@ def _bad(what, i):
     raise JSONDecodeError(what + ': char ' + str(i))
 
 
-def _skip(s, i):
-    n = len(s)
-    while i < n and s[i] in _WS:
-        i += 1
-    return i
-
-
-def _string(s, i):
-    # s[i] is the opening quote.
+def _unescape(t, parts, k):
+    # A string's contents with a backslash in them (the quotes are gone).
     out = []
-    i += 1
+    i = 0
     while True:
-        q = s.find('"', i)
-        if q < 0:
-            _bad('Unterminated string', i)
-        b = s.find('\\', i, q)
+        b = t.find('\\', i)
         if b < 0:
-            out.append(s[i:q])
-            return ''.join(out), q + 1
-        out.append(s[i:b])
-        c = s[b + 1:b + 2]
+            out.append(t[i:])
+            return ''.join(out)
+        out.append(t[i:b])
+        c = t[b + 1:b + 2]
         if c == 'u':
             try:
-                cp = int(s[b + 2:b + 6], 16)
+                cp = int(t[b + 2:b + 6], 16)
             except ValueError:
-                _bad('Invalid \\uXXXX escape', b)
+                _bad('Invalid \\uXXXX escape', _at(parts, k, b))
             i = b + 6
-            if 0xD800 <= cp < 0xDC00 and s[i:i + 2] == '\\u':
+            if 0xD800 <= cp < 0xDC00 and t[i:i + 2] == '\\u':
                 try:
-                    lo = int(s[i + 2:i + 6], 16)
+                    lo = int(t[i + 2:i + 6], 16)
                 except ValueError:
                     lo = 0
                 if 0xDC00 <= lo < 0xE000:
@@ -69,82 +59,158 @@ def _string(s, i):
             out.append(_ESC[c])
             i = b + 2
         else:
-            _bad('Invalid \\escape', b)
-        # The quote found may have been escaped: look again from here.
+            _bad('Invalid \\escape', _at(parts, k, b))
 
 
-def _value(s, i):
-    i = _skip(s, i)
-    c = s[i:i + 1]
-    if c == '"':
-        return _string(s, i)
-    if c == '{':
-        d = {}
-        i = _skip(s, i + 1)
-        if s[i:i + 1] == '}':
-            return d, i + 1
-        while True:
-            i = _skip(s, i)
-            if s[i:i + 1] != '"':
-                _bad('Expecting property name enclosed in double quotes', i)
-            k, i = _string(s, i)
-            i = _skip(s, i)
-            if s[i:i + 1] != ':':
-                _bad("Expecting ':' delimiter", i)
-            v, i = _value(s, i + 1)
-            d[k] = v
-            i = _skip(s, i)
-            c = s[i:i + 1]
-            if c == '}':
-                return d, i + 1
-            if c != ',':
-                _bad("Expecting ',' delimiter", i)
-            i += 1
-    if c == '[':
-        a = []
-        i = _skip(s, i + 1)
-        if s[i:i + 1] == ']':
-            return a, i + 1
-        while True:
-            v, i = _value(s, i)
-            a.append(v)
-            i = _skip(s, i)
-            c = s[i:i + 1]
-            if c == ']':
-                return a, i + 1
-            if c != ',':
-                _bad("Expecting ',' delimiter", i)
-            i += 1
-    if s.startswith('true', i):
-        return True, i + 4
-    if s.startswith('false', i):
-        return False, i + 5
-    if s.startswith('null', i):
-        return None, i + 4
-    j = i
-    n = len(s)
-    while j < n and s[j] in _NUM:
-        j += 1
-    if j == i:
-        _bad('Expecting value', i)
-    t = s[i:j]
-    if '.' in t or 'e' in t or 'E' in t:
-        return t, j
-    try:
-        return int(t), j
-    except ValueError:
-        _bad('Expecting value', i)
+# What the parser expects next: a value (<= _VAL_END), a key (>= _KEY).
+_VAL, _VAL_END, _NEXT, _COLON, _DONE, _KEY, _KEY_END = 0, 1, 2, 3, 4, 5, 6
+_STOP = ',]} \t\n\r'
+
+
+def _at(parts, k, i):
+    # Where piece k's character i is in the text (for an error).
+    return sum([len(parts[j]) + 1 for j in range(k)]) + i
+
+
+def _fail(parts, k, i, want):
+    if want == _DONE:
+        what = 'Extra data'
+    elif want == _NEXT:
+        what = "Expecting ',' delimiter"
+    elif want == _COLON:
+        what = "Expecting ':' delimiter"
+    elif want >= _KEY:
+        what = 'Expecting property name enclosed in double quotes'
+    else:
+        what = 'Expecting value'
+    _bad(what, _at(parts, k, i))
 
 
 def loads(s):
     """The value the JSON text s (a str or bytearray) holds."""
     if not isinstance(s, str):
         s = ''.join([chr(b) for b in s])
-    v, i = _value(s, 0)
-    i = _skip(s, i)
-    if i != len(s):
-        _bad('Extra data', i)
-    return v
+    # Split at the quotes (native). An escaped quote isn't one: first a \\
+    # pair becomes \x01\x01, then \" becomes \x02\x02 (raw control characters
+    # can't be in JSON text, and the lengths stay, so positions do too).
+    bs = '\\' in s
+    if bs:
+        parts = s.replace('\\\\', '\x01\x01').replace('\\"', '\x02\x02').split('"')
+    else:
+        parts = s.split('"')
+    n = len(parts)
+    if n % 2 == 0:
+        _bad('Unterminated string', len(s))
+    # One loop, a stack of open containers. Natives (split, find, in,
+    # slices) do the scanning; Python sees each token once. The pieces come
+    # in pairs: what's between strings, then a string.
+    stack = []
+    top = None
+    inlist = False
+    key = None
+    root = None
+    want = _VAL
+    k = 0
+    while True:
+        seg = parts[k]
+        if seg:
+            i = 0
+            m = len(seg)
+            while i < m:
+                c = seg[i]
+                if c == ',':
+                    if want != _NEXT:
+                        _fail(parts, k, i, _VAL)
+                    want = _VAL if inlist else _KEY
+                    i += 1
+                    continue
+                if c == ':':
+                    if want != _COLON:
+                        _fail(parts, k, i, want)
+                    want = _VAL
+                    i += 1
+                    continue
+                if c == '{' or c == '[':
+                    if want > _VAL_END:
+                        _fail(parts, k, i, want)
+                    stack.append((top, inlist, key))
+                    if c == '{':
+                        top = {}
+                        inlist = False
+                        want = _KEY_END
+                    else:
+                        top = []
+                        inlist = True
+                        want = _VAL_END
+                    i += 1
+                    continue
+                if c == '}' or c == ']':
+                    if top is None or (c == ']') != inlist or not (want == _NEXT or want == (_VAL_END if inlist else _KEY_END)):
+                        _fail(parts, k, i, _VAL if want == _NEXT else want)
+                    v = top
+                    top, inlist, key = stack.pop()
+                    i += 1
+                elif c in _WS:
+                    i += 1
+                    continue
+                elif want > _VAL_END:
+                    _fail(parts, k, i, want)
+                else:
+                    j = i + 1
+                    while j < m and seg[j] not in _STOP:
+                        j += 1
+                    t = seg[i:j]
+                    if t == 'true':
+                        v = True
+                    elif t == 'false':
+                        v = False
+                    elif t == 'null':
+                        v = None
+                    elif '.' in t or 'e' in t or 'E' in t:
+                        v = t
+                    else:
+                        try:
+                            v = int(t)
+                        except ValueError:
+                            _fail(parts, k, i, _VAL)
+                    i = j
+                # A value is complete: v.
+                if inlist:
+                    top.append(v)
+                    want = _NEXT
+                elif top is None:
+                    root = v
+                    want = _DONE
+                else:
+                    top[key] = v
+                    want = _NEXT
+        k += 1
+        if k == n:
+            break
+        v = parts[k]
+        if bs:
+            if '\x01' in v or '\x02' in v:
+                v = v.replace('\x01\x01', '\\\\').replace('\x02\x02', '\\"')
+            if '\\' in v:
+                v = _unescape(v, parts, k)
+        if want >= _KEY:
+            key = v
+            want = _COLON
+        elif want > _VAL_END:
+            _fail(parts, k - 1, len(parts[k - 1]), want)
+        elif inlist:
+            top.append(v)
+            want = _NEXT
+        elif top is None:
+            root = v
+            want = _DONE
+        else:
+            top[key] = v
+            want = _NEXT
+        k += 1
+    if want != _DONE:
+        _bad('Expecting value', len(s))
+    return root
 
 
 def _quote(s):

@@ -97,13 +97,17 @@ class Response:
         self.headers = headers
         self.content = content
         self.url = url
+        self._text = None
 
     def __repr__(self):
         return '<Response ' + str(self.status) + '>'
 
     @property
     def text(self):
-        return _ascii(self.content)
+        # Made on first use, then kept: it's about a second a kilobyte.
+        if self._text is None:
+            self._text = _ascii(self.content)
+        return self._text
 
     @property
     def ok(self):
