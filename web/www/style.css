@@ -341,6 +341,17 @@ body:not(.mobile) .phone-only { display: none !important; }
 .wform > .wbody { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .wform .inner { padding: calc(6 * var(--u)) calc(10 * var(--u)); }
 
+/* Getting Started: floats over the other windows, under the menus and
+   dialogs, and never takes the machine's front. */
+#win-coach { width: calc(170 * var(--u)); z-index: 90 !important; }
+#win-coach .inner p { margin: 0 0 calc(3 * var(--u)); }
+#coach-ticks { margin-top: calc(4 * var(--u)); }
+#win-coach [hidden] { display: none; }
+#win-coach .buttons { flex-wrap: wrap; }
+#win-coach .btn { white-space: nowrap; }
+.coach-point { outline: calc(2 * var(--u)) solid #000; outline-offset: var(--u); animation: coach-pulse 1s steps(2) infinite; }
+@keyframes coach-pulse { 50% { outline-color: transparent; } }
+
 /* The Disk Library: the URL, a status line, then a shelf of disks. */
 #win-library { width: calc(240 * var(--u)); height: calc(250 * var(--u)); }
 #library-status { margin: calc(3 * var(--u)) 0; }

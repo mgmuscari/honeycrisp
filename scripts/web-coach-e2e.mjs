@@ -1,0 +1,249 @@
+// Getting Started (the coach, web/www/coach.js) in headless Chrome, against
+// a local static server standing in for disks.ontologi.dev with the two
+// disks the walkthrough teaches: deck (honeycrisp-disk --deck) and
+// Minesweeper (examples/minesweeper). It checks that:
+// - a desktop's first visit offers the coach; a phone's shows the phone
+//   tutorial and no coach; after Not Now a reload shows nothing;
+// - Show Me, then the visitor's own clicks (the library's Drive buttons,
+//   Power On) walk it to step 5 by itself, and Power Off goes back to 4;
+// - typing step 5's lines into the screen with the panel open reaches
+//   step 6 (super hi-res) within U0's time plus half;
+// - nothing is asked of any library before its window opens, and the real
+//   one (blocked here) never.
+//
+//   node scripts/web-coach-e2e.mjs     (after scripts/build-web.sh)
+//
+// honeycrisp-disk comes from $CARGO_TARGET_DIR (or target/) release, built
+// here if missing. Chrome runs muted, always.
+import { createServer } from "node:http";
+import { spawn, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import { START } from "../web/www/coach.js";
+
+const root = new URL("..", import.meta.url).pathname;
+const site = process.env.SITE ?? join(root, "dist/web");
+const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const target = process.env.CARGO_TARGET_DIR ?? join(root, "target");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let failed = 0;
+const check = (name, ok, detail = "") => {
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${ok || !detail ? "" : `: ${detail}`}`);
+  if (!ok) failed++;
+};
+if (!existsSync(join(site, "index.html"))) { console.error(`no ${site}: run scripts/build-web.sh first`); process.exit(1); }
+setTimeout(() => { console.log("FAIL the whole run took over 8 minutes"); process.exit(1); }, 8 * 60_000).unref();
+
+// U0 (mailbox #8): import MINES took 50 s, SHR came on under 1 s after main().
+const U0_SECONDS = 51;
+
+// ---- The two disks, as the library serves them -------------------------------
+const work = mkdtempSync(join(tmpdir(), "honeycrisp-coach-"));
+const tool = join(target, "release/honeycrisp-disk");
+if (!existsSync(tool)) execFileSync("cargo", ["build", "--release", "--bin", "honeycrisp-disk"], { cwd: root, stdio: "inherit" });
+const lib = join(work, "lib");
+mkdirSync(join(lib, "disks"), { recursive: true });
+execFileSync(tool, ["--deck", join(lib, "disks/deck-0.2.0.po")]);
+const mines = join(work, "src/minesweeper");
+cpSync(join(root, "examples/minesweeper"), mines, { recursive: true });
+execFileSync(tool, [mines, join(lib, "disks/minesweeper-0.1.0.po"), "--800k", "--name", "MINESWPR"]);
+const entry = (id, name, kind, version) => {
+  const file = `disks/${id}-${version}.po`, b = readFileSync(join(lib, file));
+  return { id, name, kind, version, file, bytes: b.length, sha256: createHash("sha256").update(b).digest("hex"), needs: "honeycrisp >= 0.2.7" };
+};
+writeFileSync(join(lib, "library.json"), JSON.stringify({ format: 1, updated: "2026-10-22T00:00:00Z",
+  disks: [entry("deck", "deck UI library", "library", "0.2.0"), entry("minesweeper", "Minesweeper", "app", "0.1.0")] }, null, 1));
+
+// ---- The page, and the stand-in library (another origin, CORS for the page's) --
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
+const page = createServer((req, res) => {
+  const path = join(site, decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/\/$/, "/index.html"));
+  if (!path.startsWith(site) || !existsSync(path)) { res.writeHead(404).end(); return; }
+  res.writeHead(200, { "Content-Type": TYPES[extname(path)] ?? "application/octet-stream" }).end(readFileSync(path));
+});
+await new Promise((r) => page.listen(0, "127.0.0.1", r));
+const origin = `http://127.0.0.1:${page.address().port}`;
+const asked = [];
+const r2 = createServer((req, res) => {
+  asked.push(req.url);
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  const name = decodeURIComponent(new URL(req.url, "http://x").pathname).slice(1);
+  const path = join(lib, name);
+  if (!/^(disks\/)?[\w.-]+$/.test(name) || !existsSync(path)) { res.writeHead(404).end(); return; }
+  res.writeHead(200, { "Content-Type": name.endsWith(".json") ? "application/json" : "application/octet-stream" }).end(readFileSync(path));
+});
+await new Promise((r) => r2.listen(0, "127.0.0.1", r));
+const libraryUrl = `http://127.0.0.1:${r2.address().port}/library.json`;
+
+// ---- Chrome over CDP ----------------------------------------------------------
+const profile = mkdtempSync(join(tmpdir(), "honeycrisp-coach-profile-"));
+const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
+  "--no-default-browser-check", "--disable-gpu", "--mute-audio", "--autoplay-policy=no-user-gesture-required", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+process.on("exit", () => chrome.kill("SIGKILL"));
+const wsUrl = await new Promise((resolve, reject) => {
+  let err = "";
+  chrome.stderr.on("data", (d) => { err += d; const m = err.match(/ws:\/\/\S+/); if (m) resolve(m[0]); });
+  chrome.on("exit", () => reject(new Error(`chrome exited: ${err.slice(0, 500)}`)));
+});
+const ws = new WebSocket(wsUrl);
+await new Promise((r) => ws.addEventListener("open", r));
+let nextId = 0;
+const pending = new Map(), listeners = [];
+ws.addEventListener("message", (m) => {
+  const msg = JSON.parse(m.data);
+  if (msg.id && pending.has(msg.id)) { const { resolve, reject } = pending.get(msg.id); pending.delete(msg.id); msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result); }
+  else for (const l of listeners) l(msg);
+});
+const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+  const id = ++nextId;
+  pending.set(id, { resolve, reject });
+  ws.send(JSON.stringify({ id, method, params, sessionId }));
+});
+const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+const cdp = (method, params) => send(method, params, sessionId);
+listeners.push((m) => { if (m.method === "Page.javascriptDialogOpening") cdp("Page.handleJavaScriptDialog", { accept: true }).catch(() => {}); });
+await cdp("Page.enable");
+await cdp("Runtime.enable");
+const realAsked = [];
+listeners.push((m) => { if (m.method === "Network.requestWillBeSent" && m.params.request.url.includes("disks.ontologi.dev")) realAsked.push(m.params.request.url); });
+await cdp("Network.enable");
+await cdp("Network.setBlockedURLs", { urls: ["*disks.ontologi.dev*"] });
+const DESK = { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false };
+await cdp("Emulation.setDeviceMetricsOverride", DESK);
+
+async function page$(fn, ...args) {
+  const r = await cdp("Runtime.evaluate", { expression: `(${fn})(...${JSON.stringify(args)})`, awaitPromise: true, returnByValue: true, userGesture: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+  return r.result.value;
+}
+const COACH = `() => { const w = document.getElementById("win-coach"); if (!w || w.classList.contains("hidden")) return null;
+  const txt = (id) => document.getElementById(id)?.dataset.text ?? "";
+  const btns = [...w.querySelectorAll(".buttons .btn")].filter((b) => !b.hidden).map((b) => b.querySelector(".t").dataset.text);
+  return { title: txt("coach-title"), progress: txt("coach-progress"), stuck: txt("coach-stuck"),
+    ticks: [...w.querySelectorAll("#coach-ticks .t")].map((t) => t.dataset.text), buttons: btns,
+    pointed: [...document.querySelectorAll(".coach-point")].map((e) => e.id || e.dataset.act || e.getAttribute("aria-label") || e.className) }; }`;
+const coach = () => page$(COACH);
+async function until(what, fn, ms = 30_000) {
+  const t = Date.now();
+  for (;;) {
+    const v = await page$(fn).catch(() => null);
+    if (v) return v;
+    if (Date.now() - t > ms) throw new Error(`timed out waiting for ${what}: coach ${JSON.stringify(await coach().catch(() => null))}`);
+    await sleep(100);
+  }
+}
+const atStep = (title, ms) => until(`the coach at "${title}"`, `() => { const c = (${COACH})(); return c?.title === ${JSON.stringify(title)} ? c : null; }`, ms);
+const LOADED = `() => !!window.honeycrisp && !!document.querySelector("#win-machine:not(.hidden)")`;
+const load = async () => { await cdp("Page.navigate", { url: `${origin}/` }); await sleep(300); await until("the page", LOADED); await sleep(500); };
+const fresh = async (settings) => { await page$(`async (s) => { localStorage.clear(); if (s) localStorage.setItem("honeycrisp.settings", JSON.stringify(s)); }`, settings ?? null); };
+const press = (scope, label) => page$(`async (scope, label) => {
+  const t = [...document.querySelectorAll(scope + " .btn .t")].find((s) => s.dataset.text === label && !s.closest("button").hidden);
+  if (!t) throw new Error("no button " + label);
+  t.closest("button").click();
+}`, scope, label);
+const act = (a) => page$(`async (a) => { document.querySelector('li[data-act="' + a + '"]').click(); }`, a);
+const shot = async (name) => {
+  const { data } = await cdp("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(work, name), Buffer.from(data, "base64"));
+  console.log(`     ${join(work, name)}`);
+};
+// Bright pixels on the screen: the text page changes when >>> comes back
+// (how U0 timed the import).
+const BRIGHT = `() => { const c = document.getElementById("canvas"); const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+  let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 200 && d[i + 1] > 200 && d[i + 2] > 200) n++; return n; }`;
+async function type(text) {
+  for (const ch of text) {
+    const p = ch === "\n" ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" } : { key: ch, text: ch };
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...p });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...p });
+    await sleep(60);
+  }
+}
+
+try {
+  // ---- 1. A desktop's first visit: the offer, and no library asked ---------
+  await cdp("Page.navigate", { url: `${origin}/` });
+  await fresh();
+  await load();
+  const offer = await until("the offer", COACH, 10_000);
+  check("a desktop's first visit offers the coach", offer.title === "Getting Started" && offer.buttons.includes("Show Me") && offer.buttons.includes("Not Now"), JSON.stringify(offer));
+  check("the machine keeps the keyboard: its window is still the front one", await page$(`async () => document.getElementById("win-machine").classList.contains("front")`));
+  check("Help lists Getting Started on a desktop", await page$(`async () => getComputedStyle(document.querySelector('li[data-act="coach"]')).display !== "none"`));
+  await shot("coach-offer.png");
+
+  // ---- 2. Not Now, then a reload: nothing --------------------------------------
+  await press("#win-coach", "Not Now");
+  check("Not Now closes it", (await coach()) === null);
+  await load();
+  await sleep(1000);
+  check("after Not Now, a reload shows nothing", (await coach()) === null);
+
+  // ---- 3. A phone: the phone tutorial, no coach ---------------------------------
+  await fresh();
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  await load();
+  const tut = await until("the phone tutorial", `() => document.querySelector("#dialog h2 .t")?.dataset.text ?? null`, 10_000);
+  check("a phone's first visit shows the phone tutorial", tut === "Welcome to Honeycrisp", tut);
+  check("and no coach", (await coach()) === null);
+  check("and Help doesn't list it", await page$(`async () => getComputedStyle(document.querySelector('li[data-act="coach"]')).display === "none"`));
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await cdp("Emulation.setDeviceMetricsOverride", DESK);
+
+  // ---- 4. Show Me, then the visitor's own clicks: to step 5 by itself -------
+  check("nothing asked of a library yet", asked.length === 0 && realAsked.length === 0, JSON.stringify([asked, realAsked]));
+  await fresh({ library: libraryUrl });
+  await load();
+  await until("the offer", COACH, 10_000);
+  await press("#win-coach", "Show Me");
+  let c = await atStep("The Disk Library");
+  check("Show Me: step 1, Part 1 - 1 of 6, pointing at the File menu", c.progress === "Part 1 - 1 of 6" && c.pointed.includes("File"), JSON.stringify(c));
+  check("and still nothing asked of a library", asked.length === 0 && realAsked.length === 0, JSON.stringify(asked));
+  await act("library");
+  c = await atStep("deck");
+  check("the library open: step 2, pointing at deck's Drive 1", /drive 1/.test(c.pointed.join()) && c.ticks.join() === "* The Disk Library is open", JSON.stringify(c));
+  await press('#win-library .disk[data-id="deck"]', "Drive 1");
+  c = await atStep("Minesweeper");
+  check("deck in: step 3", c.ticks.includes("* deck is in drive 1"), JSON.stringify(c));
+  await press('#win-library .disk[data-id="minesweeper"]', "Drive 2");
+  c = await atStep("Power On");
+  check("Minesweeper in: step 4, pointing at Power On", c.pointed.includes("power-on") && c.ticks.includes("* Minesweeper is in drive 2"), JSON.stringify(c));
+  await page$(`async () => { document.querySelector("#win-library .close").click(); }`);
+  await page$(`async () => { document.getElementById("power-on").click(); }`);
+  c = await atStep("Start the Game");
+  check("Power On: step 5, by itself", c.progress === "Part 1 - 5 of 6", JSON.stringify(c));
+  check("the library heard only the list and the two disks", asked.length === 3 && realAsked.length === 0, JSON.stringify([asked, realAsked]));
+  await act("power");
+  c = await atStep("Power On", 10_000);
+  check("Power Off goes back to step 4", c.title === "Power On", JSON.stringify(c));
+  await page$(`async () => { document.getElementById("power-on").click(); }`);
+  await atStep("Start the Game");
+
+  // ---- 5. Typing step 5's lines with the panel open: step 6 -------------------
+  await sleep(3000); // to >>>
+  const box = await page$(`async () => { const r = document.getElementById("canvas").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }`);
+  for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: box.x, y: box.y, button: "left", clickCount: 1 });
+  check("the screen has the keyboard with the panel open", await page$(`async () => document.activeElement?.id === "canvas"`));
+  await type(`${START[0]}\n`);
+  const t0 = Date.now();
+  await sleep(1500);
+  const before = await page$(BRIGHT);
+  await until(">>> after the import", `() => (${BRIGHT})() !== ${before}`, U0_SECONDS * 1500);
+  await sleep(500);
+  await type(`${START[1]}\n`);
+  c = await atStep("Play", U0_SECONDS * 1500 - (Date.now() - t0));
+  const secs = (Date.now() - t0) / 1000;
+  check(`step 6 (super hi-res) within U0's time plus half (${secs.toFixed(1)} s of ${(U0_SECONDS * 1.5).toFixed(0)})`, secs <= U0_SECONDS * 1.5);
+  check("step 6 offers Part 2", c.buttons.includes("Teach an AI to Change It") && c.buttons.includes("Done"), JSON.stringify(c));
+  await sleep(4000);
+  await shot("coach-game.png");
+  check("no request to disks.ontologi.dev at any point", realAsked.length === 0, JSON.stringify(realAsked));
+} catch (e) {
+  console.log(`FAIL ${e.message}`);
+  failed++;
+}
+console.log(failed ? `${failed} FAILED` : "all passed");
+process.exit(failed ? 1 : 0);

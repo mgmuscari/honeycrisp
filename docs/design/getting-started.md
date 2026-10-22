@@ -108,8 +108,10 @@ tutorial.js follows.
 ### The panel: `#win-coach`
 
 - **Markup:** a `.window` in `web/www/index.html` with title, body and
-  buttons, following `#win-library`'s markup. Opened with
-  `ui.openWindow`, at the desktop's right, above the icons.
+  buttons, following `#win-library`'s markup. It floats (`z-index` above
+  the other windows, below the menus and dialogs) at the desktop's
+  right, over the icons, and is shown without `ui.openWindow`, so the
+  machine stays the front window and keeps the keys.
 - **Header:** a progress line, `Part 1 - 3 of 6`.
 - **Ticks:** each step done in this part shows a `* ` line ("deck is in
   drive 1").
@@ -147,7 +149,9 @@ tutorial.js follows.
 
 ### A fixture for the end-to-end test
 
-`examples/minesweeper/mines.py`, extracted from the published image. The
+`examples/minesweeper/MINES.py`, extracted from the published image
+(LF line ends; the name is `MINES.py` so the built disk's PYNAMES maps
+`MINES`, as the published one does). The
 e2e builds its disk with `honeycrisp-disk`, as `web-library-e2e.mjs`
 builds its two. Tests never reach disks.ontologi.dev.
 
