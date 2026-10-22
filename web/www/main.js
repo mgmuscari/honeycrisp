@@ -11,6 +11,7 @@ import * as modem from "./modem.js";
 import * as frame from "./frame.js";
 import * as blank from "./blank.js";
 import * as library from "./library.js";
+import * as coach from "./coach.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -36,6 +37,8 @@ canvas.width = 704; canvas.height = 464;
 let emu = null, audio = null, raf = 0, last = null;
 // The Pythia card is in this machine (it goes in at power on).
 let card = false;
+/** The running machine booted an Apple ROM (a ROM chosen later applies at the next power on). */
+let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
 window.honeycrisp = { stats, get running() { return !!emu; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
@@ -307,6 +310,7 @@ async function powerOn() {
   try { ac = new AudioContext({ sampleRate: CAT.rate }); } catch { try { ac = new AudioContext(); } catch { /* no audio */ } }
   try {
     emu = new Emulator(files.rom?.bytes, S.ram, Date.now() / 1000);
+    appleRom = !!files.rom;
     // Pythia's card goes in at power on, so the guest sees it at boot.
     card = pythiaSetUp();
     if (card) emu.insert_pythia();
@@ -1089,12 +1093,12 @@ async function pythiaSettings() {
 
 /** Target and goal, then the run: the card is in from power on, so a
  *  machine without it restarts first. */
-async function pythiaRun() {
+async function pythiaRun(opts = {}) {
   if (!pythiaSetUp() && !(await pythiaSettings())) return;
   if (emu?.agent_running()) return ui.alertBox("An agent is running", "KILL it first (F5, or the Pythia window).");
   const go = await ui.dialog((inner, done) => {
-    const goal = textField("Goal", PY.goal, { placeholder: "print the first ten squares" });
-    let target = PY.target;
+    const goal = textField("Goal", opts.goal ?? PY.goal, { placeholder: "print the first ten squares" });
+    let target = opts.target ?? PY.target;
     const apple = !!files.rom;
     if (!apple) target = "palimpsest";
     inner.append(
@@ -1161,6 +1165,7 @@ async function action(act) {
     case "prefs": return preferences();
     case "modem": return modemSettings();
     case "tutorial": return tutorial();
+    case "coach": return coachOpen();
     case "pythia-settings": return pythiaSettings();
     case "pythia-run": return pythiaRun();
     case "pythia-kill": return pythiaKill();
@@ -1204,13 +1209,17 @@ function beforeMenu(m) {
  * screen: a focused button would keep the arrows from joystick mode. */
 async function fromControl(name) {
   await action(name);
-  // Not on a phone: the screen taking focus would close the phone's keyboard.
+  keysToScreen();
+}
+
+// Not on a phone: the screen taking focus would close the phone's keyboard.
+function keysToScreen() {
   if (emu && !phone() && !document.querySelector("#modal:not(.hidden)")) canvas.focus();
 }
 
 ui.initMenus(fromControl, beforeMenu);
 ui.initWindows((win) => {
-  if (win.id === "win-machine") { if (emu) powerOff(); } else win.classList.add("hidden");
+  if (win.id === "win-machine") { if (emu) powerOff(); } else if (win.id === "win-coach") coachEnd(); else win.classList.add("hidden");
 }, (win) => {
   // A drag of the machine's window: kept on the desktop, and remembered.
   if (win !== machine || phone()) return;
@@ -1397,10 +1406,126 @@ async function tutorial() {
   }
 }
 
+// ---------- Getting Started (Help > Getting Started...) ------------------
+
+/** The coach (coach.js): a panel floating at the desktop's right that reads
+ * the page every 250 ms and shows the first step not yet done. It never
+ * does a step for the visitor and never takes the machine's front or its
+ * keys. Kept only while the page is open: `floor`, the step after the last
+ * manual one confirmed, and whether an agent has run since Part 2 began. */
+const CO = { floor: 0, timer: 0, ran: false, shown: -1, pointed: null };
+
+/** The Disk Library window as the coach reads it: its own DOM, never the network. */
+function coachShelf() {
+  const status = $("library-status");
+  if ($("win-library").classList.contains("hidden") || !status) return "closed";
+  const ids = [...document.querySelectorAll("#library-shelf [data-id]")].map((d) => d.dataset.id);
+  if (ids.length) return ids;
+  if (status.classList.contains("problem")) return "failed";
+  return /^Asking/.test(status.dataset.text ?? "") ? "asking" : [];
+}
+
+function coachState() {
+  const agentRunning = !!(emu && card && emu.agent_running());
+  if (agentRunning && CO.floor >= coach.STEPS.findIndex((s) => s.id === "settings")) CO.ran = true;
+  return coach.snapshot({
+    shelf: coachShelf(), d0: files.disk0?.name, d1: files.disk1?.name, running: !!emu, shr: !!emu?.shr(), rom: emu ? appleRom : !!files.rom,
+    // The key itself never leaves the keyring: only whether there is one.
+    pyReady: pythiaSetUp() && !!ring.keyFor(PY.endpoint), agentRunning, control: agentRunning ? emu.agent_control() : "", agentEverRan: CO.ran,
+  });
+}
+
+/** The last of a step's selectors that is showing: a menu's item once it's
+ * open, else its title. */
+function coachTarget(step) {
+  const els = (step.point ?? []).map((s) => document.querySelector(s)).filter((e) => e && e.getClientRects().length);
+  return els.at(-1) ?? null;
+}
+
+function coachDraw() {
+  const st = coachState(), n = coach.current(CO.floor, st), step = coach.STEPS[n];
+  if (n !== CO.shown) {
+    CO.shown = n;
+    ui.setText($("coach-progress"), coach.progress(n));
+    ui.setText($("coach-title"), step.title);
+    $("coach-lines").replaceChildren(...step.lines.map((l) => ui.el("p", {}, ui.t(l))));
+    const [next, action, end] = ["coach-next", "coach-action", "coach-end"].map($);
+    next.hidden = !step.manual;
+    if (step.manual) ui.setText(next.querySelector(".t"), step.manual);
+    action.hidden = !step.action;
+    if (step.action) ui.setText(action.querySelector(".t"), step.action);
+    const endLabel = step.end ?? (n === coach.STEPS.length - 1 ? null : "Skip");
+    end.hidden = !endLabel;
+    if (endLabel) ui.setText(end.querySelector(".t"), endLabel);
+  }
+  // Ticks, the stuck line and the pointer follow the page on every poll.
+  const ticks = coach.ticks(n, st).join("\n");
+  if ($("coach-ticks").dataset.lines !== ticks) {
+    $("coach-ticks").dataset.lines = ticks;
+    $("coach-ticks").replaceChildren(...(ticks ? ticks.split("\n") : []).map((l) => ui.el("p", {}, ui.t(l))));
+  }
+  const stuck = step.stuck?.(st) ?? "";
+  if (($("coach-stuck").dataset.text ?? "") !== stuck) ui.setText($("coach-stuck"), stuck);
+  $("coach-stuck").hidden = !stuck;
+  const target = coachTarget(step);
+  if (target !== CO.pointed) {
+    CO.pointed?.classList.remove("coach-point");
+    target?.classList.add("coach-point");
+    CO.pointed = target;
+  }
+}
+
+/** Open the coach: the welcome on a first visit, else the first step not done. */
+function coachOpen(first = false) {
+  const win = $("win-coach");
+  CO.floor = first ? 0 : Math.max(CO.floor, 1);
+  CO.shown = -1;
+  win.classList.remove("hidden");
+  // Floating at the desktop's right, over the icons; the machine stays the front window.
+  if (!win.dataset.placed) {
+    const d = $("desktop").getBoundingClientRect();
+    win.style.left = `${Math.max(0, d.width - win.offsetWidth - 12)}px`;
+    win.style.top = "16px";
+    win.dataset.placed = "1";
+  }
+  coachDraw();
+  clearInterval(CO.timer);
+  CO.timer = setInterval(coachDraw, 250);
+}
+
+/** Skip, Not Now, Done or the close box: the walkthrough ends; Help brings it back. */
+function coachEnd() {
+  clearInterval(CO.timer);
+  CO.pointed?.classList.remove("coach-point");
+  Object.assign(CO, { floor: 0, timer: 0, ran: false, shown: -1, pointed: null });
+  $("win-coach").classList.add("hidden");
+  coachSeen();
+}
+
+function coachSeen() {
+  if (!S.coachSeen) { S.coachSeen = true; save(); }
+}
+
+/** A coach button, then the keys back to the screen (as fromControl). */
+const coachButton = (id, fn) => $(id).addEventListener("click", async () => { coachSeen(); await fn(); keysToScreen(); });
+coachButton("coach-next", () => {
+  const n = coach.current(CO.floor, coachState());
+  if (n === coach.STEPS.length - 1) return coachEnd();
+  CO.floor = n + 1;
+  if (coach.STEPS[CO.floor].id === "settings") CO.ran = false;
+  coachDraw();
+});
+coachButton("coach-action", () => pythiaRun({ goal: coach.GOAL, target: "palimpsest" }));
+coachButton("coach-end", coachEnd);
+// A click on the panel's text keeps the keys where they were (the screen).
+$("win-coach").addEventListener("mousedown", (e) => { if (!e.target.closest("button")) e.preventDefault(); });
+
 refresh();
 applyPhone();
 // A phone's first visit starts with the tutorial.
 if (phone() && !S.tutorialSeen) tutorial();
 ui.openWindow(machine);
+// A desktop's first visit offers Getting Started.
+if (!phone() && !S.coachSeen) coachOpen(true);
 // Remembered files arrive when IndexedDB answers (it may not, in private modes).
 if (S.remember) store.loadFiles().then((f) => { if (!emu) { Object.assign(files, f); refresh(); } });

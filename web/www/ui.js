@@ -109,7 +109,8 @@ export function openWindow(win, at) {
 /** `onMoved(win)`: a title-bar drag ended. */
 export function initWindows(onClose, onMoved = () => {}) {
   for (const win of document.querySelectorAll(".window")) {
-    win.addEventListener("pointerdown", () => front(win));
+    // A floating window (.float: the coach) never takes the front from the others.
+    win.addEventListener("pointerdown", () => { if (!win.classList.contains("float")) front(win); });
     const bar = win.querySelector(".titlebar");
     bar.addEventListener("pointerdown", (e) => {
       if (e.target.closest("button") || e.button !== 0) return;

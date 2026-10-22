@@ -725,6 +725,11 @@ impl Emulator {
         Ok(())
     }
 
+    /// Super hi-res is on (NEWVIDEO bit 7): the coach's game-started check.
+    pub fn shr(&self) -> bool {
+        self.m.sys.video.newvideo & 0x80 != 0
+    }
+
     /// FNV-1a over the framebuffer: the parity check against the native core.
     pub fn fb_hash(&self) -> u32 {
         honeycrisp::frontend::fb_hash(&self.m.sys.fb)
@@ -738,6 +743,29 @@ mod tests {
 
     fn palimpsest() -> Emulator {
         Emulator::new(None, 1152, 0.0).unwrap()
+    }
+
+    /// The page's typing: each key once the guest has read the last.
+    fn page_types(e: &mut Emulator, s: &str) {
+        for &b in s.as_bytes() {
+            for _ in 0..60 { if !e.key_waiting() { break; } e.run(1); }
+            e.key(b);
+        }
+    }
+
+    /// The coach's step 5 (docs/design/getting-started.md): off at >>>,
+    /// on once Threadsnake turns super hi-res on.
+    #[test]
+    fn shr_says_when_super_hires_is_on() {
+        let mut e = palimpsest();
+        e.run(300);
+        assert!(!e.shr(), "off at >>>");
+        // A key typed while a line runs may be lost: a line at a time.
+        page_types(&mut e, "import iigs\r");
+        e.run(120);
+        page_types(&mut e, "iigs.shr()\r");
+        for _ in 0..600 { if e.shr() { break; } e.run(1); }
+        assert!(e.shr(), "on after iigs.shr()");
     }
 
     // ---- The modem: the tests play the page and the guest ----------------
