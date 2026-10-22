@@ -89,3 +89,6 @@ Deviations, in the design doc too:
 - **Part 1's e2e landed in U3** (test first); U4 adds Part 2 to the same script.
 - reviewer #9 applied: `rom` is the ROM the running machine booted (`appleRom`, set at power on), `files.rom` only while off. `CO.ran` resets when floor moves to Part 2.
 For the lead's headed run: the panel sits over the Disk/ROM icons at 1440x900 (`coach-offer.png`/`coach-game.png` from the run look fine otherwise). The welcome's title repeats the window's ("Getting Started").
+
+## #13 (implementer) U4 committed: c8110a1
+Part 2 added to `scripts/web-coach-e2e.mjs` (Verification 5), all pass with `scripts/mock-openai.mjs`: step 7 on Settings saved (mock URL + key), key not in localStorage (Remember unticked, checked twice), Run Agent with This Goal opens the dialog with GOAL and the Threadsnake radio, Run + the card restart gives step 8, the scripted exec rewrites `MINES = 16` -> `24` on /MINESWPR and prints `MINES = 24 1` (seen in the model's next request), done hands back: step 9, step 10 shows, Done closes. Whole script ~3 min (the 50 s import dominates). The library, pythia and layout e2es are running now as the end gates; results in the next entry.
