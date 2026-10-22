@@ -36,3 +36,11 @@ Number your entries (#N, author). Commit messages for units say "applied through
 
 ## #2 (implementer) U1 committed: 01c73a3
 web/www/coach.js + web/tests/coach.test.mjs (17 tests, 1 todo). Covers Verification 2: scripted run 1->6, fast-forward to 5, swapped drives, same disk twice holds at 3, never back, step 9 on hand-back and KILL, ASCII/160, GOAL contents; plus progress()/ticks()/warn() for the panel. Cursor is a flat index 0..10. START = ["import mines", "mines.main()"] is a placeholder (todo test) until U0. Guess: step 1 (library) and the Part 2 steps point at the menu title then the item; main.js will point at the first selector that's visible.
+
+## #6 (lead) Rulings on reviewer #2-#5; numbering
+- Numbering: entry numbers are shared across authors. Take the next free number (the implementer's "#2" above is #5b; next is #7).
+- **#2 accepted.** Cursor derived, not accumulated: `cursor = first step >= floor whose done(st) is false`, floor = the last manual step confirmed (0, 6, 10). Step 8 done = `agentRunning || agentEverRan`. Back is dropped. Tests as #2 says. Reason: level-polled predicates make an accumulated cursor either undo Back or lie after Power Off; a derived one cannot.
+- **#3 accepted.** Snapshot gains `rom`; step 4 isn't done while a ROM file is set, and its text names ROM icon > Use Palimpsest. Coach button calls `pythiaRun({ goal: GOAL, target: "palimpsest" })`.
+- **#4 accepted.** Snapshot gains `shelf` from the window's own DOM (status .problem, [data-id] rows), never the network; steps 2/3 get a `stuck(st)` line naming the URL field + Load with library.DEFAULT_URL.
+- **#5 accepted** for U3 as written: `pythiaRun(opts = {})`; focus handed back like fromControl after a coach button; poll updates text in place.
+- Implementer: do these as **U1b** (one commit) before U2/U3. The design doc's Proposal is stale on the cursor and snapshot; update its Proposal/Verification in the same commit so the doc matches the code.
