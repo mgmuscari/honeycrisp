@@ -1517,6 +1517,8 @@ coachButton("coach-next", () => {
 });
 coachButton("coach-action", () => pythiaRun({ goal: coach.GOAL, target: "palimpsest" }));
 coachButton("coach-end", coachEnd);
+// A click on the panel's text keeps the keys where they were (the screen).
+$("win-coach").addEventListener("mousedown", (e) => { if (!e.target.closest("button")) e.preventDefault(); });
 
 refresh();
 applyPhone();

@@ -164,6 +164,15 @@ const press = (scope, label) => page$(`async (scope, label) => {
   if (!t) throw new Error("no button " + label);
   t.closest("button").click();
 }`, scope, label);
+/** A real click (pointer events and all) on a button in `scope`, by its label. */
+async function click(scope, label) {
+  const at = await page$(`async (scope, label) => {
+    const t = [...document.querySelectorAll(scope + " .btn .t")].find((s) => s.dataset.text === label && !s.closest("button").hidden);
+    if (!t) throw new Error("no button " + label);
+    const r = t.closest("button").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }`, scope, label);
+  for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 });
+}
 const act = (a) => page$(`async (a) => { document.querySelector('li[data-act="' + a + '"]').click(); }`, a);
 const shot = async (name) => {
   const { data } = await cdp("Page.captureScreenshot", { format: "png" });
@@ -246,7 +255,12 @@ try {
   await sleep(3000); // to >>>
   const box = await page$(`async () => { const r = document.getElementById("canvas").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }`);
   for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: box.x, y: box.y, button: "left", clickCount: 1 });
-  check("the screen has the keyboard with the panel open", await page$(`async () => document.activeElement?.id === "canvas"`));
+  // A real click on the panel itself (its progress line) just before typing:
+  // the machine stays the front window and the screen keeps the keys.
+  const line = await page$(`async () => { const r = document.getElementById("coach-progress").getBoundingClientRect(); return { x: r.left + 4, y: r.top + r.height / 2 }; }`);
+  for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x: line.x, y: line.y, button: "left", clickCount: 1 });
+  check("a click on the panel leaves the machine the front window and the screen the keys",
+    await page$(`async () => document.getElementById("win-machine").classList.contains("front") && document.activeElement?.id === "canvas"`));
   await type(`${START[0]}\n`);
   const t0 = Date.now();
   await sleep(1500);
@@ -262,8 +276,12 @@ try {
   await shot("coach-game.png");
 
   // ---- 6. Part 2: settings, Run Agent with This Goal, the edit, hand-back -----
-  await press("#win-coach", "Teach an AI to Change It");
+  // A real click on a coach button: it floats, so the machine stays the
+  // front window, and the keys are handed back to the screen.
+  await click("#win-coach", "Teach an AI to Change It");
   c = await atStep("Pythia Settings");
+  check("after a click on a coach button the machine is still the front window, the screen has the keys",
+    await page$(`async () => document.getElementById("win-machine").classList.contains("front") && document.activeElement?.id === "canvas"`));
   check("Teach an AI: Part 2 - 1 of 4, pointing at the Pythia menu", c.progress === "Part 2 - 1 of 4" && c.pointed.includes("Pythia") && c.ticks.length === 0, JSON.stringify(c));
   await act("pythia-settings");
   await until("Pythia Settings", `() => !document.getElementById("win-psettings").classList.contains("hidden")`);
