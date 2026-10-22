@@ -51,33 +51,50 @@ The page facts this design rests on (read from the code):
 
 ```js
 export const PARTS = [{ title: "Getting Started", steps: [...] }, { title: "Pythia", steps: [...] }];
-// A step: { id, title, lines: [...], point: [selectors], done: (st) => bool, manual?: "Next label" }
-export function snapshot(src) { … }        // the state the steps read, from plain values
-export function advance(cursor, st) { … } // moves past every step whose done(st) holds; never back
+// A step: { id, title, lines: [...], point?: [selectors], done?: (st) => bool, tick?: (st) => text,
+//          stuck?: (st) => text, manual?: "Next label", end?: "End label", action?: "Button label" }
+export function snapshot(src) { … }      // the state the steps read, from plain values
+export function current(floor, st) { … } // the first step >= floor whose done(st) is false
+export function progress(cursor) { … }   // "Part 1 - 3 of 6"
+export function ticks(cursor, st) { … }  // "* deck is in drive 1", for this part's finished steps
 ```
 
 `st`, the snapshot, is plain data built by main.js:
-- `{ library, d0, d1, running, shr }`: whether the library window is
-  open, the two disk names, power, and SHR on;
+- `{ shelf, d0, d1, running, shr, rom }`: the Disk Library window
+  (`"closed"`, `"asking"`, `"failed"`, or the ids it lists, read from the
+  window's own DOM, never the network), the two disk names, power, SHR
+  on, and whether an Apple ROM file is set;
 - `{ pyReady, agentRunning, control, agentEverRan }`.
+
+**The cursor is derived, not stored.** The one stored value is `floor`:
+0 at first, and the step after a manual step once the visitor confirms
+it (Show Me sets 1, Teach an AI sets 7). Each poll shows
+`current(floor, st)`. The done predicates are levels, so Part 1 corrects
+itself: Power Off at step 5 shows step 4, and closing the library with
+only deck in shows step 1. Manual steps are a ratchet, so the Run
+restart (SHR off) can't drag Part 2 back to step 5.
 
 The steps:
 
 | # | Step | Done when |
 |---|---|---|
 | 0 | **Welcome.** One line, **Show Me** / **Not Now** | manual |
-| 1 | File ▸ Disk Library… (points at the File menu) | `library` or both disks in |
+| 1 | File ▸ Disk Library… (points at the File menu) | `shelf` isn't `"closed"`, or both disks in |
 | 2 | deck → **Drive 1** (points at `[data-id=deck]` Drive 1) | `d0` or `d1` starts `deck-` |
 | 3 | Minesweeper → **Drive 2** | the other drive starts `minesweeper-` |
-| 4 | Power on (points at the Power On button) | `running` |
+| 4 | Power on (points at the Power On button). With a ROM file set, says ROM icon ▸ Use Palimpsest | `running && !rom` |
 | 5 | Click the screen, type the import line, Return; then `mines.main()`. "Deck loads from disk at the real machine's speed: about half a minute, once." | `running && shr` |
 | 6 | Play: click a square; FLAG marks mines; NEW starts over. **Teach an AI to Change It** / **Done** | manual |
 | 7 | Pythia ▸ Pythia Settings…: OpenRouter, a key from openrouter.ai/keys, the model as given. "Each step is a paid call to your account." | `pyReady` |
-| 8 | **Run Agent with This Goal** (a coach button: `pythiaRun({ goal: GOAL })`). Run restarts the machine; the disks stay | `agentRunning` |
+| 8 | **Run Agent with This Goal** (a coach button: `pythiaRun({ goal: GOAL, target: "palimpsest" })`). Run restarts the machine; the disks stay | `agentRunning \|\| agentEverRan` |
 | 9 | Watch the Pythia window; KILL stops it | `control === "yours"`, or `agentEverRan && !agentRunning` |
 | 10 | Play the harder game. Reply in Say, or End. File ▸ Save Disk 2 keeps the change. **Done** | manual |
 
-Steps 2 and 3 accept either drive order. Maddy's order is what the text
+Steps 2 and 3 accept either drive order, and have a `stuck(st)` line: a
+loaded shelf without the disk says to set Library to
+`library.DEFAULT_URL` and press Load; a failed one says the library
+didn't answer. Step 8's done sticks after the run ends, or step 9 would
+fall back to it. Maddy's order is what the text
 teaches, but nobody gets stuck on it.
 
 `GOAL` is in coach.js, and tests pin it: "Minesweeper is MINES.PY on the
@@ -97,30 +114,34 @@ tutorial.js follows.
 - **Ticks:** each step done in this part shows a `* ` line ("deck is in
   drive 1").
 - **Skip** ends the walkthrough. The close box does the same.
-- **Back** moves the cursor back one step and is never automatic.
+- **No Back:** the cursor is derived, and the ticks already show what's
+  done.
 - **Pointing:** the current step's `point` selectors get the class
   `coach-point`, an outline pulse in `web/www/style.css`. A menu title is
   pointed at until its menu opens. The class is cleared on every step
   change.
 - **Updates:** main.js polls `coach.snapshot(...)` every 250 ms while the
   panel is open. It doesn't hook `tick()`, because the machine may be off.
-  `advance()` runs on each poll.
-- **Resuming:** opening the panel fast-forwards past steps already done.
-  Remembered disks make a reload resume where the visitor was. No cursor
-  is stored.
+  `current()` runs on each poll, and the panel's text is updated in
+  place (the buttons aren't rebuilt under a focused one).
+- **Resuming:** opening the panel shows the first step not done.
+  Remembered disks make a reload resume where the visitor was. Only
+  `floor` is kept, and only while the page is open.
 
 ### Wiring (main.js, index.html)
 
 - **Help ▸ Getting Started…** (`data-act="coach"`), with the class
-  `desktop-only`. It goes in `body.mobile .desktop-only {display:none}`,
-  beside the existing `phone-only` rule. Its action is `coach()`.
+  `desk-only`, which style.css already hides on phones. Its action is `coach()`.
 - **The first-visit offer:** after `ui.openWindow(machine)`, call
   `if (!phone() && !S.coachSeen) coach()`. That opens step 0. Show Me,
   Skip, Not Now, closing the panel and finishing all set `S.coachSeen =
   true` and `save()`.
-- **`pythiaRun(opts)`:** gains `opts.goal`, the goal field's initial value
-  in place of `PY.goal`. `PY.goal` is still saved only when Run is
+- **`pythiaRun(opts = {})`:** gains `opts.goal`, the goal field's initial
+  value in place of `PY.goal`, and `opts.target`, the radio's initial
+  value. `PY.goal` is still saved only when Run is
   pressed, as now.
+- **The build:** `scripts/build-web.sh` stamps `./coach.js` in main.js,
+  as it stamps every module.
 - **The wasm:** `pub fn shr(&self) -> bool` in `web/src/lib.rs`, which is
   `self.m.sys.video.newvideo & 0x80 != 0`.
 
@@ -168,13 +189,18 @@ builds its two. Tests never reach disks.ontologi.dev.
    until SHR comes on. The coach's line 5 uses both. **If the game won't
    start in this setup, stop: the walkthrough is wrong, not the code.**
 2. **U1, `web/tests/coach.test.mjs` (RED first):**
-   - `advance` over a scripted run of snapshots visits steps 1 to 6 in
+   - `current` over a scripted run of snapshots visits steps 1 to 6 in
      order;
    - it fast-forwards from a snapshot with both disks in and the machine
      running to step 5;
    - swapped drives pass steps 2 and 3;
-   - it never moves back on its own;
-   - step 9 completes on hand-back and on KILL;
+   - it never goes below `floor`; Power Off at step 5 shows step 4;
+     closing the library with only deck in shows step 1;
+   - a ROM file holds step 4, and its `stuck` line names Use Palimpsest;
+   - step 9 completes on hand-back and on KILL, and after step 8 the run
+     ending doesn't return to step 8;
+   - steps 2 and 3's `stuck` lines for a shelf without the disk (naming
+     `library.DEFAULT_URL`) and a failed one;
    - every string is printable ASCII, each line is at most 160 characters,
      and `GOAL` names MINES.PY, 24 and main().
 3. **U2, `shr()`:** RED as a parity or e2e check that it is false at

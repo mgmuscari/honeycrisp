@@ -2,11 +2,14 @@
 // page's state says the visitor did them. Run: node --test web/tests/
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PARTS, STEPS, GOAL, START, snapshot, advance, progress, ticks } from "../www/coach.js";
+import { PARTS, STEPS, GOAL, START, snapshot, current, progress, ticks } from "../www/coach.js";
+import { DEFAULT_URL } from "../www/library.js";
 
 const id = (n) => STEPS[n].id;
 const at = (name) => STEPS.findIndex((s) => s.id === name);
 const DECK = "deck-0.2.0.po", MINES = "minesweeper-0.1.0.po";
+const OPEN = ["deck", "minesweeper"];
+const PART2 = at("settings");
 
 test("the steps are the design's eleven, in two parts", () => {
   assert.equal(PARTS.length, 2);
@@ -19,61 +22,81 @@ test("the steps are the design's eleven, in two parts", () => {
 test("a scripted run visits steps 1 to 6 in order", () => {
   const run = [
     {},
-    { library: true },
-    { library: true, d0: DECK },
-    { library: true, d0: DECK, d1: MINES },
+    { shelf: "asking" },
+    { shelf: OPEN },
+    { shelf: OPEN, d0: DECK },
+    { shelf: OPEN, d0: DECK, d1: MINES },
     { d0: DECK, d1: MINES, running: true },
     { d0: DECK, d1: MINES, running: true, shr: true },
   ];
-  let cur = 1;
-  const seen = [cur];
+  const seen = [];
   for (const src of run) {
-    const next = advance(cur, snapshot(src));
-    if (next !== cur) seen.push(next);
-    cur = next;
+    const n = current(1, snapshot(src));
+    if (n !== seen.at(-1)) seen.push(n);
   }
   assert.deepEqual(seen.map(id), ["library", "deck", "mines", "power", "start", "play"]);
 });
 
 test("both disks in and running fast-forwards to step 5", () => {
-  assert.equal(id(advance(1, snapshot({ d0: DECK, d1: MINES, running: true }))), "start");
+  assert.equal(id(current(1, snapshot({ d0: DECK, d1: MINES, running: true }))), "start");
 });
 
 test("the welcome waits for Show Me", () => {
-  assert.equal(advance(0, snapshot({ d0: DECK, d1: MINES, running: true })), 0);
+  assert.equal(current(0, snapshot({ d0: DECK, d1: MINES, running: true })), 0);
 });
 
 test("swapped drives pass steps 2 and 3", () => {
-  assert.equal(id(advance(1, snapshot({ d0: MINES, d1: DECK }))), "power");
+  assert.equal(id(current(1, snapshot({ d0: MINES, d1: DECK }))), "power");
 });
 
 test("two of the same disk don't pass step 3", () => {
-  assert.equal(id(advance(1, snapshot({ library: true, d0: DECK, d1: DECK }))), "mines");
+  assert.equal(id(current(1, snapshot({ shelf: OPEN, d0: DECK, d1: DECK }))), "mines");
 });
 
-test("it never moves back on its own", () => {
+test("it never goes below the floor", () => {
   const empty = snapshot({});
-  for (let n = 0; n < STEPS.length; n++) assert.equal(advance(n, empty), n);
+  for (const floor of [0, 1, PART2]) assert.equal(current(floor, empty), floor);
   // The Run restart turns SHR off; the coach stays in Part 2.
-  assert.equal(advance(at("settings"), snapshot({ running: true })), at("settings"));
+  assert.equal(current(PART2, snapshot({ running: true })), PART2);
+});
+
+test("Power Off at step 5 shows step 4", () => {
+  assert.equal(id(current(1, snapshot({ d0: DECK, d1: MINES, running: true }))), "start");
+  assert.equal(id(current(1, snapshot({ d0: DECK, d1: MINES }))), "power");
+});
+
+test("closing the library with only deck in goes back to step 1", () => {
+  assert.equal(id(current(1, snapshot({ shelf: OPEN, d0: DECK }))), "mines");
+  assert.equal(id(current(1, snapshot({ d0: DECK }))), "library");
+});
+
+test("a ROM file holds step 4: Palimpsest has the >>>", () => {
+  const st = snapshot({ d0: DECK, d1: MINES, running: true, rom: true });
+  assert.equal(id(current(1, st)), "power");
+  assert.match(STEPS[at("power")].stuck(st), /ROM icon > Use Palimpsest/);
+  assert.equal(STEPS[at("power")].stuck(snapshot({})), "");
 });
 
 test("step 9 completes on hand-back and on KILL", () => {
-  const watch = at("watch");
-  assert.equal(advance(watch, snapshot({ pyReady: true, agentRunning: true, agentEverRan: true })), watch);
-  assert.equal(id(advance(watch, snapshot({ pyReady: true, agentRunning: true, control: "yours", agentEverRan: true }))), "harder");
-  assert.equal(id(advance(watch, snapshot({ pyReady: true, agentEverRan: true }))), "harder");
+  const ran = { pyReady: true, agentEverRan: true };
+  assert.equal(id(current(PART2, snapshot({ ...ran, agentRunning: true }))), "watch");
+  assert.equal(id(current(PART2, snapshot({ ...ran, agentRunning: true, control: "yours" }))), "harder");
+  assert.equal(id(current(PART2, snapshot(ran))), "harder");
 });
 
 test("Part 2 goes settings, run, watch", () => {
-  const s = at("settings");
-  assert.equal(id(advance(s, snapshot({ pyReady: true }))), "run");
-  assert.equal(id(advance(s, snapshot({ pyReady: true, agentRunning: true, agentEverRan: true }))), "watch");
+  assert.equal(id(current(PART2, snapshot({}))), "settings");
+  assert.equal(id(current(PART2, snapshot({ pyReady: true }))), "run");
+  assert.equal(id(current(PART2, snapshot({ pyReady: true, agentRunning: true, agentEverRan: true }))), "watch");
+});
+
+test("after step 8 the run ending doesn't return to step 8", () => {
+  assert.notEqual(id(current(PART2, snapshot({ pyReady: true, agentEverRan: true }))), "run");
 });
 
 test("the snapshot is plain booleans and names", () => {
   assert.deepEqual(snapshot({ d0: DECK, running: 1, shr: 0, pyReady: "y", extra: 5 }), {
-    library: false, d0: DECK, d1: "", running: true, shr: false, shelf: null,
+    shelf: "closed", d0: DECK, d1: "", running: true, shr: false, rom: false,
     pyReady: true, agentRunning: false, control: "", agentEverRan: false,
   });
 });
@@ -86,17 +109,18 @@ test("the header counts within each part", () => {
 });
 
 test("ticks list this part's finished steps, naming the drive", () => {
-  assert.deepEqual(ticks(at("power"), snapshot({ d0: MINES, d1: DECK })),
+  assert.deepEqual(ticks(at("power"), snapshot({ shelf: OPEN, d0: MINES, d1: DECK })),
     ["* The Disk Library is open", "* deck is in drive 2", "* Minesweeper is in drive 1"]);
   assert.deepEqual(ticks(at("run"), snapshot({ pyReady: true })), ["* Pythia is set up"]);
 });
 
-test("step 2 says so when the library has no deck or no Minesweeper", () => {
-  const warn = (n, shelf) => STEPS[at(n)].warn?.(snapshot({ shelf })) ?? "";
-  assert.equal(warn("deck", null), "");
-  assert.equal(warn("deck", ["deck", "minesweeper"]), "");
-  assert.match(warn("deck", ["minesweeper"]), /no deck.*Load the default/);
-  assert.match(warn("mines", ["deck"]), /no Minesweeper.*Load the default/);
+test("steps 2 and 3 say so when the library has no deck or no Minesweeper, or didn't answer", () => {
+  const stuck = (n, shelf) => STEPS[at(n)].stuck(snapshot({ shelf }));
+  for (const shelf of ["closed", "asking", OPEN]) assert.equal(stuck("deck", shelf), "", String(shelf));
+  assert.ok(stuck("deck", ["minesweeper"]).includes(`no deck`) && stuck("deck", ["minesweeper"]).includes(DEFAULT_URL));
+  assert.ok(stuck("mines", ["deck"]).includes(`no Minesweeper`) && stuck("mines", ["deck"]).includes(DEFAULT_URL));
+  assert.match(stuck("deck", "failed"), /didn't answer/);
+  assert.match(stuck("mines", "failed"), /didn't answer/);
 });
 
 test("step 5 teaches the start line and the wait", () => {
@@ -117,6 +141,11 @@ test("every string is printable ASCII and every line at most 160 characters", ()
   const strings = [GOAL, ...START, ...PARTS.map((p) => p.title)];
   for (const s of STEPS) strings.push(s.title, ...s.lines, s.manual ?? "", s.end ?? "", s.action ?? "");
   for (const t of strings) assert.match(t, /^[\x20-\x7E]*$/, t);
+  const sts = [snapshot({ shelf: [] }), snapshot({ shelf: "failed" }), snapshot({ rom: true })];
+  for (const s of STEPS) for (const st of sts) if (s.stuck) strings.push(s.stuck(st));
+  for (const t of strings) assert.match(t, /^[\x20-\x7E]*$/, t);
   for (const s of STEPS) for (const l of s.lines) assert.ok(l.length <= 160, `too long: ${l}`);
+  // GOAL goes in the Run dialog's field, not the panel.
+  for (const t of strings.slice(1)) assert.ok(t.length <= 160, `too long: ${t}`);
   for (const s of STEPS) assert.ok(s.title && s.lines.length >= 1 && s.lines.length <= 4, s.id);
 });

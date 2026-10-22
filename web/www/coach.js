@@ -14,7 +14,13 @@ const isDeck = (n) => n.startsWith("deck-");
 const isMines = (n) => n.startsWith("minesweeper-");
 const deckDrive = (st) => (isDeck(st.d0) ? 1 : isDeck(st.d1) ? 2 : 0);
 const minesDrive = (st) => (isDeck(st.d0) && isMines(st.d1) ? 2 : isDeck(st.d1) && isMines(st.d0) ? 1 : 0);
-const missing = (id, name) => (st) => (st.shelf && !st.shelf.includes(id) ? `This library has no ${name}: Load the default in the Disk Library.` : "");
+// library.DEFAULT_URL; coach.js imports nothing, so the build stamps it
+// from main.js alone (tests pin the two equal).
+const DEFAULT_LIBRARY = "https://disks.ontologi.dev/library.json";
+const shelfOpen = (st) => st.shelf !== "closed";
+const stuckShelf = (id, name) => (st) =>
+  st.shelf === "failed" ? "The library didn't answer; its window says why." :
+  Array.isArray(st.shelf) && !st.shelf.includes(id) ? `This library has no ${name}: set Library to ${DEFAULT_LIBRARY} and press Load.` : "";
 
 export const PARTS = [
   { title: "Getting Started", steps: [
@@ -23,16 +29,17 @@ export const PARTS = [
     ] },
     { id: "library", title: "The Disk Library", point: ['[data-menu="file"] .title', '[data-act="library"]'], lines: [
       "Open File > Disk Library... It lists disks you can put in the machine's drives.",
-    ], done: (st) => st.library || minesDrive(st) > 0, tick: () => "The Disk Library is open" },
+    ], done: (st) => shelfOpen(st) || minesDrive(st) > 0, tick: () => "The Disk Library is open" },
     { id: "deck", title: "deck", point: ['[data-id="deck"] button[aria-label$="drive 1"]'], lines: [
       "Find deck, a library of windows and buttons for Threadsnake programs, and click Drive 1.",
-    ], warn: missing("deck", "deck"), done: (st) => deckDrive(st) > 0, tick: (st) => `deck is in drive ${deckDrive(st)}` },
+    ], stuck: stuckShelf("deck", "deck"), done: (st) => deckDrive(st) > 0, tick: (st) => `deck is in drive ${deckDrive(st)}` },
     { id: "mines", title: "Minesweeper", point: ['[data-id="minesweeper"] button[aria-label$="drive 2"]'], lines: [
       "Find Minesweeper and click Drive 2.",
-    ], warn: missing("minesweeper", "Minesweeper"), done: (st) => minesDrive(st) > 0, tick: (st) => `Minesweeper is in drive ${minesDrive(st)}` },
+    ], stuck: stuckShelf("minesweeper", "Minesweeper"), done: (st) => minesDrive(st) > 0, tick: (st) => `Minesweeper is in drive ${minesDrive(st)}` },
     { id: "power", title: "Power On", point: ["#power-on"], lines: [
       "Click Power On. Palimpsest, Honeycrisp's own ROM, starts at a >>> prompt: Threadsnake, a Python for the IIgs.",
-    ], done: (st) => st.running, tick: () => "The machine is on" },
+    ], stuck: (st) => (st.rom ? "This needs Palimpsest, not an Apple ROM: click the ROM icon > Use Palimpsest." : ""),
+    done: (st) => st.running && !st.rom, tick: () => "The machine is on" },
     { id: "start", title: "Start the Game", point: ["#screen"], lines: [
       `Click the screen, type ${START[0]} and press Return; then ${START[1]} and Return.`,
       "Deck loads from disk at the real machine's speed: about half a minute, once.",
@@ -49,7 +56,7 @@ export const PARTS = [
     ], done: (st) => st.pyReady, tick: () => "Pythia is set up" },
     { id: "run", title: "Run the Agent", action: "Run Agent with This Goal", lines: [
       "Click Run Agent with This Goal; the goal is filled in. Run restarts the machine; the disks stay in.",
-    ], done: (st) => st.agentRunning, tick: () => "The agent is running" },
+    ], done: (st) => st.agentRunning || st.agentEverRan, tick: () => "The agent ran" },
     { id: "watch", title: "Watch It Work", point: ["#win-pythia"], lines: [
       "The Pythia window shows each step the agent takes. KILL stops it.",
     ], done: (st) => st.control === "yours" || (st.agentEverRan && !st.agentRunning), tick: () => "The agent is done" },
@@ -62,20 +69,26 @@ export const PARTS = [
 
 export const STEPS = PARTS.flatMap((p) => p.steps);
 
-/** The state the steps read, as plain values; anything missing is off. */
+/** The state the steps read, as plain values; anything missing is off.
+ * shelf: the Disk Library window, "closed", "asking", "failed" or the
+ * ids it lists. rom: an Apple ROM file is set. */
 export function snapshot(src) {
+  const shelf = Array.isArray(src.shelf) ? src.shelf.map(String) : ["asking", "failed"].includes(src.shelf) ? src.shelf : "closed";
   return {
-    library: !!src.library, d0: String(src.d0 ?? ""), d1: String(src.d1 ?? ""),
-    running: !!src.running, shr: !!src.shr, shelf: Array.isArray(src.shelf) ? [...src.shelf] : null,
+    shelf, d0: String(src.d0 ?? ""), d1: String(src.d1 ?? ""),
+    running: !!src.running, shr: !!src.shr, rom: !!src.rom,
     pyReady: !!src.pyReady, agentRunning: !!src.agentRunning, control: String(src.control ?? ""), agentEverRan: !!src.agentEverRan,
   };
 }
 
-/** The cursor moved past every step whose done(st) holds; never back. A
- * manual step stops it. */
-export function advance(cursor, st) {
-  while (cursor < STEPS.length - 1 && STEPS[cursor].done?.(st)) cursor++;
-  return cursor;
+/** The step to show: the first at or after `floor` whose done(st) doesn't
+ * hold. Derived on every poll, never stored, so Power Off or a closed
+ * library goes back by itself. A manual step has no done(), so the walk
+ * stops there; confirming one sets floor to the step after it. */
+export function current(floor, st) {
+  let n = floor;
+  while (n < STEPS.length - 1 && STEPS[n].done?.(st)) n++;
+  return n;
 }
 
 // The part a step is in, and its place there, counting the welcome out.
