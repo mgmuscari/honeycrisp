@@ -8,6 +8,11 @@
 //   Power On) walk it to step 5 by itself, and Power Off goes back to 4;
 // - typing step 5's lines into the screen with the panel open reaches
 //   step 6 (super hi-res) within U0's time plus half;
+// - Part 2, with scripts/mock-openai.mjs as the model: saved Settings
+//   finish step 7; Run Agent with This Goal opens the dialog with GOAL;
+//   Run starts the agent (step 8); the scripted model sets MINES = 24 on
+//   the disk and hands back (step 9), and step 10 shows; the key never
+//   reaches localStorage, Remember unticked;
 // - nothing is asked of any library before its window opens, and the real
 //   one (blocked here) never.
 //
@@ -21,7 +26,8 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
-import { START } from "../web/www/coach.js";
+import { GOAL, START } from "../web/www/coach.js";
+import { mockOpenAI } from "./mock-openai.mjs";
 
 const root = new URL("..", import.meta.url).pathname;
 const site = process.env.SITE ?? join(root, "dist/web");
@@ -76,6 +82,20 @@ const r2 = createServer((req, res) => {
 });
 await new Promise((r) => r2.listen(0, "127.0.0.1", r));
 const libraryUrl = `http://127.0.0.1:${r2.address().port}/library.json`;
+
+// The model for Part 2: it edits the file on the disk, checks it, hands back.
+const KEY = "sk-coach-e2e";
+const reply = (d, input) => JSON.stringify({ thought: "t", do: d, input });
+const mock = await mockOpenAI({ origin, script: [
+  reply("exec", [
+    "s = open('/MINESWPR/MINES.py').read()",
+    "f = open('/MINESWPR/MINES.py', 'w')",
+    "f.write(s.replace('MINES = 16', 'MINES = 24'))",
+    "f.close()",
+    "print('MINES = 24', open('/MINESWPR/MINES.py').read().count('MINES = 24'))",
+  ]),
+  reply("done", ["24 mines now. Type import MINES, then MINES.main(), to play."]),
+] });
 
 // ---- Chrome over CDP ----------------------------------------------------------
 const profile = mkdtempSync(join(tmpdir(), "honeycrisp-coach-profile-"));
@@ -240,10 +260,49 @@ try {
   check("step 6 offers Part 2", c.buttons.includes("Teach an AI to Change It") && c.buttons.includes("Done"), JSON.stringify(c));
   await sleep(4000);
   await shot("coach-game.png");
+
+  // ---- 6. Part 2: settings, Run Agent with This Goal, the edit, hand-back -----
+  await press("#win-coach", "Teach an AI to Change It");
+  c = await atStep("Pythia Settings");
+  check("Teach an AI: Part 2 - 1 of 4, pointing at the Pythia menu", c.progress === "Part 2 - 1 of 4" && c.pointed.includes("Pythia") && c.ticks.length === 0, JSON.stringify(c));
+  await act("pythia-settings");
+  await until("Pythia Settings", `() => !document.getElementById("win-psettings").classList.contains("hidden")`);
+  await page$(`async (url, key) => {
+    const w = document.getElementById("win-psettings");
+    w.querySelector('.popup[aria-label="Endpoint"]').click();
+    [...document.querySelectorAll(".popup-list li")].find((li) => li.querySelector(".t")?.dataset.text === "Custom URL...").click();
+    const set = (label, v) => { const i = w.querySelector('input[aria-label="' + label + '"]'); i.value = v; i.dispatchEvent(new Event("input", { bubbles: true })); };
+    set("URL", url); set("Model", "mock/model"); set("API key", key);
+    [...w.querySelectorAll(".btn .t")].find((t) => t.dataset.text === "Save").closest("button").click();
+  }`, mock.url, KEY);
+  c = await atStep("Run the Agent");
+  check("Settings saved with a key: step 7 done", c.ticks.includes("* Pythia is set up") && c.buttons.includes("Run Agent with This Goal"), JSON.stringify(c));
+  check("the key isn't in localStorage (Remember not ticked)", await page$(`async (k) => !Object.values(localStorage).some((v) => v.includes(k))`, KEY));
+  await press("#win-coach", "Run Agent with This Goal");
+  await until("Run Agent", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Run Agent"`);
+  const dlg = await page$(`async () => ({ goal: document.querySelector('#dialog input[aria-label="Goal"]').value,
+    target: [...document.querySelectorAll('#dialog input[type="radio"]')].findIndex((r) => r.checked) })`);
+  check("Run Agent with This Goal opens the dialog with GOAL in the field, on Threadsnake", dlg.goal === GOAL && dlg.target === 0, JSON.stringify(dlg));
+  await press("#dialog", "Run");
+  // The card goes in at power on: the machine restarts, the disks stay.
+  await until("the restart question", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Restart the machine?"`);
+  await press("#dialog", "Restart");
+  c = await atStep("Watch It Work", 60_000);
+  check("Run starts the agent: step 8 done", c.ticks.includes("* The agent ran") && c.pointed.includes("win-pythia"), JSON.stringify(c));
+  c = await atStep("Play the Harder Game", 120_000);
+  check("the model's edit and hand-back: step 9 done, step 10 shows", c.progress === "Part 2 - 4 of 4" && c.buttons.join() === "Done", JSON.stringify(c));
+  const after = JSON.stringify(mock.requests.at(-1)?.body.messages ?? []);
+  check("the scripted model changed MINES.py on the disk to 24 mines", /MINES = 24 1/.test(after), after.slice(-600));
+  check("the key never reached localStorage", await page$(`async (k) => !Object.values(localStorage).some((v) => v.includes(k))`, KEY));
+  await shot("coach-part2.png");
+  await press("#win-coach", "Done");
+  check("Done closes the coach", (await coach()) === null);
+  await page$(`async () => { window.onbeforeunload = null; }`);
   check("no request to disks.ontologi.dev at any point", realAsked.length === 0, JSON.stringify(realAsked));
 } catch (e) {
   console.log(`FAIL ${e.message}`);
   failed++;
 }
+await mock.close();
 console.log(failed ? `${failed} FAILED` : "all passed");
 process.exit(failed ? 1 : 0);
