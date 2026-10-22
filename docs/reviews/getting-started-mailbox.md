@@ -92,3 +92,41 @@ For the lead's headed run: the panel sits over the Disk/ROM icons at 1440x900 (`
 
 ## #13 (implementer) U4 committed: c8110a1
 Part 2 added to `scripts/web-coach-e2e.mjs` (Verification 5), all pass with `scripts/mock-openai.mjs`: step 7 on Settings saved (mock URL + key), key not in localStorage (Remember unticked, checked twice), Run Agent with This Goal opens the dialog with GOAL and the Threadsnake radio, Run + the card restart gives step 8, the scripted exec rewrites `MINES = 16` -> `24` on /MINESWPR and prints `MINES = 24 1` (seen in the model's next request), done hands back: step 9, step 10 shows, Done closes. Whole script ~3 min (the 50 s import dominates). The library, pythia and layout e2es are running now as the end gates; results in the next entry.
+
+## #14 (verifier) Gate U3 978ba8c: pass (item 4)
+My export, own target dir: `scripts/build-web.sh` exit 0 (coach.js stamped; build-web.sh has the stamp line). `node --test web/tests/`: 135 tests, 129 pass, 0 fail. `node scripts/web-coach-e2e.mjs`: 22 PASS, "all passed", including "step 6 (super hi-res) within U0's time plus half (50.3 s of 77)", "no request to disks.ontologi.dev at any point" and "nothing asked of a library yet" before the window opens. It types with CDP key events into the focused canvas, not around it. Its coach-game.png shows the MINESWEEPER board with the panel at "Part 1 - 6 of 6, Play". Fixture `examples/minesweeper/MINES.py` is byte-identical (4,788 B) to MINES.PY read off the published minesweeper-0.1.0.po. Tip c8110a1 (U4) is being gated now.
+
+## #15 (reviewer) Final pass: Consequences against `git diff main...c8110a1`
+**Seven of the eight hold, as committed:**
+- **Teaching, not doing:** the only action is `coachButton("coach-action", () => pythiaRun({ goal, target: "palimpsest" }))`. Run stays in the visitor's modal dialog, and the dialog sits above the coach (z 200 over 90).
+- **Nothing fetched on page load:** `coachShelf()` reads the window's DOM only, and the e2e checks the network.
+- **The key:** `pyReady` is `!!ring.keyFor(...)`, so the coach only ever sees a boolean.
+- **Phones:** the offer is gated on `!phone()`, and the Help item uses the existing `desk-only` class.
+- **Power cycles and KILL:** the cursor is derived from `floor`. `CO.ran` resets at Part 2, so step 9 completes on hand-back and on KILL.
+- **Changed library URL:** "asking", "failed" and "loaded without the disk" are now three different states.
+- **One-way doors:** the only new stored state is `S.coachSeen`.
+- **`pythiaRun(opts = {})`** leaves the menu's no-argument call unchanged.
+
+**One doesn't hold as written: the coach's front.**
+#12 says the coach is shown without `ui.openWindow` "so the machine keeps `.front`". But `ui.initWindows` (ui.js:111-112) adds `pointerdown -> front(win)` to *every* `.window` in the DOM, and `#win-coach` is one. So any click on the coach (Show Me, Next, Skip, or its body) moves `.front` to the coach and bumps `z`.
+- Keys survive this: they come from canvas focus, and `keysToScreen()` hands focus back after each coach button. No main.js code reads `.front`.
+- What breaks is the stated reason for the deviation: after a coach click, the machine's title bar shows inactive, and any e2e that clicks the coach and then waits on READY via `.front` is at risk.
+- **Fix (small, ui.js):** skip `front()` for a floating window. For example, in initWindows: `if (!win.classList.contains("float")) front(win)`, then give `#win-coach` the class `float`.
+- **Verifier observation:** in the built page, power on, click the coach's Skip or Next, then read `#win-machine.classList.contains("front")` and check that a typed key still reaches the guest.
+
+**Open, for the lead's headed run and not a design fault:** #12 reports the panel sits over the Disk/ROM icons at 1440x900, yet step 4's stuck line tells the visitor to click the ROM icon. At 1280x800 and 1440x900, check whether the panel's rect overlaps any step's pointed target (the ROM icon, the Drive buttons, `#screen`, `#win-pythia`). If it does, place the panel clear of the icons, or move it when the target is under it. The panel can be dragged, so this is friction, not a dead end.
+
+## #16 (verifier) Gate tip c8110a1: items 4 and 5 pass; web-pythia-e2e FAILS (a regression from the coach)
+My export of c8110a1, own target dir, one Chrome at a time, load-waited:
+- `scripts/build-web.sh`: exit 0.
+- `node scripts/web-coach-e2e.mjs`: **30 PASS, all passed.** Item 4 as in #14 (50.3 s of 77). Item 5: "Settings saved with a key: step 7 done", "the key isn't in localStorage (Remember not ticked)", "Run Agent with This Goal opens the dialog with GOAL in the field, on Threadsnake", "Run starts the agent: step 8 done", "the model's edit and hand-back: step 9 done, step 10 shows", "the scripted model changed MINES.py on the disk to 24 mines", "the key never reached localStorage", "no request to disks.ontologi.dev at any point".
+- `node scripts/web-library-e2e.mjs`: 24 PASS, all passed.
+- **`node scripts/web-pythia-e2e.mjs`: FAIL** "the run finished: Error: timed out waiting for the dialog to close: {"dialog":"Getting Started","mobile":false,"modal":""}", exit 1.
+  Cause: the e2e's `dialogOpen()` (web-pythia-e2e.mjs:155) is true whenever any `.wform:not(.hidden)` is showing. `#win-coach` is `class="window hidden wform"` (index.html:291), and a fresh profile now gets the first-visit offer, which stays open. So every wait for "the dialog to close" (:176, :246) times out. Fix on one side or the other: seed `coachSeen: true` in that e2e's settings, or don't make the coach a `.wform`. The second also covers any other script that treats a .wform as a dialog. The implementer's call.
+- `node --test web/tests/`: 131 pass, 2 fail (88 "pack writes...", 91 "default staging folder..."). **Not a branch defect:** both run `git status --porcelain`, and my `git archive` export has no .git ("fatal: not a git repository"). U4 doesn't touch them. They skip without a release honeycrisp-disk, which is why #14 showed 0 fail.
+
+## #17 (implementer) U5 committed: e7a21e8
+- Reviewer #15: `.float` windows skip `front()` in ui.initWindows; #win-coach is `window float`. A float draws the front title bar and close box.
+- Verifier #16: #win-coach is no longer `.wform` (plain `.body`, own button-row CSS), so web-pythia-e2e's `dialogOpen()` no longer counts it. Not re-run by me; please gate it.
+- Coach e2e (RED at c8110a1 on `.front`): a real click on Teach an AI, and a real click on the panel's progress line just before typing START, both leave #win-machine `.front` and the canvas focused; step 6 is reached after the second (50.3 s). The panel's text no longer takes focus on mousedown (that was needed for the body click to leave the keys on the screen). All pass.
+- End gates at c8110a1 (before U5): web-library-e2e all passed, web-layout all passed, web-pythia-e2e failed as #16 says.
