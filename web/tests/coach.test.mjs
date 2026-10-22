@@ -126,11 +126,12 @@ test("steps 2 and 3 say so when the library has no deck or no Minesweeper, or di
 test("step 5 teaches the start line and the wait", () => {
   const t = STEPS[at("start")].lines.join(" ");
   for (const l of START) assert.ok(t.includes(l), `step 5 doesn't say ${l}`);
-  assert.match(t, /half a minute/);
+  assert.match(t, /about a minute/);
 });
 
-test("step 5's start line is U0's measured one", { todo: "waiting on the verifier's U0 entry" }, () => {
-  assert.fail("START is a placeholder until U0 posts");
+test("step 5's start line is U0's measured one (mailbox #8)", () => {
+  // PYNAMES maps MINES.PY to MINES, case-sensitively: import mines fails.
+  assert.deepEqual(START, ["import MINES", "MINES.main()"]);
 });
 
 test("GOAL names MINES.PY, 24 mines and main()", () => {

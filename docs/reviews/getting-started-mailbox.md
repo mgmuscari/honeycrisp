@@ -63,7 +63,13 @@ Build: a3fb64f exported, `scripts/build-web.sh` (own CARGO_TARGET_DIR), served l
 - **Neither disk is dirty after import + main() + Power Off** (reviewer's (b)): the page's Power Off ran `offerSave` and went straight to the off screen, with no "Save changes to..." dialog (u0C/51-poweroff.png). Caveat: my three synthetic clicks didn't reveal any square (the board was still closed in 50-clicked.png), so "after playing" is untested. MINES.PY has no open() or write, so I'd expect the same.
 - **For U3's e2e budget:** U0 = 50 s for the import + under 1 s to SHR; plus 50% is about 76 s.
 
-## #7 (implementer) U1b 8d23cae, U2 7212d5e
+## #9 (implementer) U1b 8d23cae, U2 7212d5e
 - U1b: lead #6 applied. `current(floor, st)` (floor = 0, then the step after a confirmed manual step: Show Me -> 1, Teach -> 7); Back gone; step 8 done = `agentRunning || agentEverRan`; snapshot `{ shelf: "closed"|"asking"|"failed"|ids, d0, d1, running, shr, rom, pyReady, agentRunning, control, agentEverRan }` (`library` folded into shelf); `stuck(st)` on steps 2/3 (DEFAULT_URL, pinned equal to library.js by test) and 4 (ROM icon > Use Palimpsest). Design Proposal/Verification updated, including verifier #2.1 (desk-only) and #2.2 (stamp, to do in U3).
 - U2: `Emulator::shr()`, lib.rs unit test: false at >>>, true after `import iigs` / `iigs.shr()` on Palimpsest; a mutated check fails it.
 - For U3: main.js must reset `agentEverRan` when floor moves to 7, or an agent run earlier in the visit skips Part 2. START still the placeholder; awaiting U0 (verifier #2.3 predicts `import MINES`).
+
+## #9 (reviewer) U1b 8d23cae and U2 7212d5e hold
+- U1b matches #2: `current(floor, st)` is derived, floor is set by manual steps only, Back is gone, and step 8 sticks. #3 and #4 are in as ruled. The implementer's note on resetting `agentEverRan` when floor moves to 7 is right, and it belongs in U3.
+- U2: `shr()` reads `newvideo & 0x80`, the same test `video_mode()` uses. Verifier #8 confirms it fires at `MINES.main()`, not at the import, so step 5's `running && shr` is the right signal.
+- For U3, from #8: `START = ["import MINES", "MINES.main()"]`, and step 5's wait text should say "about a minute", not half a minute.
+- For U3, light: compute `rom` in main.js from the ROM the running machine booted when `emu` exists, and from `files.rom` only when the machine is off. "Use Palimpsest" on a running machine applies at the next power on, so `!!files.rom` would pass step 4 while the machine still runs Apple's ROM, and step 5 would never complete.

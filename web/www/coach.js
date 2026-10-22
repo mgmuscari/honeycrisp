@@ -3,9 +3,10 @@
 // the page and draws the panel (docs/design/getting-started.md). Plain
 // ASCII only, as the pixel font draws it (tests/coach.test.mjs).
 
-// What starts the game, typed at >>> (the verifier's U0 measures it).
-// TODO(U0): placeholder until U0 posts.
-export const START = ["import mines", "mines.main()"];
+// What starts the game, typed at >>>: the disk's PYNAMES names it MINES,
+// case-sensitively. The import takes about 50 s; SHR comes on at main()
+// (verifier's U0, mailbox #8).
+export const START = ["import MINES", "MINES.main()"];
 
 export const GOAL = "Minesweeper is MINES.PY on the MINESWPR disk in drive 2. It uses the deck library on drive 1. " +
   "Make it harder: 24 mines instead of 16. Change the file on the disk, then start it (import it, then main()) so I can play.";
@@ -41,8 +42,8 @@ export const PARTS = [
     ], stuck: (st) => (st.rom ? "This needs Palimpsest, not an Apple ROM: click the ROM icon > Use Palimpsest." : ""),
     done: (st) => st.running && !st.rom, tick: () => "The machine is on" },
     { id: "start", title: "Start the Game", point: ["#screen"], lines: [
-      `Click the screen, type ${START[0]} and press Return; then ${START[1]} and Return.`,
-      "Deck loads from disk at the real machine's speed: about half a minute, once.",
+      `Click the screen, type ${START[0]} and press Return. When >>> comes back, type ${START[1]} and Return.`,
+      "The import loads deck from disk at the real machine's speed: about a minute, once.",
     ], done: (st) => st.running && st.shr, tick: () => "The game is running" },
     { id: "play", title: "Play", manual: "Teach an AI to Change It", end: "Done", lines: [
       "Click a square to open it. FLAG marks a mine; NEW starts over.",

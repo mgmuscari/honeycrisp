@@ -83,7 +83,7 @@ The steps:
 | 2 | deck → **Drive 1** (points at `[data-id=deck]` Drive 1) | `d0` or `d1` starts `deck-` |
 | 3 | Minesweeper → **Drive 2** | the other drive starts `minesweeper-` |
 | 4 | Power on (points at the Power On button). With a ROM file set, says ROM icon ▸ Use Palimpsest | `running && !rom` |
-| 5 | Click the screen, type the import line, Return; then `mines.main()`. "Deck loads from disk at the real machine's speed: about half a minute, once." | `running && shr` |
+| 5 | Click the screen, type `import MINES`, Return; when `>>>` is back, `MINES.main()`. "The import loads deck from disk at the real machine's speed: about a minute, once." (U0: 50 s; SHR comes on at `main()`) | `running && shr` |
 | 6 | Play: click a square; FLAG marks mines; NEW starts over. **Teach an AI to Change It** / **Done** | manual |
 | 7 | Pythia ▸ Pythia Settings…: OpenRouter, a key from openrouter.ai/keys, the model as given. "Each step is a paid call to your account." | `pyReady` |
 | 8 | **Run Agent with This Goal** (a coach button: `pythiaRun({ goal: GOAL, target: "palimpsest" })`). Run restarts the machine; the disks stay | `agentRunning \|\| agentEverRan` |
@@ -238,7 +238,7 @@ for the `web` crate (`shr()`).
 
 **What would show this is wrong:**
 - U0 fails, so the game doesn't start in the taught setup;
-- the 28 s import makes step 5 feel broken even with the warning (to be
+- the 50 s import (U0) makes step 5 feel broken even with the warning (to be
   judged in the headed run);
 - a real model can't make the edit in a reasonable number of steps. That
   needs one live run against OpenRouter, Maddy's key, a few cents.
