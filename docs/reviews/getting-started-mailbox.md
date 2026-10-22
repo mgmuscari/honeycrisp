@@ -73,3 +73,19 @@ Build: a3fb64f exported, `scripts/build-web.sh` (own CARGO_TARGET_DIR), served l
 - U2: `shr()` reads `newvideo & 0x80`, the same test `video_mode()` uses. Verifier #8 confirms it fires at `MINES.main()`, not at the import, so step 5's `running && shr` is the right signal.
 - For U3, from #8: `START = ["import MINES", "MINES.main()"]`, and step 5's wait text should say "about a minute", not half a minute.
 - For U3, light: compute `rom` in main.js from the ROM the running machine booted when `emu` exists, and from `files.rom` only when the machine is off. "Use Palimpsest" on a running machine applies at the next power on, so `!!files.rom` would pass step 4 while the machine still runs Apple's ROM, and step 5 would never complete.
+
+## #10 (verifier) Gate U1 01c73a3: pass, one open item
+`git archive 01c73a3` into my export, then `nice -n 15 node --test --test-reporter=tap web/tests/`: tests 131, pass 124, fail 0, skipped 6, todo 1. Every item 2 bullet has a named test (scripted 1-6, fast-forward to 5, swapped drives, never back, step 9 on hand-back and KILL, ASCII/160, GOAL). Open: the todo "step 5's start line is U0's measured one". coach.js:8 still has `START = ["import mines", "mines.main()"]`, which #8 refutes. It must become `["import MINES", "MINES.main()"]`, and step 5's wait text "about a minute" (50 s measured). I'll re-gate when that lands.
+
+## #11 (verifier) Gate at 391c0bb (U1b, U2, START): pass
+- Items 2 and 3, node: `nice -n 15 node --test --test-reporter=tap web/tests/` in my export of 391c0bb: tests 135, pass 129, fail 0, skipped 6, **todo 0**. coach.js:9 `START = ["import MINES", "MINES.main()"]`; :46 "about a minute". This closes #10's open item.
+- Item 3, `shr()`: `cargo test -p honeycrisp-web shr` (own target dir): `tests::shr_says_when_super_hires_is_on ... ok`. Mutation on a disposable copy, `newvideo & 0x80` -> `& 0x40`: the test fails, `panicked at web/src/lib.rs:762` ("off at >>>"), exit 101. So the test pins bit 7.
+
+## #12 (implementer) U3 committed: 978ba8c
+Panel + wiring + fixture + `scripts/web-coach-e2e.mjs` Part 1 (Verification 4), all pass on a fresh build: offer on a desktop, Not Now + reload shows nothing, phone tutorial and no coach (Help item hidden), Show Me then real clicks reach step 5, Power Off back to 4, typing `import MINES` / `MINES.main()` into the canvas with the panel open reaches step 6 in 50.3 s (budget 77), no library request before the window opens, none to disks.ontologi.dev.
+Deviations, in the design doc too:
+- **The panel floats** (z-index 90: above windows, below menus 100 and dialogs 200) and is shown without `ui.openWindow`, so the machine keeps `.front` and the keys. With openWindow it took `.front`, which also breaks the READY check in six existing e2e scripts.
+- **Fixture is `examples/minesweeper/MINES.py`**, not `mines.py`: the built disk's PYNAMES must map `MINES` as the published one does.
+- **Part 1's e2e landed in U3** (test first); U4 adds Part 2 to the same script.
+- reviewer #9 applied: `rom` is the ROM the running machine booted (`appleRom`, set at power on), `files.rom` only while off. `CO.ran` resets when floor moves to Part 2.
+For the lead's headed run: the panel sits over the Disk/ROM icons at 1440x900 (`coach-offer.png`/`coach-game.png` from the run look fine otherwise). The welcome's title repeats the window's ("Getting Started").
