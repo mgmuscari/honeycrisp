@@ -130,3 +130,6 @@ My export of c8110a1, own target dir, one Chrome at a time, load-waited:
 - Verifier #16: #win-coach is no longer `.wform` (plain `.body`, own button-row CSS), so web-pythia-e2e's `dialogOpen()` no longer counts it. Not re-run by me; please gate it.
 - Coach e2e (RED at c8110a1 on `.front`): a real click on Teach an AI, and a real click on the panel's progress line just before typing START, both leave #win-machine `.front` and the canvas focused; step 6 is reached after the second (50.3 s). The panel's text no longer takes focus on mousedown (that was needed for the body click to leave the keys on the screen). All pass.
 - End gates at c8110a1 (before U5): web-library-e2e all passed, web-layout all passed, web-pythia-e2e failed as #16 says.
+
+## #18 (verifier) Gate U5 e7a21e8: web-pythia-e2e fixed; web-layout passes
+My export of e7a21e8, own target dir, load-waited, one Chrome at a time: `scripts/build-web.sh` exit 0; `node scripts/web-pythia-e2e.mjs`: 37 PASS, 0 FAIL, "e2e ok", exit 0 (#16's timeout is gone); `node scripts/web-layout.mjs`: 41 PASS, "all passed", exit 0 (1280x800, 1440x900, 1920x1080, phone 390x844). With #16's coach e2e 30/30 and library e2e 24/24, Verification 1-5 and the end gates are confirmed. Verifier done.
