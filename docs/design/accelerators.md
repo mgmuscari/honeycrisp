@@ -1,0 +1,278 @@
+# Accelerator cards: the ZipGS first, the TransWarp GS from its schematic
+
+**Status:** DRAFT · **Weight:** design · **Test command:** `nice -n 15 env CARGO_BUILD_JOBS=4 cargo test --release --lib -- accel zip timing --test-threads=4 && cargo test --release --test accel_identity --test accel_zip -- --test-threads=4`
+
+## Situation
+
+Honeycrisp runs a stock IIgs. The 65816 runs at the FPI's speed and nothing
+else. Every CPU cycle is charged in one place, `System::charge(slow)`
+(`src/system.rs`):
+- a fast cycle is 14M/5 (`TICKS_FAST`, `src/timing.rs`), plus a refresh
+  cycle every `REFRESH_TICKS`;
+- a slow cycle syncs to the Mega II's 1 MHz phase (`SYNC_SETUP`,
+  `next_boundary`);
+- `$C036` bit 7 and the disk-motor detect bits pick the mode (`fast_mode`).
+
+`Bus for System` (`read`, `write`, `idle`, `read_vector`) is the only path
+from the CPU (`src/cpu/mod.rs`, trait `Bus`) to `charge`. DMA comes in
+through `dma_write`.
+
+IIgs owners ran accelerators: the TransWarp GS (Applied Engineering, 1989),
+the ZipGS family (Zip Technology, ~1990), and today the AppleSqueezer GS.
+Some software detects them, configures them, or depends on how they slow
+down: the Zip's CDA/CDEV, the TWGS's in-ROM CDA and self-test, GS/OS
+AppleTalk, demos. Honeycrisp's rule is to derive behavior from the
+hardware, so an accelerator has to behave like the card, not just "run
+faster".
+
+The research is in `docs/research/accelerators.md`, with every claim cited
+and marked [DOC]/[ROM]/[SCH]/[INF].
+
+Maddy's decisions (2026-10-23):
+- **The ZipGS first.** It has no ROM, and its register sheet, manuals and
+  FAQ describe it completely enough to build from documentation.
+- **The TransWarp GS second, built "from its schematic".** That means:
+  - running the real 1.8S ROM;
+  - executing the public GAL JEDEC fuse maps as logic;
+  - decoding the XC2064 FPGA's bitstream out of the ROM.
+
+  The ROM is user-supplied, in the gitignored `roms/`, and never bundled.
+- **No other emulator's source is read or copied** (standing rule).
+
+## Proposal
+
+Part 1 (this document's units) builds the seam and the ZipGS. Part 2, the
+TWGS, gets its own design document once Part 1 lands. Its needs on the
+seam are listed under Consequences so Part 1 doesn't close them off.
+
+### The seam: `src/accel.rs` (new)
+
+```rust
+pub trait Accelerator {
+    /// One CPU cycle. `access` is what the pins show: read/write/idle/vector,
+    /// the 24-bit address, and the FPI's verdict (Fast, Slow, Io, Slot) from
+    /// `mem.decode`. Returns how the cycle is spent.
+    fn cycle(&mut self, access: Access, bus: &BusState) -> Spend;
+    /// $C0xx intercepts (the Zip's $C058-$C05F): Some(value) if the card answers.
+    fn io_read(&mut self, a: u16, now: u64) -> Option<u8> { None }
+    fn io_write(&mut self, a: u16, v: u8, now: u64) -> bool { false }
+    /// A slot DMA write went by (cache snoop).
+    fn dma_write(&mut self, addr: u32, val: u8) {}
+    fn reset(&mut self, cold: bool) {}
+}
+pub enum Spend { Card, Motherboard { slow: bool } }
+```
+
+**What `System` holds:** `accel: Option<Box<dyn Accelerator>>`.
+
+**The read, write, idle and vector paths** in `Bus for System` call
+`self.spend(access, slow)`. Then:
+- **`None`:** `spend` is today's `charge(slow)`, called as now, so stock
+  timing is unchanged.
+- **`Some`:** the card decides:
+  - **`Card`:** a cycle on the card's own clock. The motherboard bus isn't
+    used, and FPI refresh and sync state don't move.
+  - **`Motherboard { slow }`:** the CPU stalls for a real FPI cycle, which is
+    today's `charge(slow)`, then resyncs to its own clock.
+
+**Time on the card's clock.** Card clocks (osc ÷ 4) don't divide 14M, so
+the card keeps a rational remainder: each card cycle adds
+`TICKS_PER_SECOND` to `frac` and moves `ticks` by `frac / hz`, keeping the
+remainder.
+- **[INF]** Resync after a motherboard cycle waits for the card's next
+  clock edge.
+- **[INF]** The Zip's 16 speed steps of 6.25% gate the card clock, so the
+  effective rate is `hz × (16 − n) / 16`.
+
+  Both are tagged NOT-FROM-SCHEMATIC, in the same style as timing.rs's
+  [ASIC] constants.
+
+### The ZipGS: `src/accel/zip.rs`
+
+Every rule here comes from `docs/research/accelerators.md` §2. Each
+constant gets a [DOC] or [INF] tag naming its source.
+
+**Configuration:** `ZipConfig { mhz, cache_kb: 8|16|32|64, dips }`.
+- The DIP switches give power-up defaults: LC cache, paddle, external and
+  counter delays, CPS follow, and slot and speaker delays.
+- ZipInit-style overrides are software, so they're not modelled.
+- The 64K cache is 32K data + 32K tag [DOC].
+
+**Registers, `$C058–$C05F`, per the register sheet (§2.3):**
+- **Unlocking:** `$5x` written to `$C05A` four times unlocks; `$Ax` locks.
+- **While unlocked**, the Zip answers the whole range, and the annunciators
+  (AN0–AN3) don't see it. **While locked**, accesses fall through to
+  today's annunciator handling.
+- **Read-backs:**
+  - `$C05A`'s low nibble reads `$F`;
+  - `$C059` bit 0 = 1 (GS), bit 1 = DMA present (a config bit), bit 2 =
+    last reset warm;
+  - `$C05B` bits 1–0 = cache size, bit 3 = delay in effect, bit 4 = board
+    disabled;
+  - `$C05D` = the current 65816 bank;
+  - `$C05E`/`$C05F` = the last tag written.
+- **Any write in the range**, locked or not, ends a delay in progress
+  [DOC].
+- **[INF] The unlock counter** resets on any other `$C05A` value. The
+  sheet doesn't say.
+
+**The cache:**
+- **[INF] Organization:** direct-mapped, 1-byte lines, unified, on 24-bit
+  addresses.
+- **What's cached:** everything except `$C000–$CFFF`. The language card
+  (`$D000–$FFFF` when LC RAM is banked in) is cached unless the "C/D cache"
+  bit is off.
+- **Reads:**
+  - **A hit** is `Card`.
+  - **A miss** is `Motherboard { slow: decoded slow }`, and fills the line.
+- **Writes:**
+  - Every write updates the line and also goes to the motherboard (write
+    through), because shadowing must see it.
+  - **[INF] Posted writes:** a 1-entry write buffer. The CPU continues on
+    `Card` cycles while the posted write's motherboard cycle runs. The
+    next motherboard access waits for the buffer to drain.
+  - The "single-entry" figure comes from a game author's README, not a
+    primary source, and is tagged so; `ZipConfig` keeps the depth as a
+    parameter.
+- **I/O and slot accesses** always go to the motherboard.
+- **DMA writes** update the line (snoop).
+
+**Slowdowns:**
+- **CPS follow** (`$C059` bit 3): when the FPI would run slow (`$C036`
+  bit 7 clear, or the motor-detect slowdown, i.e. today's `!fast_mode()`),
+  the Zip is transparent and every cycle is today's `charge`.
+- **Delays** last 5 ms (slots ~50 ms) of "board disabled": uncached, at bus
+  speed. Triggers:
+  - paddle: `$C070`, and `$C064–$C067` reads [INF: which addresses];
+  - counter: `$C02E`, `$C07E`;
+  - speaker: `$C030`, enabled by `$C05C` bit 0;
+  - external: [INF] an IRQ taken while it's enabled, per Whitesel's
+    AppleTalk note;
+  - slot n: an access to `$C0n0–$C0nF` (n≥1) or `$Cn00–$CnFF`, enabled by
+    `$C05C` bit n [INF: the trigger addresses].
+- **`$C05B` bit 3** reads 1 while a delay runs.
+- **Disable** (`$C05A` ← other, or `$C05B`): the Zip is transparent until
+  it's enabled again.
+
+**Reset:** `$C058` written forces the next reset cold (DIP defaults). A
+warm reset keeps the register state and sets `$C059` bit 2.
+
+### Wiring
+
+- **Desktop:** `--accel zip[:MHZ[:CACHE_KB]]` in `src/main.rs`
+  (default 8 MHz, 8K); `Machine` builds the card. A launcher row in
+  `src/bin/honeycrisp-launcher.rs`.
+- **Web:** `Emulator::set_accel(spec)` in `web/src/lib.rs`, before power
+  on. Preferences ▸ Accelerator (none / ZipGS, MHz, cache) in
+  `web/www/main.js`, saved in `S.accel` and applied at power on, like RAM.
+- **Status line:** shows "ZipGS 8 MHz 8K" beside the RAM.
+
+## Consequences
+
+- **Stock is untouched.** With no card, every cycle count and frame is
+  bit-identical to `main`. This is the one invariant that matters most:
+  the Diagnostic 3.0 speed windows, the self-test and every timing pin
+  depend on it.
+- **Shadowing holds.** Every write reaches the motherboard (write through),
+  so video, the language card and `shadow_all` see exactly what they
+  would without a card. A cached read never returns a value the
+  motherboard has since changed. That's why DMA writes snoop and why I/O
+  is never cached.
+- **Devices keep the motherboard's time.** Sound, IWM, ADB, SCC and video
+  still advance on `ticks` (`end_line`). The card makes the CPU faster; it
+  doesn't change device timing. A disk read that works only because of
+  CPS follow or a delay must fail with them off, as on the real card.
+- **The registers are invisible while locked.** A locked Zip makes no
+  change to `$C058–$C05F` behavior, so software without Zip support sees
+  stock annunciators.
+- **Tags are honest.** Every rule not from a primary source is [INF] and
+  NOT-FROM-SCHEMATIC in code, as `src/timing.rs` does. The Doom README's
+  write-buffer claim is labelled as emulator-adjacent.
+- **Part 2 must fit the seam without reshaping it.** The TWGS needs:
+  - **Code vs data fetches** (VPA/VDA), for its data-cache disable. The CPU
+    already has `fetch` (`src/cpu/ops.rs`). Part 2 adds an access kind to
+    `Access`, an additive change.
+  - **The CPU's I flag**, for the IRQ-logic slowdown. Part 2 adds a P
+    snapshot to `BusState`.
+  - **A bank-`$BC` decode** for its ROM, config register and NOVRAM.
+  - **A reset-vector overlay** on bank `$00`.
+
+  None of these changes Part 1's semantics.
+- **No one-way doors.** The card is off by default and is never written to
+  saved state beyond the web's `S.accel`. The `--accel` flag can grow new
+  models.
+
+## Verification
+
+1. **U1, the seam:**
+   - RED: the new `tests/accel_identity.rs` boots ROM 03 (or Palimpsest
+     without it) for 600 frames and pins `ticks`, `mega2_cycles` and a
+     framebuffer hash taken on `main` before the seam;
+   - `cargo test --release --lib timing` and the Diagnostic 3.0 speed-window
+     pins stay green.
+2. **U2, the clock:** unit tests on the rational remainder:
+   - 8 MHz for one second of card cycles lands within one tick of
+     `TICKS_PER_SECOND`;
+   - each speed step's rate is exact.
+3. **U3, the Zip's registers** (`--lib zip`), each a row of the sheet:
+   - unlock ×4 then reads per bit;
+   - lock restores the annunciators (`$C058–$C05F` reach `io_write`'s
+     existing path);
+   - a non-`$5x` write mid-sequence;
+   - delay reset on any write;
+   - `$C058` → cold reset;
+   - the cache-size bits for 8/16/32/64.
+4. **U4, cache and timing** (`--lib zip`):
+   - a tight loop in fast RAM runs at card speed after the first pass
+     (hit);
+   - a loop over 2× the cache size misses every access;
+   - a write to `$E0` shadowed video reaches `mem.slow` in the same frame;
+   - a DMA write updates a cached byte;
+   - CPS follow with `$C036` bit 7 clear gives today's exact cycle counts;
+   - each delay trigger slows the card for 5 ms then releases, and
+     `$C05B` bit 3 tracks it.
+5. **U5, oracles from the real ROM** (`tests/accel_zip.rs`; needs
+   `roms/rom01.bin`; skips, as `tests/self_test.rs` does, without it):
+   - with the Zip enabled, the ROM self-test fails 0B and 0C;
+   - it fails 05 unless the counter delay is on, as the Zip's Instruction
+     Manual says (pp. 3–4).
+
+   That is a documented behavior of the real card reproduced from the
+   real ROM.
+6. **U6, wiring:** `--accel zip:8:8` boots Palimpsest and shows the status;
+   the web Preference persists and applies at power on (an e2e step in
+   `scripts/web-layout.mjs` or a new one, with Chrome muted).
+7. **Acceptance, if Maddy supplies the software** (see Open):
+   - BenchMark v5.0's Sieve/String/Fib ratios between stock 2.8 MHz and a
+     Zip 64K at 16 MHz within ±10% of the FAQ table's ratios
+     (`docs/research/accelerators.md` §5). First check that stock
+     reproduces the stock row;
+   - the Zip CDA 1.3.7 detects the card and shows its speed and cache;
+   - the FTA XMAS demo's border text works with CPS follow and breaks
+     without it.
+
+**What would show the proposal wrong:**
+- the identity pin moving;
+- the self-test oracle not reproducing 05/0B/0C;
+- benchmark ratios far outside ±10% (the [INF] cache organisation or
+  write buffer is wrong).
+
+## Open
+
+- **Test software** (needs Maddy): the BenchMark v5.0 disk, the Zip
+  utility disk (CDA/CDEV) and the FTA XMAS demo. They're on the
+  apple2.org.za / asimov mirrors, © their authors, and would be kept in
+  `roms/` like ROM 01. Without them, item 7 is skipped and the oracles are
+  the ROM self-test plus the unit pins.
+- **Undocumented** (research §7): the Zip's cache organisation, its write
+  buffer depth, how a speed step is produced, the slot-delay trigger
+  addresses, and "external delay". Each is an [INF] parameter, and the
+  benchmark ratios are the only check. No real card or logic analyzer is
+  available: Maddy's IIgs is dead.
+- **Part 2, the TWGS "from its schematic",** is its own design after Part
+  1. Its long pole is decoding the XC2064 bitstream. The GAL fuse maps
+  can be executed directly.
+- **Out of scope:**
+  - the AppleSqueezer (public API; a later model behind the same seam);
+  - ZipInit/ZipFix software behavior;
+  - per-card oscillator overclock limits.
