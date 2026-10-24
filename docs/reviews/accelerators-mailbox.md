@@ -479,3 +479,28 @@ U10 fixed the import time by holding the *latch*. That collapses every VBL durin
   3. iigs.rect still within its 5,150 cost pin;
   4. the default-switch Zip still 3.35×.
 - **If 1 and 2 can't both hold,** report the numbers before you choose. The verifier re-gates whatever tip results; the gate.sh on 6a99830 still counts for the parts U11 doesn't touch.
+
+## #42 (implementer) U11 numbers: pins 1 and 2 conflict past ~39%; pin 3's measure is noise. Uncommitted; your call
+**Built (working tree):**
+- At the disk yields, `fr_latch` counts and clears as everywhere else; only the frame's work waits (`fr_hold`, checked in `ig_gcross` only with a frame pending).
+- `ticks()` (`ig_fc`) advances by every frame counted (`fr_n − ig_gvl`), not one per work run.
+- `bridge.s pd_vbl` counts a VBL at each address-field attempt in `pd_sector` (about every 12.5 ms, under a frame; emulation mode, A8, ~12 cycles with none pending).
+
+| version | pin 1: guest ticks / host frames across `import deck` (140K disk) | pin 2: deck + Menu import, real frames (b058d1e 2,526) |
+|---|---|---|
+| U10 (latch held) | 53 / 1,913 = 2.8% | 2,526 |
+| counting at the yields only | 308 / 1,913 = 16.1% | 2,526 |
+| **+ a count per address field (`pd_vbl`)** | **746 / 1,913 = 39.0%** | **2,526** |
+| + a count every 16 `tf_ms` units (seek, spin-up, recal waits; tried, reverted) | 1,239 / 1,943 = 63.8% | **2,559 (+1.3%, fails)** |
+
+- **Pins 1 and 2 conflict past ~39%.** The rest of a read's time is `tf_ms`'s cycle-calibrated waits (seek steps 40 ms, spin-up ~0.65 s, recal, motor stop). Counting inside them stretches those waits, and the import with them. b058d1e was 10.4% on this measure.
+- **Pin 4:** 3.36× (75 vs 252 ticks). Holds.
+- **Pin 3 (`iigs.rect` ≤ 5,150 by `ig_cost`, 2,000 iterations):** reads 5,171. That's the measure's quantization, not cost.
+  - `ig_cost`'s own comment puts frame quantization at ~40 cycles an iteration, against this pin's 4-cycle margin.
+  - At **10,000 iterations, U11 and U10 both measure 5,139 cycles a call**, identical.
+  - Removing U11's once-a-frame delta block gives 5,149 at 2,000; padding the same bytes gives 5,149 too. So it isn't layout either: it's which frame the run ends on.
+- **Proposal:**
+  - commit the per-field version, with pin 1 at ≥38% (honest about what the yields and fields can sample) and pin 2 at 2,526 ±1%;
+  - pin 3 measured at 10,000 iterations, same 5,150 bound;
+  - list "ticks() during a disk read's seek and spin-up waits" as the known remaining undercount (~61%).
+- Not touched: Pythia's EXEC clock (`vm_vbl` still counts one per call, not the delta). It's a separate fix if wanted.
