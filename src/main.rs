@@ -18,6 +18,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     checksums it; without one, self-test 09 fails)
   --disk FILE       800 KB 3.5\" (.po, .2mg) or 140 KB 5.25\" (.dsk/.do, .po) image
   --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
+  --accel SPEC      an accelerator card: zip[:MHZ[:CACHE_KB]], a ZipGS
+                    (default 8 MHz, 8K; MHz 1-20, cache 8/16/32/64)
   --frames N        run headless for N frames, then exit
   --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s, \\xHH = byte
   --type-delay N    frames to wait before typing (default 30)
@@ -107,6 +109,8 @@ Control+Command = capture/release the mouse (raw relative movement).";
 
 struct Args {
     rom: Option<String>,
+    /// An accelerator card spec (`accel::from_spec`), checked when parsed.
+    accel: Option<String>,
     disks: [Option<String>; 2],
     ram_kb: usize,
     frames: Option<u64>,
@@ -191,7 +195,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
+    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -199,6 +203,11 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--disk" => a.disks[0] = Some(val()?),
             "--disk2" => a.disks[1] = Some(val()?),
             "--ram" => a.ram_kb = val()?.parse().map_err(|e| format!("--ram: {e}"))?,
+            "--accel" => {
+                let v = val()?;
+                honeycrisp::accel::from_spec(&v).map_err(|e| format!("--accel: {e}"))?;
+                a.accel = Some(v);
+            }
             "--frames" => a.frames = Some(val()?.parse().map_err(|e| format!("--frames: {e}"))?),
             "--type" => a.typed = unescape(&val()?),
             "--screenshot" => a.screenshot = Some(val()?),
@@ -295,6 +304,10 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
     };
     let mut m = Machine::new(honeycrisp::frontend::rom_from_bytes(rom)?, (args.ram_kb / 64).max(2));
     m.sys.sound.aging = honeycrisp::amp::Amp::new(&args.audio_faults);
+    if let Some(spec) = &args.accel {
+        m.set_accel(honeycrisp::accel::from_spec(spec)?);
+        if let Some(s) = m.accel_status() { eprintln!("accelerator: {s}"); }
+    }
     if let Some(p) = &args.adb_rom {
         let bytes = std::fs::read(p).map_err(|e| format!("--adb-rom {p}: {e}"))?;
         m.sys.adb.load_rom(&bytes).map_err(|e| format!("--adb-rom {p}: {e}"))?;
@@ -966,7 +979,8 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
             };
             format!("  [agent: thinking {}s  ·  {agent_keys} keys typed{last}  ·  F5 = KILL]", agent_since.elapsed().as_secs())
         };
-        let new_title = format!("Honeycrisp{agent}{}{}",
+        let new_title = format!("Honeycrisp{}{agent}{}{}",
+            m.accel_status().map_or(String::new(), |s| format!("  [{s}]")),
             if joystick { "  [joystick: arrows, F11 off]" } else { "" },
             if capture.active() { "  [mouse captured: Ctrl+Cmd releases]" } else { "" });
         if new_title != title {
@@ -1290,6 +1304,17 @@ mod tests {
         assert!(p(&["--modem-deny", "bbs.local:23"]).is_err(), "names aren't deny entries: addresses are");
         assert!(p(&["--modem-allow", "127.0.0.1"]).is_err(), "the old flag is gone");
         assert!(p(&["--modem-pin", "bbs.example=/nonexistent.pem"]).is_err());
+    }
+
+    #[test]
+    fn an_accelerator_is_fitted_only_when_asked_for() {
+        let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
+        assert_eq!(build_machine(&p(&[]).unwrap()).unwrap().accel_status(), None);
+        let m = build_machine(&p(&["--accel", "zip:8:8"]).unwrap()).unwrap();
+        assert_eq!(m.accel_status().as_deref(), Some("ZipGS 8 MHz 8K"));
+        assert_eq!(build_machine(&p(&["--accel", "zip"]).unwrap()).unwrap().accel_status().as_deref(), Some("ZipGS 8 MHz 8K"));
+        assert!(p(&["--accel", "zip:8:12"]).is_err(), "checked when parsed");
+        assert!(p(&["--accel", "transwarp"]).is_err());
     }
 
     #[test]

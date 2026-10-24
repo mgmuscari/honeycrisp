@@ -218,7 +218,13 @@ fetch from the program bank).
 - **Web:** `Emulator::set_accel(spec)` in `web/src/lib.rs`, before power
   on. Preferences ▸ Accelerator (none / ZipGS, MHz, cache) in
   `web/www/main.js`, saved in `S.accel` and applied at power on, like RAM.
-- **Status line:** shows "ZipGS 8 MHz 8K" beside the RAM.
+- **Status line:** shows "ZipGS 8 MHz 8K" beside the RAM (web info bar
+  and summary; the desktop's window title, which has no RAM field).
+- **One spec everywhere:** `accel::from_spec` reads `none` or
+  `zip[:MHZ[:CACHE_KB]]` (MHz 1–20, cache 8/16/32/64) for `--accel`, the
+  launcher's `--accel zip:M:K` and the web's `S.accel`.
+  `Machine::set_accel` fits the card and resets (the card's power-on).
+  The launcher's menus offer 7/8/10/12/14/16 MHz and the four sizes.
 
 ## Consequences
 

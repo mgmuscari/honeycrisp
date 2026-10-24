@@ -205,6 +205,20 @@ impl Emulator {
         }
     }
 
+    /// Fit an accelerator card by spec (`none`, `zip[:MHZ[:CACHE_KB]]`):
+    /// the page calls it right after power on, like the RAM size. The card
+    /// and the machine power up together (a reset).
+    pub fn set_accel(&mut self, spec: &str) -> Result<(), String> {
+        let card = honeycrisp::accel::from_spec(spec)?;
+        self.m.set_accel(card);
+        Ok(())
+    }
+
+    /// The fitted card for the status line ("ZipGS 8 MHz 8K"), or "".
+    pub fn accel_status(&self) -> String {
+        self.m.accel_status().unwrap_or_default()
+    }
+
     /// Reset (F12): a running agent is killed first, as on the desktop.
     pub fn reset(&mut self) {
         self.agent_kill();
@@ -766,6 +780,21 @@ mod tests {
         page_types(&mut e, "iigs.shr()\r");
         for _ in 0..600 { if e.shr() { break; } e.run(1); }
         assert!(e.shr(), "on after iigs.shr()");
+    }
+
+    /// Preferences > Accelerator: the page fits the card right after
+    /// power on; the status line reads it back.
+    #[test]
+    fn an_accelerator_is_fitted_by_spec() {
+        let mut e = palimpsest();
+        assert_eq!(e.accel_status(), "");
+        e.set_accel("zip:12:32").unwrap();
+        assert_eq!(e.accel_status(), "ZipGS 12 MHz 32K");
+        assert!(e.set_accel("zip:12:5").is_err());
+        assert_eq!(e.accel_status(), "ZipGS 12 MHz 32K", "a bad spec changes nothing");
+        e.run(120);
+        e.set_accel("none").unwrap();
+        assert_eq!(e.accel_status(), "");
     }
 
     // ---- The modem: the tests play the page and the guest ----------------

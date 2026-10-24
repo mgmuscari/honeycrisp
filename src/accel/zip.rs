@@ -711,6 +711,19 @@ mod tests {
         assert!(m.cpu.cycles > 3 * 50_000, "{}", m.cpu.cycles);
     }
 
+    #[test]
+    fn zip_fitted_to_a_machine_powers_up_with_it() {
+        let mut m = crate::machine::Machine::new(vec![0; 0x2_0000], 2);
+        assert_eq!(m.accel_status(), None);
+        m.set_accel(crate::accel::from_spec("zip:16:32").unwrap());
+        assert_eq!(m.accel_status().as_deref(), Some("ZipGS 16 MHz 32K"));
+        unlock(&mut m.sys);
+        assert_eq!(m.sys.read(0x00_C059) & 0x04, 0, "a power-on reset, not a warm one");
+        assert_eq!(m.sys.read(0x00_C05B) & 0x03, 2, "32K");
+        m.set_accel(None);
+        assert_eq!(m.accel_status(), None);
+    }
+
     fn zip_of(s: &mut System) -> &mut Zip {
         let a: &mut dyn std::any::Any = s.accel.as_mut().unwrap().as_any();
         a.downcast_mut::<Zip>().unwrap()

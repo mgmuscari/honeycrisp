@@ -1,0 +1,137 @@
+// The accelerator preference (docs/design/accelerators.md U6), in headless
+// Chrome: Preferences > Accelerator > ZipGS 16 MHz 32K is saved, the
+// status line shows it, it survives a reload, and at power on the machine
+// has the card (the status line then reads the running core's card).
+//
+//   node scripts/web-accel-e2e.mjs [SHOTS_DIR]     (after scripts/build-web.sh)
+//
+// Chrome runs muted, always.
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+
+const root = new URL("..", import.meta.url).pathname;
+const site = process.env.SITE ?? join(root, "dist/web");
+const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const shots = process.argv[2] ?? mkdtempSync(join(tmpdir(), "honeycrisp-accel-"));
+mkdirSync(shots, { recursive: true });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let failed = 0;
+const check = (name, ok, detail = "") => {
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${ok || !detail ? "" : `: ${detail}`}`);
+  if (!ok) failed++;
+};
+if (!existsSync(join(site, "index.html"))) { console.error(`no ${site}: run scripts/build-web.sh first`); process.exit(1); }
+
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
+const server = createServer((req, res) => {
+  const path = join(site, decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/\/$/, "/index.html"));
+  if (!path.startsWith(site) || !existsSync(path)) { res.writeHead(404).end(); return; }
+  res.writeHead(200, { "Content-Type": TYPES[extname(path)] ?? "application/octet-stream" }).end(readFileSync(path));
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const origin = `http://127.0.0.1:${server.address().port}`;
+
+const profile = mkdtempSync(join(tmpdir(), "honeycrisp-accel-profile-"));
+const downloads = join(profile, "downloads");
+const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
+  "--no-default-browser-check", "--disable-gpu", "--mute-audio", "--hide-scrollbars", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+process.on("exit", () => chrome.kill("SIGKILL"));
+setTimeout(() => { console.log("FAIL the whole run took over 4 minutes"); process.exit(1); }, 4 * 60_000).unref();
+const wsUrl = await new Promise((resolve, reject) => {
+  let err = "";
+  chrome.stderr.on("data", (d) => { err += d; const m = err.match(/ws:\/\/\S+/); if (m) resolve(m[0]); });
+  chrome.on("exit", () => reject(new Error(`chrome exited: ${err.slice(0, 500)}`)));
+});
+const ws = new WebSocket(wsUrl);
+await new Promise((r) => ws.addEventListener("open", r));
+let nextId = 0;
+const pending = new Map();
+ws.addEventListener("message", (m) => {
+  const msg = JSON.parse(m.data);
+  if (msg.id && pending.has(msg.id)) { const { resolve, reject } = pending.get(msg.id); pending.delete(msg.id); msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result); }
+});
+const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+  const id = ++nextId;
+  pending.set(id, { resolve, reject });
+  ws.send(JSON.stringify({ id, method, params, sessionId }));
+});
+const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+const cdp = (method, params) => send(method, params, sessionId);
+await cdp("Page.enable");
+await cdp("Runtime.enable");
+await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads, eventsEnabled: true });
+
+async function page$(fn, ...args) {
+  const r = await cdp("Runtime.evaluate", { expression: `(${fn})(...${JSON.stringify(args)})`, awaitPromise: true, returnByValue: true, userGesture: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+  return r.result.value;
+}
+async function until(what, fn, ms = 30_000) {
+  const t = Date.now();
+  for (;;) {
+    if (await page$(fn).catch(() => null)) return;
+    if (Date.now() - t > ms) throw new Error(`timed out waiting for ${what}`);
+    await sleep(100);
+  }
+}
+const READY = `() => !!window.honeycrisp && document.getElementById("win-machine").classList.contains("front")`;
+async function load() {
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await cdp("Page.navigate", { url: `${origin}/` });
+  await sleep(300);
+  await until("the page", READY);
+  await sleep(200);
+}
+async function shot(name) {
+  const { data } = await cdp("Page.captureScreenshot", { format: "png" });
+  const path = join(shots, `${name}.png`);
+  writeFileSync(path, Buffer.from(data, "base64"));
+  return path;
+}
+const status = () => page$(`() => document.getElementById("info-accel").dataset.text ?? ""`);
+const saved = () => page$(`() => JSON.parse(localStorage.getItem("honeycrisp.settings") ?? "{}").accel ?? null`);
+/** Click the element under `sel` whose drawn text is `text`. */
+const clickText = (sel, text) => page$(`(sel, text) => {
+  const el = [...document.querySelectorAll(sel)].find((e) => (e.querySelector(".t")?.dataset.text ?? e.dataset.text) === text);
+  if (!el) return false;
+  el.click();
+  return true;
+}`, sel, text);
+
+await page$(`async () => { try { localStorage.clear(); } catch {} return true; }`).catch(() => {});
+await load();
+check("no card by default", (await status()) === "" && (await saved()) === null, `${await status()} / ${await saved()}`);
+
+// Preferences > Accelerator: ZipGS, 16 MHz, 32K.
+await page$(`() => { document.querySelector('li[data-act="prefs"]').click(); return true; }`);
+await until("the Preferences dialog", `() => document.querySelectorAll('input[name="accel"]').length === 2`);
+await page$(`() => { const r = document.querySelectorAll('input[name="accel"]')[1]; r.checked = true; r.dispatchEvent(new Event("change")); return true; }`);
+await page$(`() => { document.querySelector('button[aria-label="ZipGS clock"]').click(); return true; }`);
+check("the clock menu offers 16 MHz", await clickText(".popup-list li", "16 MHz"));
+await page$(`() => { document.querySelector('button[aria-label="ZipGS cache"]').click(); return true; }`);
+check("the cache menu offers 32K", await clickText(".popup-list li", "32K cache"));
+console.log(`     ${await shot("accel-preferences")}`);
+check("Accept", await clickText("button.btn", "Accept"));
+await sleep(200);
+check("saved as the core's spec", (await saved()) === "zip:16:32", String(await saved()));
+check("the status line shows the chosen card", (await status()) === "ZipGS 16 MHz 32K", await status());
+
+await load();
+check("it survives a reload", (await saved()) === "zip:16:32" && (await status()) === "ZipGS 16 MHz 32K", `${await saved()} / ${await status()}`);
+
+// Power on: the running machine has the card.
+await page$(`() => { document.querySelector('li[data-act="power"]').click(); return true; }`);
+await until("the machine running", `() => window.honeycrisp.running`).catch(async (e) => {
+  console.log(`     dialog: ${await page$(`() => [...document.querySelectorAll("#dialog .t")].map((t) => t.dataset.text).join(" | ")`)}`);
+  throw e;
+});
+await sleep(1000);
+check("the running core reports the card", (await status()) === "ZipGS 16 MHz 32K", await status());
+console.log(`     ${await shot("accel-running")}`);
+
+console.log(failed ? `${failed} FAILED` : "all passed");
+process.exit(failed ? 1 : 0);

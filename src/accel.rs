@@ -71,6 +71,29 @@ pub enum Spend {
     Transparent,
 }
 
+/// The card a spec names: `none` (or empty), or `zip[:MHZ[:CACHE_KB]]`
+/// (default 8 MHz, 8K; MHz 1-20, cache 8, 16, 32 or 64). The desktop's
+/// `--accel`, the launcher and the web's Preferences all speak it.
+pub fn from_spec(spec: &str) -> Result<Option<Box<dyn Accelerator>>, String> {
+    let mut parts = spec.trim().split(':');
+    match parts.next().unwrap_or("") {
+        "" | "none" => Ok(None),
+        "zip" => {
+            let mut num = |what: &str, default: u32, ok: &dyn Fn(u32) -> bool| -> Result<u32, String> {
+                match parts.next() {
+                    None => Ok(default),
+                    Some(v) => v.parse().ok().filter(|n| ok(*n)).ok_or(format!("accelerator {spec}: bad {what} {v}")),
+                }
+            };
+            let mhz = num("MHz (1-20)", 8, &|n| (1..=20).contains(&n))?;
+            let kb = num("cache size (8, 16, 32 or 64 KB)", 8, &|n| matches!(n, 8 | 16 | 32 | 64))?;
+            if parts.next().is_some() { return Err(format!("accelerator {spec}: zip[:MHZ[:CACHE_KB]]")); }
+            Ok(Some(Box::new(zip::Zip::new(zip::ZipConfig::new(mhz as u64 * 1_000_000, kb)))))
+        }
+        other => Err(format!("unknown accelerator {other} (none, zip[:MHZ[:CACHE_KB]])")),
+    }
+}
+
 /// A card's CPU clock, in 14M ticks. Card clocks (oscillator ÷ 4) don't
 /// divide 14M, so the clock keeps an exact rational edge time: `base +
 /// frac / den` ticks, `den` = hz × (16 − step), one cycle = 16 ×
@@ -182,6 +205,19 @@ pub trait Accelerator {
 mod tests {
     use super::*;
     use crate::timing::TICKS_PER_SECOND;
+
+    #[test]
+    fn accel_specs_name_a_card() {
+        assert!(from_spec("none").unwrap().is_none());
+        assert!(from_spec("").unwrap().is_none());
+        let d = |spec: &str| from_spec(spec).unwrap().unwrap().describe();
+        assert_eq!(d("zip"), "ZipGS 8 MHz 8K");
+        assert_eq!(d("zip:16"), "ZipGS 16 MHz 8K");
+        assert_eq!(d("zip:12:64"), "ZipGS 12 MHz 64K");
+        for bad in ["zip:16:12", "zip:0", "zip:x", "zip:8:8:1", "turbo"] {
+            assert!(from_spec(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn accel_clock_8mhz_for_a_second_lands_on_a_second() {

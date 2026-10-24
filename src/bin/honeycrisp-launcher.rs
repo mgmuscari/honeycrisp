@@ -253,7 +253,22 @@ struct Config {
     /// default, is ignored: it never becomes a deny list.)
     #[serde(default)]
     modem_deny: String,
+    /// Some = a ZipGS accelerator card (accel_args). None by default.
+    #[serde(default)]
+    accel: Option<ZipSettings>,
 }
+
+/// A ZipGS (docs/design/accelerators.md): its clock and cache size.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct ZipSettings {
+    mhz: u32,
+    cache_kb: u32,
+}
+
+/// The menus' choices: the clocks Zip sold and users ran (FAQ Q14,
+/// research §5), and the four cache sizes.
+const ZIP_MHZ: [u32; 6] = [7, 8, 10, 12, 14, 16];
+const ZIP_CACHE_KB: [u32; 4] = [8, 16, 32, 64];
 
 impl Config {
     fn new(name: &str) -> Self {
@@ -280,6 +295,7 @@ impl Config {
             deck: false,
             modem: false,
             modem_deny: String::new(),
+            accel: None,
         }
     }
 }
@@ -522,6 +538,13 @@ fn log_path(cfg: &Config) -> PathBuf {
 /// Threadsnake's `import deck` looks ('/DECK' in sys.path). Refused when
 /// drive 2 already holds a disk.
 /// The modem: off unless switched on; a deny list rides along.
+fn accel_args(cfg: &Config) -> Vec<String> {
+    match cfg.accel {
+        Some(z) => vec!["--accel".into(), format!("zip:{}:{}", z.mhz, z.cache_kb)],
+        None => Vec::new(),
+    }
+}
+
 fn modem_args(cfg: &Config) -> Vec<String> {
     if !cfg.modem { return Vec::new(); }
     let deny = cfg.modem_deny.trim();
@@ -561,6 +584,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     }
     cmd.args(deck_args(cfg, &support_dir())?);
     cmd.args(modem_args(cfg));
+    cmd.args(accel_args(cfg));
     if cfg.joystick {
         cmd.arg("--joystick");
     }
@@ -911,6 +935,33 @@ impl App {
                         }
                     }
                 });
+            ui.end_row();
+
+            ui.label("Accelerator");
+            ui.horizontal(|ui| {
+                let on = cfg.accel.is_some();
+                egui::ComboBox::from_id_salt("accel")
+                    .selected_text(if on { "ZipGS" } else { "None" })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(!on, "None").clicked() && on { cfg.accel = None; changed = true; }
+                        if ui.selectable_label(on, "ZipGS").on_hover_text("A ZipGS accelerator: its own 65816 and cache, in the CPU socket").clicked() && !on {
+                            cfg.accel = Some(ZipSettings { mhz: 8, cache_kb: 8 });
+                            changed = true;
+                        }
+                    });
+                if let Some(z) = &mut cfg.accel {
+                    egui::ComboBox::from_id_salt("accel-mhz").selected_text(format!("{} MHz", z.mhz)).show_ui(ui, |ui| {
+                        for mhz in ZIP_MHZ {
+                            if ui.selectable_value(&mut z.mhz, mhz, format!("{mhz} MHz")).changed() { changed = true; }
+                        }
+                    });
+                    egui::ComboBox::from_id_salt("accel-cache").selected_text(format!("{}K cache", z.cache_kb)).show_ui(ui, |ui| {
+                        for kb in ZIP_CACHE_KB {
+                            if ui.selectable_value(&mut z.cache_kb, kb, format!("{kb}K cache")).changed() { changed = true; }
+                        }
+                    });
+                }
+            });
             ui.end_row();
 
             ui.label("Monitor");
@@ -1307,6 +1358,24 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.configs[0].disks[1].as_deref(), Some("/x/b.po"));
         assert_eq!(back.configs[0].changes, Changes::Original);
+    }
+
+    #[test]
+    fn an_accelerator_is_off_by_default_and_passes_its_spec() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        let c = &saved.configs[0];
+        assert!(c.accel.is_none() && accel_args(c).is_empty(), "old settings: no card");
+        assert!(accel_args(&Config::new("x")).is_empty(), "new machines: no card");
+        let zip = Config { accel: Some(ZipSettings { mhz: 16, cache_kb: 64 }), ..c.clone() };
+        assert_eq!(accel_args(&zip), ["--accel", "zip:16:64"]);
+        // The emulator accepts every spec the launcher's menus can make.
+        for mhz in ZIP_MHZ { for kb in ZIP_CACHE_KB {
+            let c = Config { accel: Some(ZipSettings { mhz, cache_kb: kb }), ..c.clone() };
+            assert!(honeycrisp::accel::from_spec(&accel_args(&c)[1]).unwrap().is_some());
+        } }
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&Saved { configs: vec![zip], selected: 0 }).unwrap()).unwrap();
+        assert_eq!(back.configs[0].accel, Some(ZipSettings { mhz: 16, cache_kb: 64 }), "saved and read back");
     }
 
     #[test]

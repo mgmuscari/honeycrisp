@@ -26,6 +26,19 @@ const monitorLabel = ([name, label]) => NEUTRAL[name] ?? label;
 const DEFAULT_LEVEL = { psu: 0.4, buzz: 0.5 };
 const RAM = [[256, "256K"], [1152, "1.1 MB (1 MB card)"], [4224, "4.1 MB"], [8320, "8.1 MB"]];
 const ramLabel = (kb) => kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb}K`;
+// An accelerator card (docs/design/accelerators.md), saved as the spec the
+// core reads: "none" or "zip:MHZ:CACHE_KB".
+const ZIP_MHZ = [7, 8, 10, 12, 14, 16], ZIP_KB = [8, 16, 32, 64];
+function zipOf(spec) {
+  const [kind, mhz, kb] = String(spec ?? "none").split(":");
+  return kind === "zip" ? { mhz: Number(mhz || 8), kb: Number(kb || 8) } : null;
+}
+/** The status line's name for the card: the running machine's, else the chosen one's. */
+function accelLabel() {
+  if (emu) return emu.accel_status();
+  const z = zipOf(S.accel);
+  return z ? `ZipGS ${z.mhz} MHz ${z.kb}K` : "";
+}
 
 // ADB modifier bits ($C025).
 const SHIFT = 0x01, CONTROL = 0x02, CAPS = 0x04, KEYPAD = 0x10, OPTION = 0x40, COMMAND = 0x80;
@@ -63,6 +76,7 @@ function refresh() {
   ui.setText($("label-monitor"), S.monitor === "rgb" ? "RGB" : S.monitor.replace(/^./, (c) => c.toUpperCase()));
   ui.setText($("info-rom"), slotLabel("rom"));
   ui.setText($("info-ram"), ramLabel(S.ram));
+  ui.setText($("info-accel"), accelLabel());
   ui.setText($("power-item"), emu ? "Power Off" : "Power On");
   $("btn-joystick").classList.toggle("on", S.joystick);
   $("win-machine").classList.toggle("running", !!emu);
@@ -70,6 +84,7 @@ function refresh() {
   const sum = $("summary");
   sum.replaceChildren(
     ui.t("ROM"), ui.t(slotLabel("rom")), ui.t("Memory"), ui.t(ramLabel(S.ram)),
+    ui.t("Accelerator"), ui.t(accelLabel() || "none"),
     ui.t("Disk 1"), ui.t(files.disk0?.name ?? "none"), ui.t("Disk 2"), ui.t(files.disk1?.name ?? "none"),
     ui.t("Board"), ui.t(slotLabel("board")),
   );
@@ -311,6 +326,8 @@ async function powerOn() {
   try {
     emu = new Emulator(files.rom?.bytes, S.ram, Date.now() / 1000);
     appleRom = !!files.rom;
+    // The card powers up with the machine, before anything else goes in.
+    if (zipOf(S.accel)) try { emu.set_accel(S.accel); } catch (e) { note(String(e)); }
     // Pythia's card goes in at power on, so the guest sees it at boot.
     card = pythiaSetUp();
     if (card) emu.insert_pythia();
@@ -637,6 +654,14 @@ async function preferences() {
   const applied = await ui.dialog((inner, done) => {
     const memory = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Memory")),
       RAM.map(([kb, label]) => ui.radio("ram", label, draft.ram === kb, () => { draft.ram = kb; })));
+    const zip = zipOf(draft.accel) ?? { mhz: 8, kb: 8 };
+    const setZip = () => { draft.accel = `zip:${zip.mhz}:${zip.kb}`; };
+    const accel = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Accelerator")),
+      ui.radio("accel", "None", !zipOf(draft.accel), () => { draft.accel = "none"; }),
+      ui.radio("accel", "ZipGS", !!zipOf(draft.accel), setZip),
+      ui.el("div", { class: "row" },
+        ui.popup(ZIP_MHZ.map((m) => [m, `${m} MHz`]), zip.mhz, (v) => { zip.mhz = v; if (zipOf(draft.accel)) setZip(); }, "ZipGS clock"),
+        ui.popup(ZIP_KB.map((k) => [k, `${k}K cache`]), zip.kb, (v) => { zip.kb = v; if (zipOf(draft.accel)) setZip(); }, "ZipGS cache")));
     const monitor = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Monitor")),
       CAT.monitors.map((m) => ui.radio("monitor", monitorLabel(m), draft.monitor === m[0], () => { draft.monitor = m[0]; })));
     const tube = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Tube")),
@@ -648,8 +673,8 @@ async function preferences() {
       ui.el("div", { class: "row" }, ui.button("Forget Them Now", () => forget())));
     inner.append(
       ui.el("h2", {}, ui.t("Honeycrisp Preferences", "b")),
-      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, monitor, tube), ui.el("div", {}, crt, snd, files, setupsBox(draft, () => done(null)))),
-      ui.el("p", { class: "note" }, ui.t(emu ? "Memory changes take effect at the next power on." : "")),
+      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, accel, monitor, tube), ui.el("div", {}, crt, snd, files, setupsBox(draft, () => done(null)))),
+      ui.el("p", { class: "note" }, ui.t(emu ? "Memory and accelerator changes take effect at the next power on." : "")),
       ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Accept", () => done(draft), "default")),
     );
     return { cancelValue: null };
