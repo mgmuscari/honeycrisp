@@ -645,27 +645,32 @@ function faultRows(list, current, label = (x) => x[1]) {
 }
 
 /** Preferences > Accelerator: None or a model, its clock and cache, and
- * its DIP switches, all from the core's catalog. */
+ * its DIP switches, all from the core's catalog. The card's own controls
+ * are off while None is chosen. */
 function accelPrefs(draft) {
   const chosen = accel.parse(draft.accel, ACCEL);
   const c = accel.controls(ACCEL, chosen);
   const zip = chosen ?? accel.parse(c.models[0][0], ACCEL);
   const save = () => { draft.accel = accel.format(zip); };
+  const inputs = [];
+  const own = (el) => { inputs.push(...el.querySelectorAll("input, button")); if (el.matches("button")) inputs.push(el); return el; };
+  const enable = (on) => { for (const i of inputs) i.disabled = !on; };
   const box = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Accelerator")),
-    ui.radio("accel", "None", !chosen, () => { draft.accel = "none"; }),
+    ui.radio("accel", "None", !chosen, () => { draft.accel = "none"; enable(false); }),
     c.models.map(([name, label, about]) => {
-      const r = ui.radio("accel", label, chosen?.model === name, () => { zip.model = name; save(); });
+      const r = ui.radio("accel", label, chosen?.model === name, () => { zip.model = name; save(); enable(true); });
       r.title = about;
       return r;
     }),
     ui.el("div", { class: "row" },
-      ui.popup(c.mhz, zip.mhz, (v) => { zip.mhz = v; if (accel.parse(draft.accel, ACCEL)) save(); }, "ZipGS clock"),
-      ui.popup(c.kb, zip.kb, (v) => { zip.kb = v; if (accel.parse(draft.accel, ACCEL)) save(); }, "ZipGS cache")),
+      own(ui.popup(c.mhz, zip.mhz, (v) => { zip.mhz = v; save(); }, "ZipGS clock")),
+      own(ui.popup(c.kb, zip.kb, (v) => { zip.kb = v; save(); }, "ZipGS cache"))),
     c.switches.map((s) => {
-      const l = ui.check(s.label, s.on, (on) => { accel.setSwitch(zip, ACCEL, s.name, on); if (accel.parse(draft.accel, ACCEL)) save(); });
+      const l = own(ui.check(s.label, s.on, (on) => { accel.setSwitch(zip, ACCEL, s.name, on); save(); }));
       l.title = s.about;
       return l;
     }));
+  enable(!!chosen);
   return box;
 }
 

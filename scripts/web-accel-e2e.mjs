@@ -108,8 +108,17 @@ check("no card by default", (await status()) === "" && (await saved()) === null,
 
 // Preferences > Accelerator: ZipGS, 16 MHz, 32K.
 await page$(`() => { document.querySelector('li[data-act="prefs"]').click(); return true; }`);
-await until("the Preferences dialog", `() => document.querySelectorAll('input[name="accel"]').length === 2`);
+await until("the Preferences dialog", `() => document.querySelectorAll('input[name="accel"]').length >= 2`);
+// The card's own controls are off while None is chosen.
+const cardControls = `() => [document.querySelector('button[aria-label="ZipGS clock"]'), document.querySelector('button[aria-label="ZipGS cache"]'),
+  ...[...document.querySelectorAll("label.check")].filter((l) => l.closest("fieldset")?.querySelector("legend .t")?.dataset.text === "Accelerator").map((l) => l.querySelector("input"))]
+  .map((e) => e ? e.disabled : "missing")`;
+const none = await page$(cardControls);
+check("with None, the clock, cache and switches are off", none.length > 2 && none.every((d) => d === true), JSON.stringify(none));
+console.log(`     ${await shot("accel-none")}`);
 await page$(`() => { const r = document.querySelectorAll('input[name="accel"]')[1]; r.checked = true; r.dispatchEvent(new Event("change")); return true; }`);
+const on = await page$(cardControls);
+check("with a card, they're on", on.every((d) => d === false), JSON.stringify(on));
 await page$(`() => { document.querySelector('button[aria-label="ZipGS clock"]').click(); return true; }`);
 check("the clock menu offers 16 MHz", await clickText(".popup-list li", "16 MHz"));
 await page$(`() => { document.querySelector('button[aria-label="ZipGS cache"]').click(); return true; }`);

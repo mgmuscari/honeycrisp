@@ -169,6 +169,8 @@ input[type=text] { font: 14px monospace; border: var(--u) solid #000; padding: v
 }
 .radio input:checked + .box { box-shadow: inset 0 0 0 calc(1.5 * var(--u)) #fff, inset 0 0 0 calc(5 * var(--u)) #000; }
 .check input:focus-visible + .box, .radio input:focus-visible + .box { outline: var(--u) dotted #000; outline-offset: var(--u); }
+/* A control that does not apply right now (an accelerator's, with None chosen): greyed. */
+.check:has(input:disabled), .radio:has(input:disabled), .popup:disabled { opacity: .35; }
 input[type=range] { width: calc(46 * var(--u)); accent-color: #000; }
 
 .list { border: var(--u) solid #000; min-height: calc(36 * var(--u)); max-height: calc(60 * var(--u)); overflow: auto; margin-bottom: calc(3 * var(--u)); }
