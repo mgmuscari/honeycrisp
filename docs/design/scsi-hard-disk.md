@@ -169,6 +169,11 @@ unit numbering follows ProDOS's: a slot gives two units per ProDOS's call
   disk-library lesson, `docs/design/disk-library.md`). Big images
   (160 MB) must be stored only when the user has Remember on, and a
   quota failure is reported, never swallowed.
+- **GS/OS needs Apple's SCSI drivers for this card.** Users install
+  SCSI.Manager and SCSIHD.Driver from Apple's SCSI Card Utilities disk
+  (its Installer and HD.DRIVER script), as on a real IIgs. Honeycrisp
+  never bundles them. ProDOS 8 and Palimpsest need nothing: they call the
+  card's firmware.
 - **Palimpsest stays ROM-agnostic about SCSI.** It calls the card's
   firmware entry, so a fault in the card model shows up in ProDOS and
   GS/OS too. There's one model to fix, not two.
@@ -202,13 +207,20 @@ unit numbering follows ProDOS's: a slot gives two units per ProDOS's call
    - each partition is a valid ProDOS volume (checked with the existing
      `honeycrisp-disk --check`).
 4. **U4, the card under the real ROM** (`tests/scsi_card.rs`; skips without
-   `roms/rom01.bin` or `roms/341-0437-A.bin`):
-   - ROM 01's slot scan boots ProDOS from a hard disk: GS/OS
-     `System.Disk` content copied onto an `.hda`, or the boot is shown via
-     ProDOS 8;
-   - GS/OS 6.0.4 from floppy mounts the hard disk's partitions through the
-     generated driver, and the Finder shows the volumes (screenshot);
-   - a file written under GS/OS is readable after save and reload.
+   the ROMs, GS/OS 6.0.4 and the SCSI Card Utilities 2.0 disk). **GS/OS
+   won't use its generated driver for this card** (measured, mailbox #22):
+   it stops with "SCSI device requires a driver" until Apple's
+   SCSI.Manager (SystemTools1) and SCSIHD.Driver (SCSI Card Utilities 2.0)
+   are in SYSTEM/DRIVERS. The tests install both into a *test copy* of
+   System.Disk:
+   - ROM 01's slot scan boots ProDOS 8 from the hard disk; a file saved
+     there survives the card's save and a fresh boot of the saved image;
+   - stock System.Disk on the hard disk loads as far as GS/OS's driver
+     message;
+   - ROM 01 and ROM 03 boot GS/OS with Apple's drivers from the hard disk
+     to the Finder;
+   - GS/OS from floppy, with the drivers, shows a blank 80 MB disk's
+     partitions in the Finder (screenshot).
 5. **U5, Apple's own utility:** HD SC Setup / HD SC Partition (High-Speed
    SCSI Card Utilities disk; Maddy supplies it to `roms/scsi/`) sees the
    drive, and partitions and initialises a blank `.hda`. GS/OS then mounts

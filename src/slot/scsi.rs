@@ -1,0 +1,338 @@
+//! The Apple II SCSI Card, rev C (ROM 341-0437-A): an NCR 5380, 8K of
+//! RAM and 16K of ROM.
+//!
+//! Tags: [TR] the *Apple II SCSI Card Technical Reference* (A2G0029);
+//! [SCH-GG] GGLabs' published schematic of their rev C re-engineering
+//! (A2SCSI rev A00), read for the wiring Apple's manual doesn't give;
+//! [ROM] what the card's own firmware does (the gorlik disassembly of
+//! 341-0437-A). Mailbox #19 has the reading.
+//!
+//! | `$C0nX` | [TR] Table 2-1 | here |
+//! |---|---|---|
+//! | 0-7 | 5380 registers | `Ncr5380::read/write` |
+//! | 8 | PDMA/DACK | one DACK cycle; nothing moves with DRQ low |
+//! | 9 | SCSI ID switch | ID 7: `$80` |
+//! | A | bank select | write-only latch: bits 0-3 ROM bank, 4-6 RAM bank |
+//! | B | reset 5380 | any access |
+//! | D | PDMA enable | no effect ([SCH-GG] the decoder's output is unconnected) |
+//! | E | DRQ on D7 | D0-D6 read 0 |
+//!
+//! `$Cn00-$CnFF` is ROM offset 0-255 of bank 0 or 8 (bank bit 3 is ROM A13,
+//! which IOSEL doesn't gate [SCH-GG]). `$C800-$CBFF` is the selected 1K of
+//! RAM, `$CC00-$CFFF` the selected 1K of ROM [TR pp. 5-8, Figure 2-4
+//! (RAM bank bits 6-4, ROM bank 3-0) and Table 2-1; ROM: code runs at
+//! $CC00, tables at $C831].
+
+use crate::scsi::apm::{self, HdImage};
+use crate::scsi::disk::Disk;
+use crate::scsi::ncr5380::Ncr5380;
+use crate::scsi::Target;
+use crate::slot::SlotCard;
+
+pub const ROM_SIZE: usize = 0x4000;
+const RAM_SIZE: usize = 0x2000;
+/// The card's own SCSI ID: [SCH-GG] U17 reads the ID switch inverted, and
+/// the ROM ORs `$C0n9` into the selection byte [ROM bank 0 $CECC], so ID 7
+/// reads `$80`.
+pub const HOST_ID: u8 = 7;
+/// Where the card goes unless told otherwise: the boot scan's first slot.
+pub const DEFAULT_SLOT: usize = 7;
+
+pub struct ScsiCard {
+    rom: Vec<u8>,
+    ram: Vec<u8>,
+    /// [SCH-GG] U15 74LS273, cleared by /RST.
+    bank: u8,
+    chip: Ncr5380,
+    /// How each ID's disk goes back to its file.
+    images: [Option<HdImage>; 7],
+}
+
+impl ScsiCard {
+    /// A card with `rom` (341-0437-A, 16K).
+    pub fn new(rom: Vec<u8>) -> Result<ScsiCard, String> {
+        if rom.len() != ROM_SIZE {
+            return Err(format!("the SCSI card ROM is {ROM_SIZE} bytes, not {}", rom.len()));
+        }
+        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default() })
+    }
+
+    /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6).
+    pub fn attach(&mut self, id: u8, file: Vec<u8>) -> Result<(), String> {
+        if id >= HOST_ID {
+            return Err(format!("SCSI ID {id} is the card's own; disks take 0-6"));
+        }
+        let (disk, img) = apm::open(file)?;
+        self.chip.attach(Box::new(Target::new(id, disk)))?;
+        self.images[id as usize] = Some(img);
+        Ok(())
+    }
+
+    /// Take the disk at `id` off the bus (refused mid-transfer).
+    pub fn detach(&mut self, id: u8) -> Result<(), String> {
+        self.chip.detach(id)?;
+        self.images[id as usize] = None;
+        Ok(())
+    }
+
+    pub fn ids(&self) -> Vec<u8> {
+        self.chip.ids()
+    }
+
+    fn disk_mut(&mut self, id: u8) -> Option<&mut Disk> {
+        let t = self.chip.target_mut(id)?.as_any_mut()?;
+        t.downcast_mut::<Target<Disk>>().map(|t| &mut t.dev)
+    }
+
+    /// Whether the guest has changed the disk at `id` since the last save.
+    pub fn dirty(&mut self, id: u8) -> bool {
+        self.disk_mut(id).is_some_and(|d| d.dirty())
+    }
+
+    /// The file for the disk at `id`, in the form it came in; marks it clean.
+    pub fn save(&mut self, id: u8) -> Option<Result<Vec<u8>, String>> {
+        let img = self.images.get(id as usize)?.clone()?;
+        let d = self.disk_mut(id)?;
+        let r = img.save(d);
+        if r.is_ok() { d.clean(); }
+        Some(r)
+    }
+
+    pub fn chip(&mut self) -> &mut Ncr5380 {
+        &mut self.chip
+    }
+}
+
+impl SlotCard for ScsiCard {
+    fn devsel(&mut self, reg: u8, write: Option<u8>, _now: u64) -> u8 {
+        match (reg, write) {
+            (0..=7, Some(v)) => { self.chip.write(reg, v); 0 }
+            (0..=7, None) => self.chip.read(reg),
+            (8, Some(v)) => { self.chip.dack_write(v, false); 0 }
+            (8, None) => self.chip.dack_read(false),
+            (9, _) => 1 << HOST_ID,
+            (0xA, Some(v)) => { self.bank = v; 0 }
+            (0xB, _) => { self.chip.reset(); 0 }
+            // [SCH-GG] only D7 is driven. NOT-FROM-SCHEMATIC: D0-D6 float;
+            // the ROM tests the sign bit alone.
+            (0xE, None) => (self.chip.drq() as u8) << 7,
+            _ => 0,
+        }
+    }
+
+    fn iosel(&mut self, off: u8, _write: Option<u8>, _now: u64) -> u8 {
+        self.rom[((self.bank & 0x08) as usize) << 10 | off as usize]
+    }
+
+    fn iostrobe(&mut self, off: u16, write: Option<u8>, _now: u64) -> u8 {
+        let off = off as usize & 0x7FF;
+        if off < 0x400 {
+            let a = ((self.bank >> 4) & 7) as usize * 0x400 + off;
+            if let Some(v) = write { self.ram[a] = v; }
+            self.ram[a]
+        } else {
+            self.rom[(self.bank & 0x0F) as usize * 0x400 + off - 0x400]
+        }
+    }
+
+    /// /RST: the bank latch clears and the 5380 resets [SCH-GG]; the RAM,
+    /// which holds the firmware's tables, keeps its contents (#6).
+    fn reset(&mut self) {
+        self.bank = 0;
+        self.chip.reset();
+    }
+
+    fn debug_state(&self) -> String {
+        format!("scsi bank={:02X} drq={}", self.bank, self.chip.drq())
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scsi::disk::BLOCK;
+    use crate::scsi::ncr5380::{cbs, icr, mode};
+    use crate::scsi::Phase;
+
+    /// A ROM whose every byte names its bank and offset: bank << 4 | low
+    /// nibble of the offset, so a read shows where it came from.
+    fn rom() -> Vec<u8> {
+        (0..ROM_SIZE).map(|a| ((a / 0x400) as u8) << 4 | (a & 0x0F) as u8).collect()
+    }
+
+    fn card() -> ScsiCard {
+        ScsiCard::new(rom()).unwrap()
+    }
+
+    #[test]
+    fn scsi_card_wants_a_16k_rom() {
+        assert!(ScsiCard::new(vec![0; 0x2000]).is_err());
+        assert!(ScsiCard::new(vec![0; ROM_SIZE]).is_ok());
+    }
+
+    #[test]
+    fn scsi_card_cn00_is_bank_0_or_8_by_bit_3() {
+        let mut c = card();
+        assert_eq!(c.iosel(0x05, None, 0), 0x05);
+        c.devsel(0xA, Some(0x03), 0);
+        assert_eq!(c.iosel(0x05, None, 0), 0x05, "ROM A10-A12 gated by IOSEL");
+        c.devsel(0xA, Some(0x0B), 0);
+        assert_eq!(c.iosel(0x05, None, 0), 0x85, "A13 isn't [SCH-GG]");
+    }
+
+    #[test]
+    fn scsi_card_cc00_is_the_rom_bank_and_c800_the_ram_bank() {
+        let mut c = card();
+        for b in 0..16u8 {
+            c.devsel(0xA, Some(b), 0);
+            assert_eq!(c.iostrobe(0x400 + 0x13, None, 0), b << 4 | 3, "ROM bank {b}");
+        }
+        c.iostrobe(0x400, Some(0xFF), 0);
+        assert_eq!(c.iostrobe(0x400, None, 0), 0xF0, "ROM ignores writes");
+        for rb in 0..8u8 {
+            c.devsel(0xA, Some(rb << 4), 0);
+            c.iostrobe(0x031, Some(0x40 + rb), 0);
+        }
+        for rb in 0..8u8 {
+            c.devsel(0xA, Some(rb << 4 | 5), 0);
+            assert_eq!(c.iostrobe(0x031, None, 0), 0x40 + rb, "RAM bank {rb}, whatever the ROM bank");
+        }
+    }
+
+    #[test]
+    fn scsi_card_reset_clears_the_bank_and_keeps_the_ram() {
+        let mut c = card();
+        c.devsel(0xA, Some(0x10), 0);
+        c.iostrobe(0x100, Some(0x5A), 0);
+        c.devsel(0xA, Some(0x17), 0);
+        c.devsel(1, Some(icr::ATN), 0);
+        c.reset();
+        assert_eq!(c.devsel(1, None, 0), 0, "the 5380 reset");
+        assert_eq!(c.iostrobe(0x400, None, 0), 0x00, "ROM bank 0");
+        c.devsel(0xA, Some(0x10), 0);
+        assert_eq!(c.iostrobe(0x100, None, 0), 0x5A, "#6: RAM survives /RST");
+    }
+
+    #[test]
+    fn scsi_card_id_switch_reset_and_spare_registers() {
+        let mut c = card();
+        assert_eq!(c.devsel(9, None, 0), 0x80);
+        c.devsel(1, Some(icr::SEL), 0);
+        assert_eq!(c.devsel(4, None, 0) & cbs::SEL, cbs::SEL);
+        c.devsel(0xB, None, 0);
+        assert_eq!(c.devsel(4, None, 0), 0, "$C0nB resets the 5380");
+        for r in [0xC, 0xD, 0xF] {
+            c.devsel(r, Some(0xFF), 0);
+            assert_eq!(c.devsel(r, None, 0), 0);
+        }
+        assert!(!c.irq(), "[SCH-GG] the 5380's INT isn't wired");
+    }
+
+    /// Select `id` and send `cdb`, by PIO, as the ROM does.
+    fn command(c: &mut ScsiCard, id: u8, cdb: &[u8]) {
+        c.devsel(3, Some(0), 0);
+        c.devsel(0, Some(0x80 | 1 << id), 0);
+        c.devsel(1, Some(icr::DBUS | icr::SEL), 0);
+        assert!(c.devsel(4, None, 0) & cbs::BSY != 0, "ID {id} answers");
+        c.devsel(1, Some(0), 0);
+        for &b in cdb {
+            assert_eq!(c.devsel(4, None, 0) & (cbs::REQ | 0x1C), cbs::REQ | (Phase::Command as u8) << 2);
+            c.devsel(3, Some(Phase::Command as u8), 0);
+            c.devsel(0, Some(b), 0);
+            c.devsel(1, Some(icr::DBUS), 0);
+            c.devsel(1, Some(icr::DBUS | icr::ACK), 0);
+            c.devsel(1, Some(0), 0);
+        }
+    }
+
+    fn pio_in(c: &mut ScsiCard) -> u8 {
+        let v = c.devsel(0, None, 0);
+        c.devsel(1, Some(icr::ACK), 0);
+        c.devsel(1, Some(0), 0);
+        v
+    }
+
+    #[test]
+    fn scsi_card_pdma_reads_a_block_through_c0n8_with_drq_on_d7() {
+        let mut c = card();
+        let mut vol = crate::prodos::build(&[], "PDMA", 280).unwrap();
+        vol[5 * BLOCK..6 * BLOCK].iter_mut().enumerate().for_each(|(i, b)| *b = (i * 5) as u8);
+        c.attach(0, vol.clone()).unwrap();
+        assert!(c.attach(7, vol.clone()).is_err(), "#18: the card's own ID");
+        assert!(c.attach(0, vol.clone()).is_err(), "taken");
+        // READ(6) of the volume's block 5 (block 8 behind the 3-block map).
+        command(&mut c, 0, &[0x08, 0, 0, 8, 1, 0]);
+        assert_eq!(c.devsel(0xE, None, 0), 0, "no DMA yet: DRQ low");
+        assert_eq!(c.devsel(8, None, 0), 0, "#6: DRQ low moves nothing");
+        // [ROM bank 1 FN_61] TCR = DATA IN, DMA mode, start initiator receive.
+        c.devsel(3, Some(Phase::DataIn as u8), 0);
+        c.devsel(0xD, Some(2), 0);
+        c.devsel(2, Some(mode::DMA), 0);
+        c.devsel(7, Some(0), 0);
+        let mut got = Vec::new();
+        while got.len() < BLOCK {
+            assert_eq!(c.devsel(0xE, None, 0), 0x80, "byte {}", got.len());
+            got.push(c.devsel(8, None, 0));
+        }
+        assert_eq!(&got[..], &vol[5 * BLOCK..6 * BLOCK]);
+        assert_eq!(c.devsel(0xE, None, 0), 0, "STATUS: phase mismatch, no DRQ");
+        c.devsel(2, Some(0), 0);
+        c.devsel(3, Some(Phase::Status as u8), 0);
+        assert_eq!(pio_in(&mut c), 0, "GOOD");
+        c.devsel(3, Some(Phase::MsgIn as u8), 0);
+        assert_eq!(pio_in(&mut c), 0);
+        assert_eq!(c.devsel(4, None, 0) & cbs::BSY, 0);
+    }
+
+    #[test]
+    fn scsi_card_pdma_write_releases_the_last_ack_with_a_spare_dack() {
+        // [ROM bank 1 LCE10]: bytes go out through $C0n8 while DRQ is up;
+        // past the count it keeps writing $C0n8 while DRQ is up, until the
+        // phase changes. That spare DACK releases the last byte's ACK
+        // (SP-1051 p25).
+        let mut c = card();
+        let vol = crate::prodos::build(&[], "PDMA", 280).unwrap();
+        c.attach(3, vol.clone()).unwrap();
+        command(&mut c, 3, &[0x0A, 0, 0, 3 + 9, 1, 0]);
+        c.devsel(3, Some(Phase::DataOut as u8), 0);
+        c.devsel(1, Some(icr::DBUS), 0);
+        c.devsel(0xD, Some(2), 0);
+        c.devsel(2, Some(mode::DMA), 0);
+        c.devsel(5, Some(0), 0);
+        for i in 0..BLOCK {
+            assert_eq!(c.devsel(0xE, None, 0), 0x80);
+            c.devsel(8, Some(i as u8 ^ 0x3C), 0);
+        }
+        assert!(!c.dirty(3), "the last byte is still on ACK");
+        let mut spare = 0;
+        while c.devsel(0xE, None, 0) & 0x80 != 0 {
+            c.devsel(8, Some(0xEE), 0);
+            spare += 1;
+        }
+        assert_eq!(spare, 1);
+        assert_eq!(c.devsel(5, None, 0) & 0x08, 0, "phase mismatch: STATUS");
+        c.devsel(2, Some(0), 0);
+        c.devsel(1, Some(0), 0);
+        assert!(c.dirty(3));
+        let saved = c.save(3).unwrap().unwrap();
+        assert!(!c.dirty(3));
+        let want: Vec<u8> = (0..BLOCK).map(|i| i as u8 ^ 0x3C).collect();
+        assert_eq!(&saved[9 * BLOCK..10 * BLOCK], &want[..]);
+        assert_eq!(&saved[..9 * BLOCK], &vol[..9 * BLOCK]);
+        assert!(c.detach(3).is_err(), "mid-command: STATUS still holds BSY");
+        c.devsel(3, Some(Phase::Status as u8), 0);
+        assert_eq!(pio_in(&mut c), 0, "GOOD");
+        c.devsel(3, Some(Phase::MsgIn as u8), 0);
+        pio_in(&mut c);
+        assert!(c.detach(3).is_ok());
+        assert!(c.save(3).is_none());
+    }
+}
