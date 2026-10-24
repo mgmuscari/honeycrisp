@@ -60,6 +60,9 @@ fn benchmark(card: Option<Box<dyn Accelerator>>) -> Option<[f64; 6]> {
     let img = match honeycrisp::machine::two_img_data(&img).unwrap() { Some((r, _)) => img[r].to_vec(), None => img };
     let v = honeycrisp::prodos::Volume::new(&img);
     let text = String::from_utf8_lossy(&v.read(&v.lookup("RESULT.DAT").expect("RESULT.DAT written"))).into_owned();
+    // The pristine disk already has a RESULT.DAT (another machine's, at
+    // "1000.00Mhz"): ours says the MHz we typed (#27).
+    assert!(text.starts_with(" 2.80Mhz"), "BenchMark didn't write its results: {text}");
     // Each test's line: base time, accelerated (measured) time, ...
     let times: Vec<f64> = text.split('\r').filter(|l| l.starts_with("   "))
         .filter_map(|l| l.split_whitespace().nth(1)?.parse().ok()).collect();
@@ -230,4 +233,83 @@ fn the_zip_utility_reads_the_cards_speed_and_cache() {
         let got = mhz(&speed.unwrap());
         assert!((got / mhz_want as f64 - 1.0).abs() < 0.05, "{got} MHz for {mhz_want}");
     }
+}
+
+// ---- The FTA XMAS demo's border effects ------------------------------------
+
+const XMAS: &str = "roms/accel/XMASDEMO.2MG";
+
+/// Non-black pixels outside the 640x200 picture: the border.
+fn border_lit(m: &Machine) -> usize {
+    use honeycrisp::video::{ACTIVE_H, ACTIVE_W, BORDER_X, BORDER_Y, FB_H, FB_W};
+    (0..FB_H).flat_map(|y| (0..FB_W).map(move |x| (x, y)))
+        .filter(|&(x, y)| !((BORDER_X..BORDER_X + ACTIVE_W).contains(&x) && (BORDER_Y..BORDER_Y + ACTIVE_H).contains(&y)))
+        .filter(|&(x, y)| m.sys.fb[y * FB_W + x] & 0xFF_FFFF != 0).count()
+}
+
+fn click(m: &mut Machine) {
+    m.sys.adb.mouse_move(0, 0, true);
+    run_frames(m, 10);
+    m.sys.adb.mouse_move(0, 0, false);
+    run_frames(m, 10);
+}
+
+fn run_frames(m: &mut Machine, n: u32) {
+    for _ in 0..n { m.run_frame(); }
+}
+
+/// The demo's "The Split Demo" part ("...supposed to show some border
+/// effects..."): through its synchronized loader (~4 min at stock), the
+/// menu (a click), the part's entry (the mouse down to it, a click), its
+/// own load, a click; then the border every 5 s for 2 min.
+fn split_border(card: Option<Box<dyn Accelerator>>) -> Option<Vec<usize>> {
+    let mut m = machine(XMAS, card)?;
+    run(&mut m, 300);
+    click(&mut m);
+    run(&mut m, 20);
+    for _ in 0..3 { m.sys.adb.mouse_move(0, 20, false); run_frames(&mut m, 30); }
+    click(&mut m);
+    run(&mut m, 300);
+    click(&mut m);
+    Some((0..24).map(|_| { run(&mut m, 5); border_lit(&m) }).collect())
+}
+
+fn zip_dips(cps_follow: bool) -> Option<Box<dyn Accelerator>> {
+    let dips = honeycrisp::accel::zip::Dips { cps_follow, ..Default::default() };
+    Some(Box::new(Zip::new(ZipConfig { dips, ..ZipConfig::new(8_000_000, 8) })))
+}
+
+/// The raster bars run through the border: some frames light most of a
+/// border band (stock lights 9,800-11,300 pixels at the effect's peaks).
+fn bars_in_the_border(series: &[usize]) -> bool {
+    series.iter().filter(|&&n| n > 9_000).count() >= 3
+}
+
+// FAQ Q1: "border text demos (like the FTA XMAS demo) won't work"
+// without CPS follow. At the Zip's default DIPs (counter delay on), the
+// split part works on stock and with CPS follow; without it the demo goes
+// black from its menu on (no border, no picture). Today, every 5 s:
+//   stock      0 x8, 1344, 1344, 11200, 9792, 11264, 11264, 1344, ...
+//   CPS follow 0 x8, 1344, 11392, 11392, 10496, 11264, 11392, 2752, ...
+//   no CPS     0 x24
+
+#[test]
+fn xmas_border_effects_on_stock() {
+    let Some(stock) = split_border(None) else { return };
+    eprintln!("stock: {stock:?}");
+    assert!(bars_in_the_border(&stock), "the control: stock shows the effect");
+}
+
+#[test]
+fn xmas_border_effects_work_with_cps_follow() {
+    let Some(cps) = split_border(zip_dips(true)) else { return };
+    eprintln!("CPS follow: {cps:?}");
+    assert!(bars_in_the_border(&cps));
+}
+
+#[test]
+fn xmas_border_effects_break_without_cps_follow() {
+    let Some(nocps) = split_border(zip_dips(false)) else { return };
+    eprintln!("no CPS follow: {nocps:?}");
+    assert!(!bars_in_the_border(&nocps));
 }
