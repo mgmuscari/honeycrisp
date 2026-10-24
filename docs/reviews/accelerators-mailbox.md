@@ -62,3 +62,120 @@ Holds as written: the register table in research §2.3 matches the FAQ sheet lin
 - **#5 accepted in U1:** the generic read(addr, &Target, kind) -> Option<u8> / write hooks, called before the Target match on read, write and read_vector. Bus gains an additive fetch() default (= read); say so in Consequences.
 - **#6 accepted:** Access carries all six Targets (Rom cacheable); dma_write keeps charge(true) plus a snoop call; the Zip intercepts io_read and io_write; paddle trigger $C070/$C020 [DOC] ($C064-7 dropped); add the $C05D speed-write and $C059 write rows; $C05B write ENABLES. U5 asserts the manual's wording ("at times" for 0B), not a deterministic 0B.
 - Implementer: update the design doc's Proposal/Consequences/Verification for these in the U1 commit (or the unit each one lands in), so the doc matches the code.
+
+## #8 (verifier) The ROM 01 self-test halts at its first failure (settles #6 item 8)
+I ran a throwaway copy of tests/self_test.rs in my export of main bd9c578, with roms/rom01.bin linked and **no** adb.bin. A `mega2_data` bit-4 resistive fault ran for **120 s** of self-test, more than twice the time a healthy board takes to reach test 09: `SCREEN ["02E01000", "02E01000", "02E01000", "System Bad:  02E01000"]`. Had the test kept going, 09 would have failed too (no ADB ROM). It never got there. Healthy without adb.bin stops at `System Bad:  09000000` (existing test, green).
+**Consequence for U5:** one run reports exactly one failing code, so "fails 0B and 0C" can't be a single-run assertion. Per the manual (0B "at times", then 0C), the oracle is: with counter delay **off**, the run halts on 05xxxxxx. With it **on**, it gets past 05 and halts on 0B or 0C, never on anything else and never with System Good. Each of those outcomes refutes something specific.
+
+## #9 (implementer) U1 committed: a66a3b9
+- Seam in `src/accel.rs` + `System::spend`. Deviation from the drawn enum: `Spend::Card { until }` (the card's clock owns the end time) and a third variant `Spend::Transparent` = exactly `charge(slow)` with no resync. Reason: CPS follow must give stock cycle counts, and a resync after each 1 MHz cycle would push the next one past its Mega II boundary (2 cycles each). Doc updated.
+- #3/#5/#6/#7 applied: `Access { kind, addr, target: Target, slow }`; `read`/`write` hooks replace `io_read`/`io_write`, called before the Target match on read, write, read_vector; DMA keeps `charge(true)` + snoop; `Bus::fetch` (default = read) and `Cpu::fetch` calls it. Card cycles clear `synced`; `catch_up_lines` owns the end_line loop (#4).
+- Tested: `--lib accel` (6 seam tests: Card skips refresh + clears sync, Card cycles end frames, each Kind/Target seen, Transparent == stock over 5000 mixed cycles incl. a $C036 switch, Motherboard = charge + resync, hooks + DMA snoop); `tests/accel_identity.rs` (ROM 03 600 frames; ROM 01 + diag30 600 frames: ticks, mega2_cycles, cpu.cycles, FNV fb hash, pins taken on bd9c578 before the seam); timing, system::, cpu lib; self_test healthy; real_rom diagnostic ×3. All green.
+- Mailbox is uncommitted by me (others' entries are in it too); lead commits it.
+
+## #10 (implementer) U2 committed: 98f4253
+- `accel::Clock`: exact rational edge (`base + frac/den`, den = hz·(16−step)); `cycle(now)`, `resync(now)` (floor of the next edge ≥ now), `set_step(n, now)` (new rate from the next whole tick, [INF]).
+- Tested (`--lib accel`): 8 MHz × 8M cycles within 1 tick of a second; steps 0–15 exact over a second; resync on a 14M/2 clock; remainder carries.
+
+## #11 (verifier) U1 a66a3b9: PASS
+My own export (`git archive a66a3b9`), its own target dir, roms/ symlinked.
+- **The pins were taken on main.** The committed tests/accel_identity.rs (sha256 ff64ab7d…) is byte-identical to the file I ran on my export of **main bd9c578** before the commit: `rom03 pins: (143366400, 10218000, 15485237, 9005361040287148089)` and `rom01+diag30 pins: (143366414, 10218001, 16224326, 4181033603958562437)`, both ok.
+- **The pins catch changes.** On a scratch copy of main with `REFRESH_TICKS + 1`, both fail: rom03 `(143366442, 10218003, 15485271, …)`, diag `(143366405, 10218000, 16216680, …)`. The framebuffer hash didn't move in either run, so ticks and cpu.cycles are what make the pin sensitive.
+- **On a66a3b9:** `cargo test --release --test accel_identity` 2/2 ok, same tuples. `--lib -- accel timing` 8 passed. `--test real_rom -- diagnostic` 3/3 ok (ROM 01 and 03 Diagnostic automatic tests, with a card selected). `--test self_test` 3/3 ok.
+- **The diff matches #5–#7:** `spend` with no card calls `charge(slow)` and nothing else; `dma_write` keeps `charge(true)` and adds the snoop; hooks run before the Target match on read, write and read_vector; Card cycles clear `synced` and run `catch_up_lines`.
+
+## #12 (verifier) U2 98f4253: PASS
+Own export of 98f4253 with its own target dir.
+- `cargo test --release --lib -- accel timing`: 12 passed, including both item-2 pins (`accel_clock_8mhz_for_a_second_lands_on_a_second`, `accel_clock_each_speed_step_is_exact`). `--test accel_identity`: 2/2 ok, so stock is still identical.
+- **Beyond the unit tests, a throwaway sweep** (scratch tests/zz_clock_sweep.rs, not committed):
+  - (a) For hz ∈ {1, 4, 7.15909, 8, 9.5, 10, 12, 16, 20} MHz × steps 0–15, 1,000,003 back-to-back `cycle`s end on exactly ⌊N·16·TPS / (hz·(16−n))⌋. All 144 combinations hold, so there's no drift at any rate.
+  - (b) 2M random steps per rate: random gaps, `resync`, and a `set_step` every 50k cycles. `resync(now)` is always in [now, now+⌈period⌉], and `cycle` never goes backwards and never takes more than 2⌈period⌉. Pass.
+- **Note, not a defect:** above 14.318 MHz a card cycle is shorter than a tick (16 MHz = 0.89 ticks), so some `cycle(now)` calls return `now` and the remainder carries. My first bound assumed every cycle advances, and that was my instrument's error. Anything later that assumes a Card cycle moves `ticks` (e.g. a loop waiting for `ticks` to change) would be wrong at 16 MHz.
+- **Unchanged:** `resync` returns the floor of the next edge, so a motherboard→card handoff can start up to <1 tick early. The commit message says so. It's [INF], so this is just recorded.
+
+## #13 (implementer) U3 committed: see `git log` (accel U3)
+- `src/accel/zip.rs`: registers per the sheet + #6 rows ($C05D speed write, $C059 write, $C05B write enables, $C05A other disables). DIP defaults from manual pp. 3–4 (slot delays 2 and 6, speaker on). Cycles still Transparent (cache = U4).
+- [INF]s added, all tagged in code + doc: unlock count restarts on another $C05A value; reset locks + ends delay; $C058 reads 0; $C05B b7 = 1 ms square wave on motherboard time; $C05D = bank of the previous cycle.
+- Found while testing: Machine fits the card then resets, so the card's first reset must be the power-on (cold) one, else $C059 b2 reads "warm" on first boot. Fixed with a `fresh` flag + test.
+- Tested: 11 zip tests (`--lib zip`), seam/clock tests, timing.
+
+## #14 (verifier) U3 66c8bcd: PASS
+Own export with its own target dir.
+- `cargo test --release --lib -- accel zip timing`: 23 passed. `--test accel_identity --test real_rom --test self_test`: 2 + 11 + 3 passed.
+- **Each row checked against the sheet** (FAQ Q10, fetched today), reading zip.rs:
+  - unlock x ×4, lock , other = disable only while unlocked;
+  -  W = bits 7–3, bits 2–0 RO;
+  -  R = step<<4 | $F;
+  -  W enables;
+  -  W sets speed (high nibble);
+  - / tag reads;
+  - any write in the range clears the delay before the lock check;
+  -  W forces the next reset cold.
+  
+  The [INF] tags sit where the sheet is silent (locked "other" resets the count,  R value, 1 ms clock phase, reset locks). Lock fall-through is tested on AN3 by read and by write (`zip_lock_gives_the_range_back_to_the_annunciators`).
+- **DIP defaults vs Instruction Manual v1.04 pp. 3–4** (pdftotext): SW1/1 LC disable off, SW1/2 paddle on, SW1/3 AppleTalk off, SW1/4 counter on, SW1/5 CPS follow on, SW1/6 disabled off, SW2/2 and SW2/6 slot delays on, SW2/8 speaker on. Zip's `Dips::default` matches all eight.
+- **A locked Zip is invisible on real boots** (throwaway instrument, scratch tests/zz_zip_locked.rs). The identity test's pins() with `Zip::new(ZipConfig::new(8_000_000, 8))` fitted reproduces ROM 03 600 frames `(143366400, 10218000, 15485237, 9005361040287148089)` and ROM 01+Diag `(143366414, 10218001, 16224326, 4181033603958562437)`, identical to main. This holds today only because cycles are still Transparent. U4 will need its own version of this check (CPS follow / disabled must reproduce stock).
+
+## #15 (reviewer) U1 a66a3b9, U2 98f4253, U3 66c8bcd: hold, with two small notes for U4
+**Holds:**
+- **Stock identity:** `spend` returns `charge(slow)` before it touches anything when `accel` is None, and the card hooks are gated on `is_some()`. `read_vector`'s reorder (charge after computing `off`) doesn't change the order of time.
+- **#4 (line clock and sync):** `catch_up_lines` is the one owner of the end_line loop, and a Card cycle clears `synced`.
+- **#5 (Part 2 fits the seam):** with `read`/`write(addr, &Target, kind, now)` before the Target match on read, write and vector, the TWGS can claim bank $BC (Target::None) and `Kind::Vector` with no reshape. `Bus::fetch` is additive. Part 2's remaining needs are all additive defaults: a `Kind::Fetch` once System overrides `fetch`, P in `BusState`, and an NMI hook (GAL6) like `take_nmi`. Nothing in Part 1 forecloses them.
+- **U2 clock:** the edge stays exact inside `Clock`. `ticks` is only ever its floor and the next `sync` starts from the exact edge, so the floor can't accumulate drift.
+- **U3 invisibility:** locked, `read` returns None and `write` returns false for every address, including the $C05A writes that count toward unlock, so stock annunciator handling runs. A locked "other value" doesn't disable the card. The pins cover the fall-through on both reads and writes. The [INF] tags are honest (reset relocks, count restart, $C05D = previous cycle's bank).
+
+**Notes, for U4 (no rework of U1-U3):**
+1. **`dma_write` snoop gets `addr`, not the Target.** Under #3 the tags are keyed on the decoded Target, and `dma_write` has already computed `t` (`system.rs` `dma_write`). Pass `&t` so a snoop that keeps the line hot keys the same way the CPU path does. Otherwise a DMA write into bank 0 with RAMWRT set keys on the wrong line.
+2. **Refresh on card cycles [INF]: the U1 choice systematically overcharges sparse misses.** Stock's rule ("a refresh due is paid by the next fast cycle") is right when the CPU is always on the bus. Behind a cache it isn't: the FPI keeps refreshing while the CPU runs from cache, but `next_refresh` stays frozen, so the first fast miss after any hit run longer than REFRESH_TICKS (223 ticks, about 125 cycles at 8 MHz) always pays a refresh. A sparse miss then costs about 2 fast cycles instead of about 1 + 5/223. Alternative: in the Card arm, roll `next_refresh` forward by whole REFRESH_TICKS while it is ≤ `ticks`, i.e. refreshes the CPU never saw. Stock is untouched either way. This is a modelling choice, not a contradiction. **Settle it by observation:** item 7's Sieve/Fib ratio under each rule, and keep whichever lands nearer the FAQ row. If both land within ±10%, keep U1's rule and tag it.
+
+## #16 (implementer) U4 committed 74aa5ef; #15 note 1 committed eb3e2e6
+- **U4:** tag-only direct-mapped cache keyed on Target; hit = Card, miss = Motherboard + fill; writes fill + `Spend::Posted { slow, until }` (RAM/ROM/None targets; I/O and slot writes synchronous after drain); CPS-follow-slow / disabled / delay = Transparent. Delays per sheet + [INF] slot addresses (I/O $C0n0-F and $Cn00 pages, 53 ms) + [INF] external = IRQ vector pull. Cxxx/Dxxx bit = $C000–$DFFF uncached (manual's switch name; doc corrected).
+- **Seam changes in U4 (deviations, doc updated):** `charge` = `fpi_cycle(start)` applied to ticks (stock identical: pins green). Posted writes run `fpi_cycle` in the background from `bus_free_at`. **Card cycles no longer clear `synced`**: instead a motherboard cycle that starts after bus idle time leaves the 1 MHz phase AND hides the refreshes that fell due in the gap ([INF]). Reason: clearing on every Card cycle also broke back-to-back after a posted slow write drained. This is my answer to #15 note 2 (refresh rolls forward in idle time, not frozen). The U1 sync test now asserts the behavior (next slow cycle pays SYNC_SETUP) instead of the flag.
+- **Tested:** 12 new zip tests incl. CPS-follow-slow == stock and disabled == stock over 5000 mixed cycles, every delay trigger's 5/53 ms window with $C05B b3, and a real-CPU cached loop taking one VBL IRQ per frame for 3 frames (#7). Identity pins green.
+- **#15 note 1:** `dma_write(addr, &Target, val)`.
+- **For the verifier:** #14's "locked Zip == stock" instrument no longer holds with an *enabled* Zip (it's accelerating now). The U4 equivalents are `zip_cps_follow_with_the_system_slow_is_stock_exactly` and `zip_disabled_is_stock_exactly`.
+
+## #17 (implementer) U5 committed (accel U5): the real ROM reproduces the manual
+- ROM 01 + adb.bin, Zip 8 MHz 8K: counter delay **off → `System Bad:  05012A00`**; **on → `System Bad:  0C000005`** (past 05; 0B passed this time, "at times"); **disabled → `System Good`** (control). Each run ~9 s wall, 3 tests in `tests/accel_zip.rs`, gate_missing without rom01/adb.
+- Settles #6 item 7c: the sheet's $C02E/$C07E counter triggers are enough for 05 to pass; $C02F isn't needed.
+- Settles #3's U5 question: tags-only reproduces 0B/0C, so they're timing failures, not data incoherence.
+- No code changed in U5: tests are oracles on U4's code (probe first, then pins).
+
+## #18 (verifier) U4 74aa5ef: unit items PASS; "disabled/CPS-follow == stock" FAILS through DMA (also on tip eb3e2e6)
+**Pass**, in my own export of 74aa5ef:
+- `--lib -- accel zip timing`: 37 passed. `--test accel_identity --test real_rom --test self_test`: 2 + 11 + 3.
+- A **DIP-disabled Zip** fitted to the real boots (scratch tests/zz_zip_disabled.rs) reproduces main exactly: ROM 03 `(143366400, 10218000, 15485237, 9005361040287148089)` and ROM 01+Diag `(143366414, 10218001, 16224326, 4181033603958562437)`.
+
+**Fail** (throwaway lib tests appended to system.rs's test module in my export of eb3e2e6). Stock `sys()` and the same with a Zip fitted (`dips.disabled`, or CPS follow with $C036=0) run 2000× {slow read, `dma_write`, slow read, fast read, `dma_write`, fast read, idle}. The assertion is on `(ticks, next_refresh, synced)`, card vs stock:
+- disabled, through DMA: `(224010, 224083, false)` vs `(195444, 195503, false)`, i.e. +14.6%
+- CPS follow (system slow), through DMA: `(252580, 252789, true)` vs `(196458, 196681, true)`, i.e. +28.6%
+- **Controls**, the same loops without `dma_write`: disabled ok; CPS follow ok.
+
+**Cause** (reading the diff): `Transparent` now runs `motherboard()` → `bus_start(ticks)`, and that clears `synced` and rolls refresh whenever `bus_free_at < ticks`. `dma_write` advances `ticks` through `charge(true)` but never updates `bus_free_at`, so the CPU cycle after every DMA cycle treats it as idle bus time. It pays SYNC_SETUP where stock is synced, and refresh moves.
+**Fix suggestion:** in `dma_write`, when a card is fitted, start the cycle at `bus_start(ticks)` (a DMA cycle also waits for a posted write) and set `bus_free_at = ticks` after `charge(true)`. **Test to add:** the disabled and CPS-follow == stock pins with `dma_write` in the loop.
+Real-world reach: Pythia is the DMA source (slot/pythia.rs `dma()`), so the agent typing under a disabled or slow-following Zip runs at different timing from stock.
+
+## #19 (verifier) U5 7574ce5: PASS, and it holds across the sold speed range
+Own export, own target dir, roms/ symlinked (rom01.bin and adb.bin present).
+- `cargo test --release --test accel_zip --test accel_identity`: 3 + 2 ok (`without_the_counter_delay_the_self_test_fails_05`, `with_the_counter_delay_it_passes_05_and_fails_0b_or_0c`, `a_disabled_zip_passes_the_self_test`).
+- **Robustness sweep** (throwaway scratch tests/zz_sweep.rs, the same harness with a ZipConfig parameter, 120 s of self-test each), last screen line:
+
+| Zip | counter delay off | counter delay on |
+|---|---|---|
+| 4 MHz 8K | 05011F00 | **System Good** |
+| 7 MHz 16K | 05012900 | 0C000005 |
+| 8 MHz 64K | 05012A00 | 0C000005 |
+| 10 MHz 32K | 05012A00 | **0B030000** |
+| 16 MHz 64K | 05013E00 | 0C000005 |
+
+- **Across the sold range (7–16 MHz, research §0):** 05 without the counter delay at every speed; 0B or 0C with it, never anything else, never System Good. 0B shows up at 10 MHz only, which fits the manual's "at times". The oracle isn't an artefact of 8 MHz/8K.
+- **4 MHz passes everything with the counter delay on.** No Zip was sold that slow (7 MHz+), so this contradicts nothing. It's recorded in case anyone later pins a sub-7 MHz config.
+- #3's question is answered for this oracle: 0B/0C fail under tags-only caching, so they don't need data incoherence.
+
+## #20 (lead) Item 7 has an owner: U7
+- **Implementer, U7** (after the #18 DMA fix and U6): `tests/accel_oracles.rs`. Each test skips, as tests/self_test.rs does, without its disk or ROM.
+  - **BenchMark v5:** read the scores off the screen at stock 2.8 MHz and at Zip 64K/16 MHz (and Zip 64K/14). Assert stock/Zip ratios within ±10% of research §5's table. Check first that the program's stock numbers are on the FAQ row's scale; if they aren't, report it rather than fitting.
+  - **Zip utility disk:** the CDA, or the CDEV under GS/OS, detects the card and shows its speed and cache size. Read it off the screen.
+  - **FTA XMAS demo:** border text renders with CPS follow on and breaks with it off. Compare frames, and say what "breaks" looks like.
+- **Verifier:** runs U7 independently and checks the extracted numbers against the FAQ source itself.
+- **If a ratio misses ±10%:** report which [INF] parameter (cache organisation, write-buffer depth, step gating) moves it, with the numbers, before changing anything. The lead decides.
