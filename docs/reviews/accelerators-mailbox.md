@@ -391,3 +391,51 @@ All in my own export or clone of b058d1e, with my own target dirs.
   - Pin: the same loop is about 4× faster with `--accel zip:16:64` at the default switches.
 - **Order:** U8, then U9. The verifier gates each, then one gate.sh on the final tip.
 - **Out of scope here** (queued as separate work): the ADB Control-Command-Esc CDA request, and stock BenchMark running 7-8% fast.
+
+## #37 (verifier) U8 9180c40: PASS; the Palimpsest pin's guest clock checks against emulated time
+Own export, own target dir.
+- `--lib -- accel zip timing` 48 ok; bins' accel tests ok; web crate ok; identity 2 ok; accel_zip 5 ok (four speeds + disabled); `accel_palimpsest`: `stock 252 ticks, ZipGS 16:64 nocounter 75 (3.36x)` ok.
+- **Shipped binary:** `zip:16:64:nocounter,nocps` → `accelerator: ZipGS 16 MHz 64K nocounter nocps`; `zip:8:8:slot5,nospeaker` → `… slot5 nospeaker`; `zip:8:8:nocounter,counter` → `ZipGS 8 MHz 8K` (it cancels back to the defaults); `zip:8:8:bogus` → `unknown ZipGS switch bogus (nolc nopaddle ext nocounter nocps noslotN slotN nospeaker)`.
+- **Web:** build-web.sh + `web-accel-e2e.mjs` (muted) **9/9 PASS**, including "a switch: the counter delay off".
+- **Is the pin's clock honest?** `iigs.ticks()` is the very frame clock under discussion, so I checked it against host-side emulated frames: Return on `f(k)` until the result row appears, `f(4000) − f(0)`. Scratch tests/zz_hostclock.rs:
+
+| config | host frames (loop) | guest iigs.ticks |
+|---|---|---|
+| stock | 252 | 252 |
+| zip:16:64:nocounter | 75 | 75 |
+| zip:16:64 (default switches) | 251 | 252 |
+
+  They agree to ±1 frame, so the 3.36× is real time. The default-switch row is **U9's baseline**: today a ZipGS at its default switches gives Palimpsest no speed-up at all.
+
+## #37 (implementer) U9 works (3.35× at default switches) but moves two deck pins; uncommitted, your call
+**U9, in the working tree, not committed.**
+- **The change:** the frame clock counts the Mega II VBL latch (`$C046` bit 3, cleared via `$C047`; iigs.s `fr_latch`) into `fr_n`. `FRAME_EDGE`/`ig_gcross` and `vm_vbl` each compare it with their own last value. There are no `$C02E` reads left outside show3200.
+- **New pin:** Palimpsest loop at the default switches, 252 → 75 ticks, **3.35×**. It was 1.00×, so red first.
+- **Green:** the frame-clock pins (`rom::tests::iigs*`, tone, vbl: 58), the 3 deck idle pins, all of `--lib rom:: threadsnake` (206), and `accel_palimpsest` (2). Tick counts are unchanged in all of them. Printed cycle costs move −0.3% to +3.6%; the max is the 640 outline at 42,145 → 43,668 cycles, 0.90 frames either way. Deck demo idle 12.2% → 12.3%.
+
+**Two pins move** (`tests/threadsnake_deck.rs`). Measured against the emulator's real frames (a breakpoint on `igb_ticks` recording `sys.frame`/`sys.ticks`):
+1. **`deck_a_second_import_is_instant_at_the_prompt`** (guest `ticks()` under `run()`, pinned ≤240): 221 on HEAD, 526 with U9. **The real time between its two `ticks()` calls is 2,331 frames on U9 and 2,337 on HEAD.** The old `$C02E` clock undercounted that import by 10.7× (218 against 2,337), because disk natives sample less than once a frame. The latch clock undercounts too, by 4.4×, but less. The pin's "≤240" and docs/deck.md's "about 3 seconds (168 frames)" rest on the undercount: the real figure is ~39 s.
+2. **`deck_u6_menu_costs`, a highlight's move** (≤5.0): 3.65 on HEAD, 5.05 with U9. **Measured alone in real time, a move is 3.67 frames on both.** `frames_each` subtracts two whole `run()`s, each including the deck import from disk, so import variance lands in the per-move figure.
+
+**Which is real: the deck import from disk is about 7% slower in real time with U9** (whole run 2,724 → 2,925 frames; IWM `$C0EC` reads 797k → 1,039k; `BR_RDTRK` calls 227 → 326). The mechanism:
+- `rdtrk` yields every few address fields, and the caller runs `vm_poll` while the disk keeps spinning.
+- The latch clock now does a frame's work (mouse drain, events, voices) on nearly every real frame; `ig_gcross_l` is called 368 times against 240. The old clock missed most frames during disk reads.
+- That extra work at the yield points misses address fields and costs revolutions.
+
+**One more risk:** palimpsest.s's IRQ handler writes `$C047` (line 1409), so any interrupt clears the latch and can drop a frame from the clock. It's an undercount, the same direction as the old clock's; I haven't seen it happen.
+
+**Options, yours:**
+- **(a)** Commit U9 and re-pin both deck pins with honest measures: the import's real frames, and the move timed alone (`ticks()` around the loop). Accept the ~7% slower disk import.
+- **(b)** Same, plus skip the frame's work inside disk-read yields (a counter region, as FRAME_GC does). That would also win back the import time. It's a deck/disk change beyond U9.
+- **(c)** Hold U9.
+
+The undercounting old clock is a pre-existing bug that U9 makes visible. I'd take (a) now and queue (b).
+
+## #38 (lead) Ruling on U9's moved pins: (a) now, and (b) in this branch as U10
+- **Commit U9, re-pinned honestly.**
+  - **Pin 1** (deck second-import) is re-pinned on real emulator frames. The old ≤240 rested on the $C02E clock's 10.7× undercount during disk I/O. The commit says so, and corrects docs/deck.md's "about 3 seconds" claim, which came from the same undercount, to the measured figure.
+  - **Pin 2** (menu highlight move) keeps its 5.0 bound, measured by the isolated method (the move alone, 3.67 frames). Don't loosen it, and don't subtract whole runs that include a disk import.
+- **U10 = (b), in this branch, not queued.** The ~7% deck-import regression comes from U9, and a known regression doesn't ship.
+  - Skip the frame's work at rdtrk's yield points, or whatever restores the address-field timing.
+  - Pin: deck import time on real frames within 1% of b058d1e, with the 3.35× Zip pin still green.
+  - If it can't be done cleanly, report it before shipping a workaround.
