@@ -59,6 +59,82 @@ pub enum Spend {
     Transparent,
 }
 
+/// A card's CPU clock, in 14M ticks. Card clocks (oscillator ÷ 4) don't
+/// divide 14M, so the clock keeps an exact rational edge time: `base +
+/// frac / den` ticks, `den` = hz × (16 − step), one cycle = 16 ×
+/// TICKS_PER_SECOND in those units. No drift, ever: N cycles at hz take
+/// exactly N / hz seconds.
+///
+/// NOT-FROM-SCHEMATIC [INF]: two rules no source gives.
+/// - After a motherboard cycle the CPU waits for the card's next clock
+///   edge (`resync`). The CPU's integer tick is the floor of that edge.
+/// - The Zip's 16 speed steps of 6.25% gate the card clock, so step n runs
+///   at hz × (16 − n) / 16 (research §2.2: "how a speed step is produced
+///   is undocumented").
+#[derive(Clone, Debug)]
+pub struct Clock {
+    hz: u64,
+    step: u8,
+    base: u64,
+    frac: u64,
+}
+
+impl Clock {
+    pub fn new(hz: u64) -> Self {
+        assert!(hz > 0);
+        Clock { hz, step: 0, base: 0, frac: 0 }
+    }
+
+    pub fn hz(&self) -> u64 { self.hz }
+    pub fn step(&self) -> u8 { self.step }
+
+    fn den(&self) -> u64 { self.hz * (16 - self.step as u64) }
+    const PERIOD: u64 = 16 * crate::timing::TICKS_PER_SECOND;
+
+    /// Speed step `n` (0 = 100% … 15 = 6.25%) from tick `now` on. The new
+    /// rate starts at the next whole tick on or after the current edge.
+    pub fn set_step(&mut self, n: u8, now: u64) {
+        let n = n & 0x0F;
+        if n == self.step { return; }
+        self.sync(now);
+        if self.frac != 0 { self.base += 1; self.frac = 0; }
+        self.step = n;
+    }
+
+    /// The edge sits exactly on a whole tick.
+    pub fn on_edge(&self) -> bool { self.frac == 0 }
+
+    /// Move the edge to the first one at or after `now`.
+    fn sync(&mut self, now: u64) {
+        if now <= self.base { return; }
+        let den = self.den() as u128;
+        let behind = (now - self.base) as u128 * den;
+        if behind <= self.frac as u128 { return; }
+        let k = (behind - self.frac as u128).div_ceil(Self::PERIOD as u128);
+        let f = self.frac as u128 + k * Self::PERIOD as u128;
+        self.base += (f / den) as u64;
+        self.frac = (f % den) as u64;
+    }
+
+    /// One card cycle starting at `now` (or the next edge after it): the
+    /// tick it ends on.
+    pub fn cycle(&mut self, now: u64) -> u64 {
+        self.sync(now);
+        let f = self.frac + Self::PERIOD;
+        let den = self.den();
+        self.base += f / den;
+        self.frac = f % den;
+        self.base
+    }
+
+    /// The CPU, free of the motherboard at `now`, starts its next cycle on
+    /// the card's next edge: that tick.
+    pub fn resync(&mut self, now: u64) -> u64 {
+        self.sync(now);
+        self.base
+    }
+}
+
 pub trait Accelerator {
     /// One CPU cycle: how it is spent.
     fn cycle(&mut self, access: Access, bus: &BusState) -> Spend;
@@ -85,4 +161,60 @@ pub trait Accelerator {
     fn reset(&mut self, _cold: bool) {}
     /// For the status line ("ZipGS 8 MHz 8K").
     fn describe(&self) -> String;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timing::TICKS_PER_SECOND;
+
+    #[test]
+    fn accel_clock_8mhz_for_a_second_lands_on_a_second() {
+        let mut c = Clock::new(8_000_000);
+        let mut t = 0u64;
+        for _ in 0..8_000_000 { t = c.cycle(t); }
+        assert!(t.abs_diff(TICKS_PER_SECOND) <= 1, "{t}");
+    }
+
+    #[test]
+    fn accel_clock_each_speed_step_is_exact() {
+        // Step n gates the clock to (16 - n)/16: 8 MHz at step n runs
+        // (16 - n) * 500,000 cycles in exactly one second.
+        for n in 0..16u8 {
+            let mut c = Clock::new(8_000_000);
+            c.set_step(n, 0);
+            let mut t = 0;
+            for _ in 0..(16 - n as u64) * 500_000 { t = c.cycle(t); }
+            assert_eq!(t, TICKS_PER_SECOND, "step {n}");
+            assert!(c.on_edge(), "step {n}: no remainder left");
+        }
+    }
+
+    #[test]
+    fn accel_clock_resyncs_to_its_next_edge() {
+        // 7.15909 MHz = 14M / 2: an edge every 2 ticks, exactly.
+        let mut c = Clock::new(TICKS_PER_SECOND / 2);
+        assert_eq!(c.cycle(0), 2);
+        assert_eq!(c.cycle(2), 4);
+        // The motherboard held the CPU until tick 9: the next edge is 10.
+        assert_eq!(c.resync(9), 10);
+        assert_eq!(c.cycle(10), 12);
+        // A stall that ends on an edge waits for nothing.
+        assert_eq!(c.resync(14), 14);
+        // A card cycle that starts late starts on the next edge.
+        assert_eq!(c.cycle(15), 18);
+    }
+
+    #[test]
+    fn accel_clock_keeps_the_remainder() {
+        // 8 MHz: 1.7898 ticks a cycle. 4 cycles = 7.159 ticks, floor 7.
+        let mut c = Clock::new(8_000_000);
+        let mut t = 0;
+        let got: Vec<u64> = (0..4).map(|_| { t = c.cycle(t); t }).collect();
+        assert_eq!(got, vec![1, 3, 5, 7]);
+        // The next edge after tick 7 is 7.159: resync to 7 waits for nothing
+        // (the CPU's integer tick is the floor of the edge).
+        assert_eq!(c.resync(7), 7);
+        assert_eq!(c.resync(8), 8, "8 is past 7.159: the next edge is 8.949 -> 8");
+    }
 }
