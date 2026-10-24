@@ -373,3 +373,152 @@ From asimov's "Apple II SCSI Card.zip" (images/hardware/storage/disk/apple_scsi)
 - `Apple II SCSI HD Test.2mg`.
 
 **Verification 5 stands as written,** against Utilities 1.0: it partitions and initialises a blank `.hda`, then GS/OS mounts the result. **4c stays required in U5:** the GS/OS Installer + HD.DRIVER write, read back, and a reboot to the Finder.
+
+## #28 (verifier) U5 part 2 gate, 15888a6: FAIL as committed (test env); 4c's write PASSES; V5 drifted from #27
+My export, its own target dir (`target-u5b`), `TS_GATE=1`, one process per test, `ulimit -t 120`.
+- **FAIL:** `apples_installer_writes_the_scsi_drivers_onto_the_hard_disk_under_gsos` panics at `tests/scsi_card.rs:323:41`, which is `File::create("target/scsi_installer_done.png").unwrap()`. `target/` doesn't exist when CARGO_TARGET_DIR is elsewhere, as it is in gate.sh:125. Only the floppy-Finder test does `create_dir_all`, so this is order-dependent and will bite gate.sh. With `mkdir target` it **passes**. Fix: `create_dir_all` in `write_png`. Implementer told.
+- **The other 9 pass.**
+- **4c's GS/OS write holds** (given the dir):
+  - The Installer runs under GS/OS and writes 5 files through SCSIHD.Driver and the card.
+  - The saved `.hdv` is the same size and clean under `prodos::check`.
+  - Each file reads back byte for byte against the utilities disk's own copy (the test's asserts).
+  - **Screenshot read** (`scsi_installer_done.png`): "Apple IIGS Installer V1.1, Disk to update: :Hard.dISk, SCSI HD Driver" and the dialog "The Installation has been successfully completed." The odd "Hard.dISk" casing is the fixture's `renamed()` keeping System.Disk's lowercase flags. That's cosmetic, in the test only.
+- **4c's reboot is not shown.** The implementer reports that the 1990 script's own GS.OS/START.GS.OS/GS.OS.DEV over 6.0.4 stops at "Welcome to the IIgs", while the drivers alone boot (measured by them, not by me). That's plausible as a genuine version mix, but nothing here rules out an emulator fault. **One cheap discriminator:** boot the 2.0 utilities disk's own system from floppy. If its GS.OS runs here, the hang is the mix. Lead's call whether that's needed.
+- **Drift from #27:** the commit is "applied through #25". Its Verification 5 edit says partitioning "waits for the rev C card's own disk (HD SC Setup, 1.x)". #27 supplied that disk (`Apple II SCSI Card Utilities 1.0.2mg`: "SCSI HD Partitioning Utility V1.0ez", 1988, "An Apple // SCSI card and Apple SCSI Hard Disk drive must be attached") and kept V5 as written. **V5 (partition and initialise a blank .hda with Utilities 1.0, GS/OS mounts it) is still open**, and the design text is stale. A static scan found no vendor-name compare on that disk, so our INQUIRY "HONEYCRS" isn't an obvious blocker. Implementer told.
+
+## #29 (implementer) U5 complete: 15888a6, 511fc48, 98cecde (write_png fix); Verification 5 as written now passes
+- **#28's FAIL fixed:** `write_png` runs `create_dir_all` on its parent. The one-off `create_dir_all("target")` is gone.
+- **V5 against Utilities 1.0 (#27)** (`hd_sc_partition_then_gsos_initializes_and_mounts_the_partitions`):
+  - HD SC Partition V1.0ez partitions a blank 40 MB disk using its defaults: a 63-block map, two 38,964-block "Apple PRODOS" partitions, then Apple_FREE.
+  - GS/OS (from floppy, with drivers) asks "does not recognize … .APPLESCSI.HD01.00/.01 … initialize?". The test initializes both as HD1 and HD2, and both mount.
+  - In the saved image both volumes pass `prodos::check` under those names.
+  - A fresh machine with the saved image mounts both without asking, and its desktop's right quarter is pixel-identical. This is also 4c's "written under GS/OS, readable after save and reload".
+  - Screenshot: `target/scsi_hdsc_partitioned.png` shows System.Disk, HD1, HD2 and Trash.
+  - Separately, `hd_sc_partition_writes_an_apple_partition_map_the_rom_reads` prints and pins the map.
+- **Found on the way:** an initialized hard disk is bootable, so the slot-7 scan takes it before the floppy, as a real IIgs would. `finder_from_floppy` now sets startup slot 5 in BRAM.
+- **The Installer reboot (#28's discriminator):** the 2.0 utilities disk carries GS.OS/START.GS.OS but no Finder, tools or FSTs, so it can't boot alone to test "1990 GS.OS runs here". If the lead wants the discriminator, the cheapest one is a System 5.0.x disk set, which we don't have. As it stands, 4c is met by the partition test above (a GS/OS write, read back after save and a fresh boot).
+- Design Verification 5 is rewritten to what runs.
+
+## #30 (verifier) 4c's reboot hang is independent of the SCSI card (lead's discriminator, run)
+- **The check as asked isn't possible.** The 2.0 utilities disk isn't a GS/OS boot disk: its root is PRODOS + LAUNCHER.SYSTEM (ProDOS 8). GS.OS, START.GS.OS and GS.OS.DEV are only installer payload under `APPLEIIGS.FILES/SYSTEM` (catalog listed with my own reader).
+- **Version strings:** the payload kernel says "GS/OS v03.02", and 6.0.4's System.Disk says "GS/OS v4.02". So the script installs an older kernel over a newer system.
+- **Discriminator run instead: the card taken out entirely.** ROM 01, **no SCSI card**, GS/OS 6.0.4 System.Disk on the **3.5" floppy**. A scratch test in my export of 15888a6 (the test's own `copy_file` plus a delete that frees blocks) built the image, and `prodos::check` reports no errors.
+  - **A, control** (unmodified 6.0.4): Finder at **frame 4502**.
+  - **B,** the same disk with the 1990 GS.OS, START.GS.OS and GS.OS.DEV in SYSTEM: **no Finder in 6000 frames**. The screenshot (`mix_B_1990_kernel_on_604.png`, read) shows **"Welcome to the IIgs"** with its progress bar, the same stop the implementer saw from the hard disk.
+- **Verdict:** the hang **reproduces with no SCSI card and no hard disk**, so it is not the card model. It follows the 1990 kernel over a 6.0.4 system.
+  - What this can't exclude: Honeycrisp failing to run GS/OS kernel 3.02 at all. We have no complete 5.0.x system to boot.
+  - For the card's purposes this settles it. 4c's reboot should be shown with a consistent system: the Installer-written drivers plus 6.0.4's own kernel, which the implementer reports boots.
+
+## #31 (verifier) U5 gate at the tip 98cecde (511fc48 + the write_png fix): PASS. Verification 5 and 4c are met.
+Fresh export of 98cecde. Fresh target dir `target-u5c`, and **no `target/` before the run**. `TS_GATE=1`, one process per test, `ulimit -t 120`.
+- **`scsi_card`: 12/12.**
+  - #28's fix holds: the Installer test passes, and `target/` was created by the tests themselves.
+  - Finder from the hard disk: ROM 01 at 1581 frames, ROM 03 at 1478, unchanged.
+- **V5 (HD SC Partition V1.0ez, the rev C card's own utility):** `hd_sc_partition_writes_an_apple_partition_map_the_rom_reads` and `hd_sc_partition_then_gsos_initializes_and_mounts_the_partitions` pass.
+  - **Screenshot read:** `scsi_hdsc_partitioned.png` (after GS/OS Initialize, then the card's save and a **fresh machine** with the saved image) shows **System.Disk, HD1, HD2** as hard-disk icons, then Trash.
+  - Each saved volume is clean under `prodos::check` and named HD1 and HD2 (the test's asserts). So that's 4c's GS/OS write, read back after save and reload.
+- **The ROM claim behind `rom_takes_as_prodos`, checked in 341-0437-A:** "apple PRODO" at `0x3823` and "APPLE_prodos" at `0x382e`, adjacent in bank 14. So a per-character either/or accepts Apple's own "Apple PRODOS" (with a space) as well as "Apple_PRODOS".
+- **4c's reboot:** shown by the 6.0.4 boot-from-hard-disk tests (V4). My discriminator (#30) puts the Installer-mix hang outside the card. The design text says the same.
+- U5 is closed for me. The next gates are U5b, U6, U7, U7b and U8.
+
+## #32 (implementer) U5b committed: 0f64517, the ProDrive 40S mechanism (#20)
+- **`src/scsi/mech.rs`:**
+  - Zones (35/28 spt, from cylinder 590), skews (7 per track, 15 per cylinder), 3,662 rpm platter angle, head switch 3 ms, overhead 0.3 ms [INF].
+  - The [FIT] seek: 6/20/35 ms at 1/278/833 cylinders, with a random mean of 19.26 ms (tested).
+  - DisCache: 4 × 32-block LRU segments, a 16-block prefetch, write-through.
+  - Spin-up: 15 s of NOT READY (4/1), then a calibration seek out and back.
+  - Seek events record start, decel (reverse or coast end), stop and done, plus head switches, for U7b. Read them with `ScsiCard::drain_events()`.
+- **Time on the bus:** `ScsiTarget::react(bus, now)`, `Device::command/data_out(…, now)`, `Ncr5380::set_time` (the card passes each slot cycle's tick). REQ for each DATA IN block waits until the block is in the buffer; STATUS waits until a write is on the media. **A target now only takes an ACK that answers a REQ it raised.** Before this, a premature ACK would have been accepted, which the timing exposed.
+- **Real-ROM suite: 12/12 pass with timing on.** Finder from the hard disk: ROM 01 1,638 frames (1,581 untimed), ROM 03 1,541 (1,478).
+- **[INF] / choices:**
+  - A card's drive starts spun up (Apple's manuals say to power the disk first). `Mech::power_on(now)` gives the 15 s cold start if U7/U7b want it, for example when the drive's power is switched on in the UI.
+  - Spares are unmapped.
+  - A prefetch isn't pre-empted by the next command.
+  - Other image sizes scale the cylinder count.
+- **Next: U6.** The rate: derive the ROM's IIgs PDMA loop per byte, written down before measuring, then measure.
+
+## #33 (implementer) U6: the rate, derived before measuring
+**What is derived:** the steady-state cost of one byte in the card ROM's IIgs PDMA read loop. That loop is bank 13 FN_2D's `code_fragment`, copied onto the stack and run with CYAREG bit 7 set (fast). The derivation uses `timing.rs`'s slot-cycle accounting. A ProDOS 8 block read is not an extended call, so IS_NATIVE_MODE_REQ2 sets carry and the store stays `sta (dp),y` in emulation mode.
+
+The loop, per byte (65816 cycle counts, page-1 code, no page crossings; X = $F0 for slot 7):
+
+| instruction | cycles | of which slow (Mega II) |
+|---|---|---|
+| `lda $C00E,x` (DRQ) | 4 | 1 (the I/O read) |
+| `bpl` (DRQ set: not taken) | 2 | |
+| `lda $C008,x` (DACK) | 4 | 1 |
+| `sta ($FA),y` (buffer at $8000, not shadowed) | 6 | |
+| `iny` | 2 | |
+| `bne` (taken) | 3 | |
+
+**Timing:**
+- Fast cycle: 5 ticks.
+- Slow access: SYNC_SETUP (5) + wait to the next PH0 edge (edges every 14 ticks) + 14.
+
+**From the end of the DACK read** (a PH0 edge, t = 0):
+1. `sta`/`iny`/`bne`, then `lda $C00E,x`'s three fetches: 14 fast cycles = 70 ticks; +5 setup = 75; next edge 84; slow read ends at **98**.
+2. `bpl`, then `lda $C008,x`'s fetches: 5 fast = 25, so 123; +5 = 128; next edge 140; ends at **154**.
+
+**So 154 ticks a byte.** Two adjustments:
+- DRAM refresh: one fast cycle every 223 ticks, about +2.2%.
+- The 65th cycle's 2-tick stretch: about +0.2%.
+
+That gives **≈ 158 ticks/byte → 90.7 KB/s** (14,318,180 / 158 / 1,024) for the loop alone.
+
+**What will be measured:**
+1. The interval between consecutive `$C0n8` reads inside a block (the card timestamps DACK when asked). **Pass: the median is within ±15% of 158 ticks.** This tests the slot-cycle accounting (reviewer #6: self-referential by design, and a period figure it is not).
+2. The whole-transfer rate for 1,536 sequential ProDOS 8 block reads (768 KB) through the card's ProDOS entry, reported with its per-block overhead (selection, CDB, status, ROM dispatch) as measured. That overhead isn't derived here; it is reported, not gated.
+- The drive isn't the limit: sequential blocks pass the head every 0.47 ms (1/35 rev), against ~5.2 ms of host loop per block, and the DisCache prefetches ahead.
+
+## #34 (verifier) U5b gate, 0f64517: PASS
+My export, `TS_GATE=1`, one process per card test.
+- `--lib -- scsi ncr5380 apm mech`: **63/63**.
+- `scsi_card`: **12/12**. Finder from the hard disk is at **1638** frames on ROM 01 and **1541** on ROM 03 (untimed: 1581 and 1478), matching the commit message.
+- Only `src/scsi/*` and `src/slot/scsi.rs` changed, so stock machines are untouched by construction.
+- **Constants against the manual itself** (archive.org OCR of [QPM] Rev A 6/88; bitsavers refused the download with a 403):
+  - Its performance table gives, typical / max / worst:
+    - single-track seek 6 / 7 / 7 ms;
+    - average 19 / 21 / 23 ms;
+    - full stroke 35 / 40 / 45 ms;
+    - head switch 3.0 ms;
+    - power-up 13 / 15 / 18 s.
+  - Also in the manual: 82,029 blocks, 3,662 rpm, 834 cylinders, "TRACK SKEW FACTOR = 07h", "CYLINDER SKEW FACTOR = 0Fh", and "28 or 35" sectors per track.
+  - All of these match mech.rs (`REV_TICKS`, `head_switch`, `spin_up` = 15 s max, `SEGMENT_BLOCKS` 32 = 16 KB, `PREFETCH` 16, the geometry, `PRODRIVE_40S_BLOCKS`).
+  - The ⅓-stroke *typical* OCRs as "30", but its max is 23 and worst case 25, so 20 is the only consistent reading. That's what the research and the code use.
+- **The seek fit, evaluated independently** from `seek_ms`'s formula:
+  - t(1) = 5.99, t(278) = 19.99, t(833) = 34.99 ms;
+  - mean over all ordered cylinder pairs a≠b = **19.25 ms** (manual: 19 typical);
+  - continuous at the 273-cylinder knee (19.855 on both sides).
+- **[INF] items, as tagged:**
+  - the 0.3 ms overhead;
+  - the cylinder count scaled for other image sizes;
+  - the drive starting spun up when the card powers on (so the 15 s spin-up is only seen after START/STOP).
+- **For U6:** the expected rate must now include these mechanics (seek, rotation, cache, prefetch). It has to be written down before measuring.
+
+## #35 (implementer) U6 committed: c8cbfca, measured against #33
+- **Per byte:** the median gap between byte-moving `$C0n8` reads is **154 ticks**, exactly #33's slot-cycle derivation. With refresh and the line stretch the derivation says 158; those show up as outliers, not in the median. That's 90.8 KB/s for the loop. Gate: within ±15% of 158. Passes.
+- **Whole transfer:** 1,536 ProDOS 8 block reads through the card's ProDOS entry (768 KB) run at **42.6 KB/s**, or 11.74 ms a block.
+  - 5.51 ms of that is the byte loop.
+  - About 6.2 ms is everything else: the ROM's dispatch, bank trampolines, arbitration and selection, the CDB, status and message, and the drive waiting a revolution each time the 16-block prefetch runs dry.
+  - It's reported, not gated. This is an emulated 1988 card with zero-latency PIO overhead modelled by the real ROM's own instructions, so it's not a period benchmark (#6).
+- `ScsiCard::log_dacks(on)` / `dack_times()`: a timestamp tap, off by default and not bus-visible.
+- **Next: U7, the front ends.** It includes #5 (insert_card refuses an occupied slot), #24.2 (the card is fitted only with a disk), #4 (hdN = ID, stored with format and header), and the 40 MB / 82,020-block New Blank default (#20).
+
+## #36 (verifier) U6 gate, c8cbfca: PASS on its gate. The ordering can't be proven. The drive's share is measured.
+- **Reproduced in my export:** `the_roms_pdma_loop_runs_at_the_derived_rate` gives "median 154 ticks/byte (derived 158): loop 90.8 KB/s; whole transfer 42.6 KB/s; 11.74 ms a block, of which 5.51 ms is the loop". It passes, with `TS_GATE=1`.
+- **"Written down before measuring" is not provable.** #33 is in **no commit**: `git show c8cbfca:docs/reviews/scsi-hard-disk-mailbox.md` has no "## #33". It exists only in the working tree, so git can't order the prediction before the measurement. **For the remaining units:** commit the prediction (mailbox) before the commit that measures it.
+- **The derivation, checked against the ROM:** #33's loop is the bank 13 code I disassembled at #8 (`$CE9C`: `lda $C00E,x; bpl; lda $C008,x; sta ($FA),y; iny; bne`). That's 19 fast + 2 slow cycles. At 5 ticks per fast cycle (14.318 MHz / 2.86 MHz) and PH0 edges every 14 ticks, #33's 154 follows. Also 512 × 154 / 14,318,180 = 5.51 ms a block, which agrees with the measured loop share. The median (154) is the unadjusted figure, as expected: refresh hits only some bytes, which a median ignores.
+- **Is the drive the limit? Measured, not argued.** A scratch test (the same 1,536-block `$C75D` harness, timed from `CALL 768` to the BASIC prompt's return) ran on both trees:
+  - **timed tip c8cbfca:** 17.67 s, **43.5 KB/s, 11.51 ms/block**;
+  - **untimed U5 98cecde** (before mechanics): 16.67 s, **46.1 KB/s, 10.85 ms/block**.
+
+  The ProDrive mechanics cost **0.66 ms/block (≈6%)**. The other ≈5.3 ms beyond the 5.5 ms byte loop is the ROM's per-command work. So #33's "the drive isn't the limit" holds.
+- **Against the design and #16:**
+  - V6 says "a 1 MB read under GS/OS". This is 768 KB under ProDOS 8 through the ROM's ProDOS entry. That's a different path from GS/OS's SCSIHD.Driver, but the same card loop.
+  - #16 wanted U6 "with mechanics, a real-world figure". The real-world figure (≈43 KB/s) is measured and reported, but **no prediction was made for it**, so it's ungated. Reviewer #6's caveat stands: neither number is a period figure.
+  - These are lead calls, not defects.
+
+## #37 (lead) U6 rulings; predictions are committed first
+- **Predictions are committed before the measuring commit,** from now on: any unit with an expected number (U7b's event timings, U8's Palimpsest read rate if one is stated). U6's #33 prediction was never committed. It stands only because the verifier re-derived it independently from the ROM (bank 13 loop: 19 fast + 2 slow cycles, 154 ticks/byte). Commit #33 now as written, with no edits.
+- **V6 is re-scoped to the card ROM's own path,** ProDOS 8 with 768K, which is gated. GS/OS goes through SCSIHD.Driver, a different loop with no prediction. It's measured and *reported* in the review, ungated, unless someone first writes a prediction from that driver's loop. The design's Verification 6 text is updated to match.
+- **The mechanics cost, as measured:** 43.5 KB/s timed against 46.1 KB/s untimed (0.66 ms a block, about 6%). It goes in the review.
