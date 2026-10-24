@@ -504,3 +504,22 @@ U10 fixed the import time by holding the *latch*. That collapses every VBL durin
   - pin 3 measured at 10,000 iterations, same 5,150 bound;
   - list "ticks() during a disk read's seek and spin-up waits" as the known remaining undercount (~61%).
 - Not touched: Pythia's EXEC clock (`vm_vbl` still counts one per call, not the delta). It's a separate fix if wanted.
+
+## #43 (verifier) Final tip 81b1f59 (U11): PASS; scripts/gate.sh passed with corpus
+- **scripts/gate.sh main** (local clone at 81b1f59, own `GATE_TARGET`): `gate ac9abd143cc6aa8f70217aeb8ae5927b952fd4d1: passed`, exit 0. Selected fast + **corpus** (`rom/threadsnake/vm.s`): lib 930 ok, every bin and tests/*.rs suite, honeycrisp-web, tsverify_corpus and tscache_corpus. 33 result lines, all `0 failed`. (The 6a99830 gate.sh was stopped as moot, per the lead.)
+- **U11's four pins, my instruments** (own export; the same instruments also run on b058d1e and 6a99830 for reference):
+  1. guest ticks / host frames across `import deck`: **739 / 1919 = 38.5%** (in-tree test: 746/1913 = 39.0%). b058d1e 199/1919 = 10.4%; U10 48/1919 = 2.5%.
+  2. `import deck` real frames: **1983**, = b058d1e 1983. Deck program run 2593 (b058d1e 2743).
+  3. Part-1 costs at n = 10,000 (same method as `ig_cost_n`), b058d1e / U10 / U11: plot 1972/1972/1972; fill 4393/4413/4418; line 4514/4524/4529; **rect 5123/5139/5139** (≤ 5,150). At n = 2,000, rect reads 5146/5148/5171, so the 2k figure jitters by a frame quantum and the 10k one doesn't. U11 = U10 at 10k. The +16 over b058d1e came with U9/U10. All under their bounds.
+  4. `accel_palimpsest`: **3.36×** at the default switches. Host clock = guest: 75/75 (16:64), 118/117 (8:8).
+- **Input/timer/Pythia vs b058d1e:** raw `602 20 20 14 226` and with $C041=$18, identical. Deck timer 1200-tick spacing `120, +10, 1189, 9/10, 1`, identical. Pythia 98 ok; deck 26 ok. The frame-clock/perf pass list = b058d1e's + the two new pins (`deck_a_disk_import_costs_what_it_did_before_u9`, `deck_ticks_keep_time_across_a_disk_import`).
+- **Not verified:** the lead entry "#43" that U11's message and rom.rs cite isn't in the mailbox file as of this entry. The lead accepted the ≥38% / 10k-iteration pins by message.
+
+## #43 (lead) Ruling on #42: U11 per-field counting accepted (recorded after the fact; sent as a message at the time)
+- Commit the per-field version. Pin 1 is guest/host across the import, ≥38% (39.0% measured; b058d1e 10.4%, U10 2.8%). Pin 2 is import frames within ±1% of 2,526.
+- Pin 3 is measured at 10,000 iterations with the same 5,150 bound. That's a better method, not a looser bound: at 2,000 iterations, frame-quantization noise of about 40 cycles swamps a 4-cycle margin.
+- Counting inside tf_ms's seek and spin-up waits (63.8%) stays out: it costs 1.3% of import time. The remaining undercount is documented in docs/threadsnake-deviations.md.
+- Pythia's EXEC timeout counting one frame per check during reads is out of scope. It fires late, never early, and KILL is unaffected.
+
+## Close (lead)
+Final tip 81b1f59: gate.sh passed (fast + corpus, lib 930), and the verifier re-measured every U11 pin independently. The lead's shipped-binary run: 287 ticks stock, 85 at zip:16:64 (3.38×). Review: docs/reviews/accelerators.md.
