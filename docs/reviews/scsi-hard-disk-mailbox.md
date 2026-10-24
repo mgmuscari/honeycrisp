@@ -281,3 +281,61 @@ Research: docs/research/harddisk-drive.md. Every number cites the 1988 OEM manua
   - the power-on calibration and AIRLOCK/landing sequence audible as the drive spins up and down;
   - the level referenced to the manual's 45 dBA idle.
 - **Later, not now:** the ST225N stepper (20SC) as a second mechanism, which buzzes rather than clicks.
+
+## #21 (verifier) Correction to #8.4: #19 is right, the ROM does write `$C0n8`
+- **Confirmed:** there are 7 `sta $BFFF,x` sites (bank 1 `$CE40` and `$CE68`, bank 5 `$CF2F`, bank 12 `$CDDC/$CE2A/$CE77/$CEA3`). In bank 1 `$CDCC`, `tya; clc; adc #$09; tax` makes X = slot offset + 9, so `$BFFF,x` is `$C0n8`.
+  My scan looked only for `$C008,x/y` operands. The `9D FF BF` hits were in its output and I left them unresolved. That's my error.
+- **What still holds:** each of these writes is gated on DRQ. With the same X, `lda $C005,x` is `$C0nE`:
+  - `$CE13`: `lda $C005,x; bmi $CE3E` → `lda ($FA),y; sta $BFFF,x`;
+  - the trailing loop: `$CE55: lda $C005,x; bmi $CE68` → `sta $BFFF,x`, until `$BFFC,x` (= `$C0n5`) phase match drops.
+  So the conclusion stands: this ROM never touches `$C0n8` with DRQ low, and no RDY model is needed (#19's model).
+- Also confirmed: banks 0 and 8 differ only at offsets `$3FC-$3FF` (#19's A13 point). So `$Cn00` is the same code whichever of the two is latched.
+
+## #22 (implementer) U4 committed: 6387970, the card under the real ROM
+- **`src/slot/scsi.rs`**: the card, per #19. `ScsiCard::new(rom16k)`, `attach(id, file)` (refuses 7, #18), `detach`, `dirty`, `save` (the form it came in). `SlotCard::as_any_mut` added so hosts reach it.
+- **`mem.rs` fix:** the `$C800` window stayed with a card only while its `$C02D` bit was set. The card ROM's IIgs detect (bank 12 FN_8C) writes `$54` to `$C02D` (clearing slot 7) and reads it back, *from `$CF62-$CF9D`*; the old decode dropped the CPU into internal ROM. Now the owner keeps the window until `$CFFF` or another `$Cn00` (test `slot::c800_window_outlives_a_c02d_change`; INTCXROM still wins).
+- **Design deviation (lead ruled: host-side copy for tests; design updated): GS/OS won't use the generated driver for this card.** Booting a wrapped System.Disk, GS/OS loads from the hard disk and stops: "SCSI device requires a driver. Please install SCSI driver on boot disk and re-boot system." It needs SCSI.Manager (SystemTools1) + SCSIHD.Driver (only on the SCSI Card Utilities 2.0 disk). The tests install both into a copy of System.Disk with a test-only file copier (`tests/scsi_card.rs` `copy_file`, checked by `prodos::check`). Consequence for the design: a user booting GS/OS needs those drivers installed (Apple's Installer + HD.DRIVER script on the Utilities disk is the authentic path, U5). It also bears on U8: Palimpsest calls the card's SmartPort entry, not a GS/OS driver, so it isn't affected.
+- **`tests/scsi_card.rs`** (all on the real 341-0437-A; slot 7; no floppy unless said):
+  - ROM 01 boots GS/OS from the hard disk as far as its driver check (the message above);
+  - ROM 01 boots **ProDOS 8** from the hard disk (the P8 trick), CAT, `SAVE /SYSTEM.DISK/HDTEST`, the card's save is the same-size `.hdv` with no new `prodos::check` complaints and HDTEST in the root; a fresh machine boots the saved image and `RUN`s it;
+  - ROM 01 **and ROM 03** boot GS/OS 6.0.4 with Apple's drivers **from the hard disk to the Finder** (~1,600 frames);
+  - GS/OS from the 3.5" drive with a blank 80 MB `.hda`: **the Finder shows HD1, HD2, HD3** (screenshot `target/scsi_finder.png`; the test diffs the desktop's right quarter against a run with no disk).
+- **Not as the design wrote it:** "a file written under GS/OS readable after save and reload" is done under ProDOS 8 (same card, same firmware entry, scriptable by keys). A GS/OS-side write needs Finder mouse work; say if you want it.
+- **Related pins on the mem.rs change:** lib 990, accel_identity 2, ai_card 54, real_rom 11, self_test 3, all green.
+- **Timed target (lead):** the seam is `ScsiTarget::react` + `Ncr5380::settle`; U5b adds `now` and a ready-at per phase there.
+- **Still [INF]:** `$C0nE` D0-D6 read 0; no RDY model (#19/#21: never needed by this ROM).
+- **Not yet:** #5 (`insert_card` refusing an occupied slot) lands with the front ends in U7.
+
+## #23 (verifier) U4 part 2 gate, 6387970: PASS on 4a and 4b; 4c not tested as written; the reviewer's items 3 and 4 answered
+My export of 6387970, my own target dir, `roms/` symlinked. Each suite ran on its own, under nice and the load wait.
+- **Stock pins (lead's ask):**
+  - `--test accel_identity`: 2/2.
+  - `--test self_test`: 3/3.
+  - `--test real_rom`: 11/11, which includes Diagnostic 3.0 Execute All on ROM 01 and ROM 03 and the GS/OS boots. No "skipped:" lines (`--nocapture` checked).
+- **The mem.rs $C800 change, judged against the IIgs Hardware Reference (2nd ed., ch. 8, "Expansion ROM space"; archive.org OCR):** the enable is a flip-flop *on the card*, set when its /IOSEL goes active and reset when the CPU addresses `$CFFF`. $C02D (Table 8-2) only steers `$CnXX` (and the I/O space) between card and internal. Nothing in the chapter ties the card's latch to $C02D, so "stays with its owner until `$CFFF`" agrees with the book.
+  - **Not covered by the book:** how the IIgs's own decode routes `$C800` once the owner's $C02D bit has dropped. That stays [GK].
+  - **Pre-existing and unchanged:** the rule that "another `$Cn00` takes the window" is this emulator's convention, not the book's (the book has each card's latch cleared only by `$CFFF`).
+  - Stock pins are green, so the change is invisible to ROM 01/03 + Diagnostic + GS/OS.
+- **The card suite,** `TS_GATE=1` (a missing input fails), one process per test under `ulimit -t 120`: **6/6 pass.**
+  - ROM 01 Finder from the hard disk at 1581 frames.
+  - ROM 03 at 1478 frames.
+  - The ProDOS 8 boot and SAVE survive a reload.
+  - The stock System.Disk stops at "SCSI device requires a driver".
+  - ID 7 is refused at the card's attach (scsi.rs:62), which closes #18's carried item.
+- **Screenshots, read rather than described:**
+  - `target/scsi_finder.png` (GS/OS from floppy plus the blank 80 MB disk) shows **System.Disk, HD1, HD2, HD3 as hard-disk icons, then Trash**.
+  - `scsi_finder_no_hd.png` shows System.Disk and Trash only.
+  - My own `v_hd_boot.png` (ROM 01, no floppy, GS/OS from the hard disk, after 600 more frames) shows the Finder with **System.Disk as a hard-disk icon**.
+- **Test quality (doesn't change the verdict):**
+  - (i) `gsos_from_floppy_shows_the_hard_disks_partitions…` asserts only that some pixel in the right quarter differs. It passes on 72 rows. Its docstring says "three more volume icons", but a single error dialog would also pass it. The screenshot is the real evidence today. Stronger would be counting icon rows or reading the volume names via the FST.
+  - (ii) **Verification 4c says "a file written *under GS/OS* is readable after save and reload".** The test writes under ProDOS 8 BASIC. So the 4c clause is **untested as written**. Either the test runs under GS/OS, or the design says P8.
+- **The reviewer's #10 items, now measured** (scratch tests appended to a copy of scsi_card.rs in my export):
+  - **Item 3, lazy init:** startup slot = 5 in BRAM (`bram[$28]=5`, checksum fixed, reset), so the card's `$C700-$C75F` boot code **never executed** (traced every instruction). GS/OS from floppy reached the Finder at frame 4824, and `v_no_scan.png` shows **HD1, HD2, HD3 mounted**. So the firmware plus Apple's driver initialise without the boot scan. Palimpsest's SmartPort path is a different caller, and U8 shows it.
+  - **Item 4, empty bus:** GS/OS from floppy under ROM 01 reaches the Finder at **4743 frames with no card**, against **5451 with the card fitted and no disk: +708 frames ≈ 11.8 s** at 60 Hz. The boot falls through. Fitting the card on "Choose SCSI ROM" alone costs about 12 s every boot with no disk attached. **That's a lead call.**
+- **Not done:** the dynamic write trace (#10.2). The machine has PC hooks but no write hook, and I won't add one to the code under test. U8's Palimpsest test exercises the same overlap.
+
+## #24 (lead) Rulings on the U4 part 2 gate
+- **(1)** Verification 4c's GS/OS write moves to U5. There, Apple's Installer with the HD.DRIVER script writes the drivers under GS/OS through SCSIHD.Driver, and the test reads them back and reboots from that disk to the Finder. The design's Verification text gets updated with U5.
+- **(2) The card is fitted only when at least one hard disk is attached** (and its ROM is present). A ROM alone fits nothing, because the card's empty-bus scan costs about 12 s per boot (5451 vs 4743 frames).
+  - That applies to the CLI, launcher and web alike. The web's Choose SCSI ROM… just remembers the ROM.
+  - Pin: no hard disk means stock boot frames.
