@@ -106,6 +106,9 @@ pub struct Zip {
     bank: u8,
     /// $C05E read: the next write fills a trash tag [DOC].
     trash_next: bool,
+    /// The card answered this cycle's register access itself (`read` or
+    /// `write` took it): the cycle is the card's.
+    answered: bool,
     /// The tag RAM: per line, the stored tag + 1 (0 = empty). Tags only:
     /// data always comes from the motherboard's storage (#3, #7).
     tags: Vec<u32>,
@@ -115,7 +118,7 @@ impl Zip {
     pub fn new(cfg: ZipConfig) -> Self {
         let mut z = Zip { cfg, clock: Clock::new(cfg.hz), options: 0, slot_delays: 0, disabled: false, unlocked: false, unlock_count: 0,
                           warm: false, force_cold: false, fresh: true, delay_until: 0, last_tag: 0, tag_updated: false, bank: 0,
-                          trash_next: false, tags: vec![0; cfg.cache_kb as usize * 1024 / 2] };
+                          trash_next: false, answered: false, tags: vec![0; cfg.cache_kb as usize * 1024 / 2] };
         z.power_up();
         z
     }
@@ -243,6 +246,11 @@ impl Accelerator for Zip {
         let now = bus.now;
         if a.kind != Kind::Idle { self.bank = (a.addr >> 16) as u8; }
         self.watch(&a, now);
+        // [INF] Unlocked, the Zip answers its own registers inside the
+        // card, on its clock: no motherboard cycle. Its utility's speed
+        // loop (ZIPGS.SYS16) reads 8.20 MHz for an 8 MHz card this way,
+        // 5.41 with a 1 MHz cycle per access (mailbox #26).
+        if std::mem::take(&mut self.answered) { return Spend::Card { until: self.clock.cycle(now) }; }
         // Off the clock: disabled, following the system's slow speed
         // (CPS follow, `!fast_mode`), or in a delay ("board disabled":
         // uncached, at bus speed [DOC, Whitesel; INF: the CPU runs on
@@ -277,6 +285,7 @@ impl Accelerator for Zip {
     fn read(&mut self, _addr: u32, t: &Target, _kind: Kind, now: u64) -> Option<u8> {
         let Target::Io(a @ 0xC058..=0xC05F) = *t else { return None };
         if !self.unlocked { return None; }
+        self.answered = true;
         Some(match a {
             0xC059 => self.c059(),
             0xC05A => self.clock.step() << 4 | 0x0F,
@@ -297,6 +306,7 @@ impl Accelerator for Zip {
         let was_unlocked = self.unlocked;
         if a == 0xC05A { self.c05a_write(v); }
         if !was_unlocked { return false; }
+        self.answered = true;
         match a {
             0xC058 => self.force_cold = true,
             0xC059 => self.options = v & 0xF8,
@@ -429,6 +439,25 @@ mod tests {
         assert_eq!(s.read(0x00_C05A), 0x7F);
         s.write(0x00_C05D, 0xF3);
         assert_eq!(s.read(0x00_C05A), 0xFF, "the low nibble is ignored");
+    }
+
+    #[test]
+    fn zip_its_own_registers_answer_on_the_card_clock() {
+        // [INF] Unlocked, the Zip answers $C058-$C05F inside the card: no
+        // motherboard cycle (the annunciators don't see them). Its own
+        // utility's speed loop reads $C05A/$C05B: with a 1 MHz cycle each,
+        // it showed 5.41 MHz for an 8 MHz card; on the card clock, 8.20.
+        let mut s = zip();
+        unlock(&mut s);
+        s.read(0x00_0300);
+        let c = cost(&mut s, |s| { s.read(0x00_C05B); });
+        assert!(c <= 2, "a register read is one card cycle: {c}");
+        let c = cost(&mut s, |s| s.write(0x00_C05C, 0x45));
+        assert!(c <= 2, "and a register write: {c}");
+        // Locked, the same addresses are the motherboard's annunciators.
+        s.write(0x00_C05A, 0xA0);
+        let c = cost(&mut s, |s| { s.read(0x00_C05B); });
+        assert!(c >= crate::system::TICKS_SLOW, "locked: a 1 MHz I/O cycle: {c}");
     }
 
     #[test]

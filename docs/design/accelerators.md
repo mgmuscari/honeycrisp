@@ -176,7 +176,11 @@ constant gets a [DOC] or [INF] tag naming its source.
   - The "single-entry" figure comes from a game author's README, not a
     primary source, and is tagged so; `ZipConfig` keeps the depth as a
     parameter.
-- **I/O and slot accesses** always go to the motherboard.
+- **I/O and slot accesses** always go to the motherboard, except the
+  Zip's own registers while unlocked: **[INF]** answered inside the card
+  on its clock (#26). The Zip's utility (ZIPGS.SYS16) times its speed loop
+  on them: on the card clock it reads 8.20 / 16.40 MHz for 8 / 16 MHz
+  cards; with a 1 MHz cycle each it read 5.41 / 8.51.
 - **DMA writes** go through `dma_write` (snoop; with tags only, the line
   stays valid and the data is already in the motherboard's storage).
 
