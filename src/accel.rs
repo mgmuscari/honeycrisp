@@ -102,7 +102,8 @@ pub fn from_spec(spec: &str) -> Result<Option<Box<dyn Accelerator>>, String> {
 ///
 /// NOT-FROM-SCHEMATIC [INF]: two rules no source gives.
 /// - After a motherboard cycle the CPU waits for the card's next clock
-///   edge (`resync`). The CPU's integer tick is the floor of that edge.
+///   edge (`resync`). The CPU's integer tick is the ceiling of that edge
+///   (lead ruling: it waits for the edge, never resumes early).
 /// - The Zip's 16 speed steps of 6.25% gate the card clock, so step n runs
 ///   at hz × (16 − n) / 16 (research §2.2: "how a speed step is produced
 ///   is undocumented").
@@ -139,9 +140,14 @@ impl Clock {
     /// The edge sits exactly on a whole tick.
     pub fn on_edge(&self) -> bool { self.frac == 0 }
 
-    /// Move the edge to the first one at or after `now`.
+    /// The CPU's integer tick for the current edge: the floor of it.
+    fn tick(&self) -> u64 { self.base }
+
+    /// Move the edge to the first one at or after `now`. `now` up to the
+    /// edge's own tick means nothing happened in between (the CPU is still
+    /// on that edge); the exact edge carries on, so there's no drift.
     fn sync(&mut self, now: u64) {
-        if now <= self.base { return; }
+        if now <= self.tick() { return; }
         let den = self.den() as u128;
         let behind = (now - self.base) as u128 * den;
         if behind <= self.frac as u128 { return; }
@@ -159,14 +165,15 @@ impl Clock {
         let den = self.den();
         self.base += f / den;
         self.frac = f % den;
-        self.base
+        self.tick()
     }
 
     /// The CPU, free of the motherboard at `now`, starts its next cycle on
-    /// the card's next edge: that tick.
+    /// the card's next edge: that edge's tick (rounded up, so never before
+    /// the motherboard cycle ends).
     pub fn resync(&mut self, now: u64) -> u64 {
         self.sync(now);
-        self.base
+        self.tick()
     }
 }
 
@@ -267,5 +274,28 @@ mod tests {
         // (the CPU's integer tick is the floor of the edge).
         assert_eq!(c.resync(7), 7);
         assert_eq!(c.resync(8), 8, "8 is past 7.159: the next edge is 8.949 -> 8");
+    }
+
+    /// Lead ruling: the CPU waits for the card's edge, so it can never
+    /// resume before the motherboard cycle ends, nor wait a whole period
+    /// more than the edge needs.
+    #[test]
+    fn accel_clock_never_hands_off_early() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        for hz in [7_000_000, 8_000_000, 12_500_000, 16_000_000] {
+            let mut c = Clock::new(hz);
+            let period = (crate::timing::TICKS_PER_SECOND as f64 / hz as f64).ceil() as u64;
+            let mut t = 0;
+            for _ in 0..100_000 {
+                t = c.cycle(t);
+                if rnd(4) == 0 {
+                    let end = t + 5 + rnd(30); // a motherboard cycle
+                    let r = c.resync(end);
+                    assert!(r >= end && r <= end + period, "{hz}: resync({end}) = {r}");
+                    t = r;
+                }
+            }
+        }
     }
 }

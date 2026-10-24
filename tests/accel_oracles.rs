@@ -225,7 +225,9 @@ fn the_zip_utility_finds_no_card_on_a_stock_machine() {
 
 #[test]
 fn the_zip_utility_reads_the_cards_speed_and_cache() {
-    for (mhz_want, kb) in [(8u64, 8u32), (16, 64)] {
+    // Neither is the window's template ("8.00 MHz", "8 K"), so each reading
+    // is a measurement (lead, on the verifier's note).
+    for (mhz_want, kb) in [(12u64, 16u32), (16, 64)] {
         let Some((speed, cache, none)) = utility(Some(Box::new(Zip::new(ZipConfig::new(mhz_want * 1_000_000, kb))))) else { return };
         eprintln!("ZIPGS.SYS16 with a {mhz_want} MHz {kb}K Zip: speed {speed:?}, cache {cache:?}");
         assert!(!none);
