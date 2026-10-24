@@ -442,3 +442,101 @@ fn scsi_card_utilities_2_0_want_the_high_speed_card() {
     assert!(text80(&m).contains("Apple II High-Speed SCSI card"), "{}", text80(&m));
 }
 
+
+/// A volume renamed (ProDOS key block's header), for a second copy of a disk.
+fn renamed(mut img: Vec<u8>, name: &str) -> Vec<u8> {
+    let h = 2 * 512 + 4;
+    img[h] = 0xF0 | name.len() as u8;
+    img[h + 1..h + 16].fill(0);
+    img[h + 1..h + 1 + name.len()].copy_from_slice(name.as_bytes());
+    img
+}
+
+fn click_at(m: &mut Machine, x: i32, y: i32, frames: u32) {
+    let (bx, by) = (honeycrisp::video::BORDER_X as i32, honeycrisp::video::BORDER_Y as i32);
+    for b in [true, false] {
+        for _ in 0..frames { m.mouse_to(bx + x, by + y, b); m.run_frame(); }
+    }
+}
+
+fn move_to(m: &mut Machine, x: i32, y: i32) {
+    let (bx, by) = (honeycrisp::video::BORDER_X as i32, honeycrisp::video::BORDER_Y as i32);
+    for _ in 0..60 { m.mouse_to(bx + x, by + y, false); m.run_frame(); }
+}
+
+/// Run a GUI script: `c:x,y` click, `d:x,y` double-click, `w:n` wait n
+/// frames, `k:text` keys, `g:x,y,x2,y2` drag, `p:name` screenshot to target/.
+fn gui(m: &mut Machine, script: &str) {
+    for step in script.split(';').filter(|s| !s.is_empty()) {
+        let (op, arg) = step.split_once(':').unwrap();
+        let n: Vec<i32> = arg.split(',').filter_map(|v| v.parse().ok()).collect();
+        match op {
+            "c" => { move_to(m, n[0], n[1]); click_at(m, n[0], n[1], 6); }
+            "d" => { move_to(m, n[0], n[1]); click_at(m, n[0], n[1], 3); click_at(m, n[0], n[1], 3); }
+            "w" => for _ in 0..n[0] { m.run_frame(); },
+            "k" => type_keys(m, &arg.replace("\\r", "\r")),
+            "g" => {
+                let (bx, by) = (honeycrisp::video::BORDER_X as i32, honeycrisp::video::BORDER_Y as i32);
+                move_to(m, n[0], n[1]);
+                for _ in 0..6 { m.mouse_to(bx + n[0], by + n[1], true); m.run_frame(); }
+                for i in 1..=20 { m.mouse_to(bx + n[0] + (n[2] - n[0]) * i / 20, by + n[1] + (n[3] - n[1]) * i / 20, true); m.run_frame(); }
+                for _ in 0..6 { m.mouse_to(bx + n[2], by + n[3], false); m.run_frame(); }
+            }
+            "p" => write_png(&format!("target/{arg}.png"), m),
+            _ => panic!("{step}"),
+        }
+    }
+}
+
+/// Verification 4c/5 (#24.1): Apple's own Installer, under GS/OS, runs
+/// the SCSI Card Utilities' "SCSI HD Driver" script onto a hard disk that
+/// holds a stock (driverless) System.Disk, writing through SCSIHD.Driver
+/// itself. Every file it wrote reads back from the card's saved image
+/// byte for byte as the utilities disk has it, and the volume is clean.
+///
+/// The script also installs its own 1990 GS.OS, START.GS.OS and
+/// GS.OS.DEV over 6.0.4's (mailbox #26), and that mixed system stops at
+/// "Welcome to the IIgs" when booted, so the reboot to the Finder is
+/// shown by the 6.0.4 tests above instead.
+#[test]
+fn apples_installer_writes_the_scsi_drivers_onto_the_hard_disk_under_gsos() {
+    let Some(sys) = system_with_scsi_drivers() else { return };
+    let Some(f) = read(&[SYSTEM, UTILITIES]) else { return };
+    let hd = renamed(f[0].clone(), "HARD.DISK");
+    let Some(mut m) = machine("roms/rom01.bin", vec![hd.clone()]) else { return };
+    // Startup slot 5 (the 3.5" drives), so the card doesn't boot first.
+    for _ in 0..60 { m.run_frame(); }
+    m.sys.rtc.bram[0x28] = 5;
+    m.sys.rtc.fix_checksum();
+    m.insert_disk(0, &sys, "System.Disk.po").unwrap();
+    m.insert_disk(1, &f[1], "util.2mg").unwrap();
+    m.reset();
+    assert!(reach_finder(&mut m, 12000).is_some(), "{}", text_screen(&m));
+    for _ in 0..600 { m.run_frame(); }
+    // Finder: open SCSI.UTILITIES, scroll, open APPLEIIGS.FILES, run the
+    // Installer. Installer: "SCSI HD Driver", Disk twice (to Hard.Disk),
+    // Install. Coordinates read off screenshots of each step.
+    gui(&mut m, "d:570,66;w:600;c:371,96;w:60;c:371,96;w:60;c:371,96;w:120;d:179,84;w:600;\
+                 d:300,60;w:2400;c:71,84;w:60;c:449,149;w:300;c:449,149;w:300;c:325,64;w:1800");
+    write_png("target/scsi_installer_done.png", &m);
+    // "The Installation has been successfully completed": OK, Quit.
+    gui(&mut m, "c:318,112;w:120;c:325,133;w:1200");
+    assert!(finder_is_up(&m), "back at the Finder");
+
+    let img = card(&mut m).save(0).unwrap().unwrap();
+    assert_eq!(img.len(), hd.len(), "an .hdv in is an .hdv out");
+    let r = honeycrisp::prodos::check(&img);
+    assert!(r.ok() && r.leaks.is_empty(), "{:?} {:?}", r.errors, r.leaks);
+    let util = match honeycrisp::machine::two_img_data(&f[1]).unwrap() { Some((r, _)) => f[1][r].to_vec(), None => f[1].clone() };
+    let (v, uv) = (honeycrisp::prodos::Volume::new(&img), honeycrisp::prodos::Volume::new(&util));
+    for (mine, theirs) in [("SYSTEM/DRIVERS/SCSI.MANAGER", "APPLEIIGS.FILES/DRIVERS/SCSI.MANAGER"),
+                           ("SYSTEM/DRIVERS/SCSIHD.DRIVER", "APPLEIIGS.FILES/DRIVERS/SCSIHD.DRIVER"),
+                           ("SYSTEM/GS.OS", "APPLEIIGS.FILES/SYSTEM/GS.OS"),
+                           ("SYSTEM/START.GS.OS", "APPLEIIGS.FILES/SYSTEM/START.GS.OS"),
+                           ("SYSTEM/GS.OS.DEV", "APPLEIIGS.FILES/SYSTEM/GS.OS.DEV")] {
+        let got = v.lookup(mine).unwrap_or_else(|| panic!("the Installer didn't write {mine}"));
+        let want = uv.lookup(theirs).unwrap();
+        assert_eq!(got.file_type, want.file_type, "{mine}");
+        assert!(v.read(&got) == uv.read(&want), "{mine} reads back as written");
+    }
+}
