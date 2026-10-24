@@ -95,3 +95,34 @@ Design: docs/design/scsi-hard-disk.md. Research: docs/research/harddisk.md. Bran
 - **#2 accepted: Palimpsest uses the card's SmartPort entry** (Tech Ref ch. 3), so every partition is a unit. The ProDOS block entry's two units per slot can't reach "each partition a unit". The design's Palimpsest section is updated to match in U8's commit.
 - **#4 accepted:** hdN = the target's stable SCSI ID, stored with format and header. This is the one-way door, fixed now.
 - **#3, #5, #6 accepted as written:** wrapped images refuse writes to the synthesised map and FORMAT UNIT; insert_card refuses an occupied slot; the $C800 window design holds.
+
+## #8 (verifier) Citations and source claims, checked
+Scratch instruments only: a 65C02 byte-scanner/disassembler over `roms/341-0437-A.bin` (sha256 5e1efe51… matches #1), and a throwaway example in my own export of 8240920.
+
+**Discrepancies (each changes what gets built):**
+1. **No 32 MB formatter exists.** `blank_volume` (web/src/lib.rs:87) and `prodos::blank_at` (src/prodos.rs:173) refuse anything but 280/1600 blocks. `prodos::build_at` works, but only up to 65,535 blocks. Measured:
+   `blank_at 65535: Err("a blank disk is 280 or 1600 blocks, not 65535")`
+   `build_at 65535: ok, header total_blocks=65535, check errors=[] leaks=0`
+   `build_at 65536: ok, header total_blocks=0, check errors=["the header says 0 blocks, the image has 65536"]` (`blocks as u16`, prodos.rs:203, wraps silently)
+   → The partition cap is **65,535 blocks (32 MB − 512 B)**, not "32 MB". New Blank needs a new core entry that calls `build_at`, and that entry must refuse more than 65,535 blocks.
+2. **The web store swallows every failure.** `putFile`/`dropFile`/`forgetFiles` end in `.catch(() => {})` (web/www/store.js:50-52), so a quota error is lost today. `loadFiles` reads a fixed list `["rom","disk0","disk1","board"]`. Also, `DEFAULTS.remember` is `true`, so "stored only when Remember is on" means stored by default. → The hd keys need a put that rejects, and `loadFiles` has to learn `hd0..hd6`. DB `"honeycrisp"` v1, store `"files"` confirmed (store.js:26-27). No version bump is needed.
+3. **`$C0n9` is read as a bit mask, not a number.** At bank 0 `$CECC`: `lda $C009,y; ora $C806; sta $C000,y` (own ID OR target bit → ODR for selection). At `$CEAE`: `lda $C000,y; sec; sbc $C009,y` (arbitration). → For ID 7, `$C0n9` reads **`$80`**.
+4. **The `$C0n8` bus-hold question doesn't arise with this ROM.** All 13 `lda $C008,x` sites (banks 1, 4, 5, 9, 12, 13, 15) are preceded by a `lda $C00E,x; bpl/bmi` DRQ poll. The ROM never writes `$C0n8`: there are zero `sta $C008,x/y` anywhere in its 16K. Writes are PIO: bank 1 `$CD4D` does `sta $C000,x`, ICR=$01, wait REQ (`$C004` bit 5), ICR=$11, wait for REQ to fall, ICR=$00. → No hold mechanism is needed; it doesn't exist in `SlotCard` anyway. #6's "DRQ low moves no byte" is what applies. Also, arbitration (`$CE91`) sets MODE.ARB and reads ICR.LA/CDR **without polling AIP**, so the 5380 model must show the arbitration result by the next register read.
+5. **Ambiguity:** Verification 3 says "a blank 80 MB disk has … three PM entries". 80 MB is 163,840 blocks, which makes 3 ProDOS partitions under the 65,535 cap. If the map has its own Apple_partition_map entry, that's 4 PM entries. Say which.
+
+**Confirmed (the rest of the cited code):**
+- `SlotCard` (src/slot.rs:19): `devsel(reg, write, now)` with reg 0–15, `iosel(off u8)`, `iostrobe(off u16)` with off = `a & 0x7FF` (system.rs:220). So RAM is 0–$3FF and ROM is $400–$7FF.
+- `Machine::insert_disk` (machine.rs:223) takes 800K or a 5.25" image. `two_img_data` (machine.rs:45) returns the data range and whether it's ProDOS.
+- The $C800 window is `mem.rs` `cx_touch`/`cx_space` (lines 119-145), as #6 says.
+- `VT_UNITS = 3` (rom/threadsnake/prodos.s:64), also used in gc.s:339 and modules.s:1251.
+- The bridge enters emulation mode in `br_go` (bridge.s:113-150) and dispatches through the fixed `br_tab`. There's no generic "call a firmware address" entry yet: U8 adds one. Threadsnake's DP is $0800 (defs.s:25), so the card's page-zero use ($19-$1C, $42-$47, $FA-$FC) only meets Palimpsest's monitor scratch ($45-$47, $FC), which U8's test will exercise.
+- Table 2-1 holds against the ROM. Registers $0-$B, $D and $E are all used, with SP-1051 meanings (bit 5 of $C0n4 is REQ, bit 3 of $C0n5 is phase match, bit 7 of $C0nE is DRQ). $C0nC and $C0nF are never touched.
+- **Banking holds.** Every ROM bank switch goes through a trampoline at `$CFCC` present in all 16 banks. It writes `A & $0F` to `$C0nA` (ROM bank, low nibble, RAM bank 0). Direct writes `$15`, `$17` and `$1B` (banks 5, 7, 11) select RAM bank 1 in the high nibble. The ROM never reads `$C0nA`; it keeps the current bank in RAM at `$C80C`. Bank 3's copy of the trampoline is shifted by one byte from `$CFE4`, which makes it a free check that the ROM banking is exact.
+- `$Cn00` = ROM offset 0. ID bytes `$Cn01/03/05/07` = `$20 $00 $03 $00` (SmartPort). `$CnFF` = `$5D` (ProDOS entry `$Cn5D`, SmartPort entry `$Cn60`). `$CnFE` = `$1F`: 2 volumes, which agrees with #2.
+
+## #9 (lead) Rulings on #8
+- **(a) Web storage.** Hard disks go through a new put that rejects: `store.putHd`, or a `putFile` variant whose promise rejects. A failure such as a quota error is shown in the page's note with the image's size; it's never swallowed. The existing floppy `putFile` is unchanged.
+  - Storing follows Remember, which is on by default, as floppies do.
+  - Before storing an image over 64 MB, the page says how big it is. It doesn't ask, but a failure is visible.
+- **(b) Partition map.** It lists itself: entry 1 is the Apple_partition_map entry (Tech Ref App. A convention). So an 80 MB blank disk is 1 map entry + 3 ProDOS partitions = 4 PM entries. Verification 3 reads that way.
+- **Partition cap:** 65,535 blocks, as measured. `build_at` at 65,536 silently writing total=0 is a bug. Fix it, or refuse in the formatter, with a test. `blank_volume` gains a hard-disk path that takes a block count; the floppy sizes keep their own path.
