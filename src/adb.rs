@@ -20,6 +20,9 @@ pub mod modkey {
     pub const COMMAND: u8 = 0x80;
 }
 
+/// The micro's status byte for Control-Command-Escape (see `Adb::key_down`).
+const DESK_ACC: u8 = 0x20;
+
 #[derive(Default)]
 pub struct Adb {
     /// $C000: bit 7 = strobe.
@@ -81,6 +84,27 @@ impl Adb {
     pub fn key_down(&mut self, ascii: u8) {
         self.kbd = ascii | 0x80;
         self.keys_down += 1;
+        // NOT-FROM-SCHEMATIC: the keyboard micro's firmware, at the command
+        // level. Control-Command-Escape is the desk-accessory chord: the
+        // micro hands the GLU a status byte for $C026. Its bits, as ROM 01's
+        // ADB data interrupt handler ($FF/B9A9) dispatches them: 7 response
+        // -> $E1/0040, 3 SRQ -> $E1/0044, 5 desk accessory -> $E1/0048
+        // (the CDA menu), 4 flush -> $E1/004C, exactly $40 micro abort ->
+        // $E1/0050 (which re-syncs the micro; it is not the CDA menu).
+        // Whether the real micro also posts the Escape to $C000 is a guess:
+        // we do, as for any key.
+        let chord = modkey::CONTROL | modkey::COMMAND;
+        if ascii == 0x1B && self.modifiers & chord == chord {
+            self.post(&[DESK_ACC]);
+        }
+    }
+
+    /// The micro puts bytes in the GLU's data register ($C026), after the
+    /// time it takes to answer.
+    fn post(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        self.reply_at = self.now + RESPONSE_TICKS;
+        self.reply.extend(bytes);
     }
 
     pub fn key_up(&mut self) {
@@ -199,8 +223,7 @@ impl Adb {
             0x0B => self.config.to_vec(),
             op => command(op).1.to_vec(),
         };
-        if !reply.is_empty() { self.reply_at = self.now + RESPONSE_TICKS; }
-        self.reply.extend(reply);
+        self.post(&reply);
     }
 }
 
@@ -285,6 +308,26 @@ mod tests {
         a.write_data(0x0A);
         a.now += RESPONSE_TICKS;
         assert_eq!(a.read_data(), 0x03);
+    }
+
+    #[test]
+    fn control_command_escape_posts_the_desk_accessory_status_byte() {
+        let mut a = Adb::new();
+        a.write_status(0x10);
+        a.modifiers = modkey::CONTROL | modkey::COMMAND;
+        a.key_down(0x1B);
+        assert_eq!(a.kbd, 0x9B, "the Escape still reaches $C000");
+        a.now += RESPONSE_TICKS;
+        assert!(a.irq(), "data interrupt");
+        assert_eq!(a.read_data(), 0x20, "bit 5: desk accessory");
+        assert!(!a.irq());
+        for (mods, key) in [(0, 0x1B), (modkey::CONTROL, 0x1B), (modkey::COMMAND, 0x1B), (modkey::CONTROL | modkey::COMMAND, b'A')] {
+            let mut b = Adb::new();
+            b.modifiers = mods;
+            b.key_down(key);
+            b.now += RESPONSE_TICKS;
+            assert_eq!(b.status() & 0x20, 0, "mods {mods:02X} key {key:02X}: nothing from the micro");
+        }
     }
 
     #[test]
