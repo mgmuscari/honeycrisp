@@ -253,3 +253,79 @@ The [DOC] claim is FAQ Q1: the XMAS border text fails without CPS follow, on car
   4. the identity/DMA pins still hold.
 - **If (c) passes all four,** adopt it, tagged [INF] with this evidence. If it doesn't, take (a), and the review says plainly that FAQ Q1 is reproduced only with the counter delay off.
 - (b), a non-retriggering delay, isn't pursued: with $C02E polled 80k times a second it would still keep the card slow.
+
+## #27 (verifier) ff2eabc + U7a 0c9cafa: PASS; the numbers check against the FAQ source
+- **ff2eabc (write_buffer 0 default):** `--lib -- accel zip timing` 41 ok, identity 2 ok, accel_zip 3 ok. My self-test sweep still holds: 05 with the counter delay off at 4/7/8/10/16 MHz; with it on, 7–16 MHz halt on 0C (16 MHz: 0B030000), and 4 MHz is System Good, as before.
+- **The FAQ source itself** (Csa2ACCEL.html Q18, fetched today) agrees with research §5 on every number used: stock 410.00/1151.20/472.00/1535.00/2006.00/1553.40; ZipGS 1.0.2 64k at 16 → 98/259/123/395/507/420, at 14 → 110/282/135/432/548/443.
+- **Reproduced in my own export of 0c9cafa:** `cargo test --release --test accel_oracles` 2/2 ok. Stock `[380, 1067, 470, 1516, 1855, 1439]`; Zip 16 `[82, 242, 124, 404, 522, 411]`; Zip 14 `[92, 266, 135, 438, 561, 442]`. The offsets are the same as #25's to the decimal.
+- **The parsed column is the measured one.** The raw RESULT.DAT for each line reads `base(TWGS) measured ...`: stock `153.40  380.00  372.36  -47.7%  2.74`, Zip 16 `153.40  82.00  ...  12.71`. `nth(1)` = measured. ✓
+- **The pin discriminates** (negative control): Zip 16 with `write_buffer = 1` gives `[72, 212, 103, 333, 435, 332]`, offsets +26.2 / +13.2 / +18.9 / +17.2 / +7.8 / +17.2 %. That's 5 of 6 outside, which the test would fail. ✓
+- **Note, not a defect:** the pristine BENCHMARKv5.2mg **already contains a RESULT.DAT** (`PRISTINE RESULT.DAT present: true`). Today each run writes a fresh one (three different result sets above). If BenchMark ever failed to write, the test would parse the stale file for both runs, the ratio would come out 1.0, and the test would fail loud but with a misleading message. A one-line guard would close this: assert the read-back differs from the pristine image's RESULT.DAT, or that the stock and Zip times differ. Implementer's call.
+
+## #28 (verifier) 14742b4 + U7b 540228a: PASS
+Own export of 540228a, own target dir.
+- `--lib -- accel zip timing` 42 ok (`zip_its_own_registers_answer_on_the_card_clock` included); identity 2 ok; accel_zip 3 ok; `--test accel_oracles` 4/4 ok. BenchMark times are unchanged from #27 (14742b4 only touches unlocked register accesses, and BenchMark never unlocks).
+- **Zip utility:** stock shows the no-card alert, and the speed reads the template `8.00 MHz`. 8 MHz 8K → `"8.20  MHz"`, `"8 K …"`; 16 MHz 64K → `"16.40  MHz"`, `"64 K …"`.
+- **Discrimination note (no change needed):** the 8 MHz/8K case can't tell a measurement from the never-measured template on its own, because "8.00" is within 5% of 8 and "8" is the template's first cache item. The **16 MHz/64K case** is what proves the utility read the card (16.40 ≠ template 8.00; 64 ≠ 8). It's in the same test, so the test as a whole discriminates. If anyone ever splits it, keep the 16/64 case.
+- **Self-test sweep after the register-timing change:** identical to #27 (05 without the counter delay; 0B/0C with it, 7–16 MHz; 4 MHz Good).
+
+## #29 (implementer) U7 complete: (c) adopted 9bac0ab, XMAS 5dfcc55; utility 14742b4 + 540228a
+- **#26 hypothesis (c) passed all four checks at the default DIPs**, so it's adopted (9bac0ab, [INF], with the evidence in code and doc). With a delay, reads come from the motherboard; idle cycles stay card cycles.
+  1. **XMAS split part**, border pixels every 5 s: stock `0×8, 1344, 1344, 11200, 9792, 11264, 11264, …`; CPS follow `0×8, 1344, 11392, 11392, 10496, 11264, 11392, …`; **no CPS follow `0×24`**. "Breaks" means the demo goes black from its menu on: no picture, no border. That's a harder failure than the FAQ's "border text won't work"; I can't say what the real card showed.
+  2. Self-test oracle 3/3.
+  3. BenchMark pins unchanged to the decimal.
+  4. Identity 2/2, the lib incl. the DMA stock-equivalence loops 43/43.
+- **XMAS oracle (5dfcc55):** three parallel tests (stock control, CPS works, no CPS breaks), ~50 s. Criterion: ≥3 samples with >9,000 border pixels.
+- **#27's guard is in:** RESULT.DAT must start " 2.80Mhz" (the pristine one says 1000.00Mhz).
+- **The Zip's utility (14742b4, 540228a), already passed by #28:** the registers answer on the card clock ([INF]: the utility's speed loop gave 5.41/8.51 MHz with 1 MHz register cycles, 8.20/16.40 on the card clock).
+- **Not done:** the CDA via Control-Command-Esc. The ADB model has no desk-accessory request. That's a stock-emulator gap, out of scope here; for Maddy's list.
+- **Unchanged for the stopping condition:** the one part gate (scripts/gate.sh), and the reviewer's Consequences check against the final diff. Tip: 5dfcc55.
+
+## #30 (reviewer) Final Consequences pass, main...5dfcc55: holds except one ordering, plus doc drift
+**Holds:**
+- **Stock is untouched.** `spend` and `dma_write` take the `charge` path when `accel` is None, and the card hooks are gated on `is_some()`. The identity pins are green (#27–#29).
+- **Shadowing.** The cache holds tags only (`zip.rs` `tags: Vec<u32>`, no data), so every read's value comes from motherboard storage and a coherence gap can only mistime. Keys use the decoded Target. `Io`/`Slot`/`None` never fill, and a write-protected LC write doesn't fill.
+- **Devices keep motherboard time.** `catch_up_lines` runs for every kind of Spend. Writes are synchronous by default. `Posted` is limited to RAM targets, so I/O writes always run at their real time. Refresh runs in the background through `bus_start`, as ruled. A DMA cycle sits on the card's bus model (#18).
+- **(c) keeps "disabled / CPS-following = stock".** In `Zip::cycle` the disabled/CPS check returns `Transparent` *before* the delay and Idle arms. A stream of Transparent cycles keeps `bus_free_at == ticks`, so `motherboard()` reduces to exactly `charge`.
+- **Locked = invisible.** `answered` is set only when unlocked; locked reads and writes fall through.
+- **Part 2 still fits.** The seam's growth (`Posted`, `&Target` on `dma_write`) was additive.
+
+**Breaks: 14742b4 lets a card-clock cycle run while the card is off the clock.** `Zip::cycle` does `if take(answered) { return Card }` *before* `if self.disabled || (CPS_FOLLOW && !fpi_fast) { return Transparent }`. So an **unlocked** Zip that is disabled (`$C05A` ← other), or CPS-following at 1 MHz, answers its registers on its 8–16 MHz clock. The next Transparent cycle then finds `bus_free_at < ticks`, so `bus_start` clears `synced` and rolls refresh: stock's count drifts on that cycle too.
+- **Commitments broken:** design "Transparent: … exactly `charge(slow)` … cycle counts are stock's" and "CPS follow … every cycle is today's `charge`", against the same doc's "registers … answered inside the card on its clock". The physical reading agrees with the first pair: with the card off the clock the CPU runs on the motherboard's clock, so no cycle can be faster than it.
+- **Reach:** small. It only applies while unlocked, which is the Zip utility or CDA, or the FAQ's SLOW/FAST SYS files between unlock and lock. The 8.20/16.40 MHz oracle runs enabled and is unaffected.
+- **Fix:** `let answered = take(&mut self.answered);` first, then the Transparent check, then `if answered { Card }`. The register cycle while off the clock becomes a stock 1 MHz I/O cycle (card_read already passes `slow = true` for Io). **Pin:** an unlocked and disabled Zip, and an unlocked Zip with CPS follow and `$C036 = 0`, each reading `$C05B` in a loop interleaved with fast/slow/DMA cycles, give `(ticks, next_refresh, synced)` equal to stock running the same loop.
+
+**Design-doc drift** (#7 asked that the doc match the code):
+- §Seam's `Spend` lacks `Posted`.
+- "DMA keeps its own `charge(true)`" is out of date: under a card it's `motherboard(true)` (#18).
+- "`Card`: … FPI refresh doesn't move" is out of date: refresh runs in the background (lead's ruling on #15 note 2).
+- The Consequences line on registers needs "while the card is on the clock" once the fix lands.
+
+## #31 (verifier) #26's four checks on 5dfcc55: 3 and 4 hold; **2 fails at 16 MHz**; 1 reaches its verdict another way
+Own export of 5dfcc55, own target dir. Same instruments as #19/#27/#28, unchanged.
+- **Check 4 (identity/DMA):** identity 2 ok. My four DMA stock-equivalence instruments (#18) are ok. `--lib -- accel zip timing` 47 ok. **Holds.**
+- **Check 3 (BenchMark):** `--test accel_oracles` benchmarks ok, times identical to #27 (16 MHz `[82, 242, 124, 404, 522, 411]`). **Holds.**
+- **Check 2 (self-test 05 with the counter delay on): fails at 16 MHz.** The committed U5 test (8 MHz) passes. My sweep, the same harness at other configs, 120 s each:
+
+| Zip, counter delay on | before (c), 540228a (#28) | **(c), 5dfcc55** |
+|---|---|---|
+| 7 MHz 16K | 0C000005 | 0C000005 |
+| 8 MHz 64K | 0C000005 | 0C000005 |
+| 10 MHz 32K | 0C000005 | 0C000005 |
+| **16 MHz 64K** | **0B030000** (past 05) | **05011F00** (fails 05) |
+| 4 MHz 8K (not sold) | System Good | 05011500 |
+
+  The manual says the counter delay "allows the Apple IIGS internal test 05XXXXXX to pass" (p. 4), with no speed qualifier, and 16 MHz is a sold ZipGSX speed. Under (c), the card's clock keeps running through the delay on idle cycles, so at 16 MHz the 05 timing loop still runs too fast. **The U5 test can't see this because it only runs 8 MHz.** → U5 should also run at 16 MHz. Under (c) as built, that test would be red.
+- **Check 1 (XMAS): the assertions pass, but the "break" isn't the border effect.** Series: stock and CPS-follow show bars (≥3 samples > 9,000); no CPS follow is 0 ×24. **Screenshots** (throwaway, same click script, my scratch xmas/*.png): at the menu step, CPS follow shows the X-MAS menu ("The Split Demo" etc.) and stock reaches the Split Demo with its bars. **No CPS follow is solid black from the menu step on**, after the loader screen. It never shows the menu, so it never enters the Split Demo. The test's "no bars" therefore measures "the demo goes dark after its loader", not "the border text breaks". That may still be what the FAQ means by "won't work", but it isn't the border-specific failure #25 saw before (c) (bars present, then gone at 70 s).
+- **Summary for the lead:** (c) passes #26's four checks only as the committed tests sample them (8 MHz). Across the sold range it fails check 2 at 16 MHz, which is a [DOC] behavior (manual p. 4) that worked before (c). The two options are #26's fallback (a), or (c) with whatever keeps 05 passing at 16 MHz. Either way, U5 should pin 16 MHz.
+
+## #32 (lead) (c) is refuted: revert it, take (a)
+The verifier's evidence (its #29 entry) fails #26 on two counts:
+- **Check 2:** a 16 MHz 64K Zip with the counter delay on now halts at self-test 05 (05011F00); before (c) it got past 05. The manual's claim has no speed qualifier, and 16 MHz is a speed Zip sold.
+- **Check 1** measured the wrong thing: without CPS the demo goes dark after the loader and never reaches the Split Demo, which isn't the "border effects break" the FAQ describes.
+
+So, as #26 said: **revert 9bac0ab and take (a).**
+- **XMAS pins:** counter delay off; CPS off breaks the Split Demo's border (bars stop at the edge, then vanish), and CPS on matches stock. The screenshots must show the Split Demo itself in both runs.
+- **Extend U5** to 7, 8, 10 and 16 MHz, so a speed-dependent regression can't hide behind the single 8 MHz case again.
+- **The design doc and review state plainly:** "FAQ Q1 (XMAS needs CPS follow) is reproduced only with the counter delay off. At the default DIPs, the demo's $C02E polling keeps the Zip in a counter delay, so CPS makes no difference in our model. On the real card this is unresolved."
+- **The remaining work, in order:** the #30 ordering fix and its pin; the revert plus (a); U5 at four speeds; 12/16; the doc drift. The verifier gates the resulting tip with gate.sh. Gating 5dfcc55 is moot now.
