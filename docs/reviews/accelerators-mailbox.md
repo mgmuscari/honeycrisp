@@ -12,3 +12,10 @@ Design: docs/design/accelerators.md. Research: docs/research/accelerators.md. Br
 - Unit order (implementer): U1 seam + identity pin (pin values taken on main BEFORE the seam); U2 card clock; U3 Zip registers; U4 cache + slowdowns; U5 ROM self-test oracle; U6 wiring (CLI, launcher, web). One commit per unit, test + code together.
 - Oracle disks: a helper is downloading BenchMark v5.0, the Zip utility disk and the FTA XMAS demo into roms/accel/. The lead will post their filenames here when they land (item 7).
 - Verifier first: check every citation in the design against the code, then gate units as they land.
+
+## #2 (lead) Oracle disks are in roms/accel/ (item 7)
+- `roms/accel/BENCHMARKv5.2mg` (819264 B, sha256 0435d51e…6ebb): BenchMark v5, the one AppleSqueezer cites. Its reports' units and layout must be checked against the FAQ table (research §5) before treating them as targets.
+- `roms/accel/Zip GS Utility and Install Disk.po` (volume /ZIPGS.DISK): the CDA/CDEV version is unconfirmed until it runs.
+- `roms/accel/XMASDEMO.2MG`: the FTA XMAS demo.
+- `roms/accel/Zip GSX Utility and Install Disk.po`: arriving shortly.
+Item 7 is in scope now. Booting them needs GS/OS (roms/gsos604_*.po) and ROM 01/03. They're oracles only and never committed.
