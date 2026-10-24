@@ -329,6 +329,8 @@ fn startup_slot_5(m: &mut Machine) {
 
 fn write_png(path: &str, m: &Machine) {
     use honeycrisp::video::{FB_H, FB_W};
+    // (#28: gate.sh's CARGO_TARGET_DIR is elsewhere, so ./target may not exist.)
+    if let Some(d) = std::path::Path::new(path).parent() { std::fs::create_dir_all(d).unwrap(); }
     let f = std::fs::File::create(path).unwrap();
     let mut e = png::Encoder::new(std::io::BufWriter::new(f), FB_W as u32, FB_H as u32);
     e.set_color(png::ColorType::Rgb);
@@ -359,7 +361,6 @@ fn gsos_from_floppy_shows_the_hard_disks_partitions_in_the_finder() {
     let hd = honeycrisp::scsi::apm::blank(80 * 2048, &["HD1", "HD2", "HD3"], [0; 4]).unwrap();
     let Some(with) = finder_from_floppy(Some(hd), 600) else { return };
     let Some(without) = finder_from_floppy(None, 600) else { return };
-    let _ = std::fs::create_dir_all("target");
     write_png("target/scsi_finder.png", &with);
     write_png("target/scsi_finder_no_hd.png", &without);
     use honeycrisp::video::{FB_H, FB_W};
