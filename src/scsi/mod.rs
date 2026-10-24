@@ -91,6 +91,8 @@ impl Phase {
 /// settles, so it must be idempotent for an unchanged input: state moves
 /// only on an edge the target remembers seeing.
 pub trait ScsiTarget {
+    /// Its SCSI ID (0-7): the data bit it answers selection on.
+    fn id(&self) -> u8;
     fn react(&mut self, bus: &Lines) -> Lines;
     /// The target itself, for host code that knows its type (save, dirty).
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -225,6 +227,9 @@ impl<D: Device> Target<D> {
 }
 
 impl<D: Device + 'static> ScsiTarget for Target<D> {
+    fn id(&self) -> u8 {
+        self.id
+    }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }

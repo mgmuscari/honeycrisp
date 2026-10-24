@@ -576,7 +576,7 @@ mod tests {
         use crate::scsi::ncr5380::{cbs, icr, Ncr5380};
         use crate::scsi::{Phase, Target};
         let mut c = Ncr5380::new();
-        c.attach(Box::new(Target::new(2, disk(16))));
+        c.attach(Box::new(Target::new(2, disk(16)))).unwrap();
         let xfer = |c: &mut Ncr5380, cdb: &[u8], out: &[u8]| -> (Vec<u8>, u8) {
             c.write(3, 0); // [DS p12] the data bus drives only in a matching phase
             c.write(0, 0x84);

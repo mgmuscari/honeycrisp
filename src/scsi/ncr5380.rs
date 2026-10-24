@@ -133,14 +133,49 @@ impl Ncr5380 {
         Ncr5380 { r: Regs::default(), targets: Vec::new(), drives: Vec::new(), bus: Lines::default() }
     }
 
-    pub fn attach(&mut self, t: Box<dyn ScsiTarget + Send>) {
+    /// Put a target on the bus at its ID (mailbox #15: IDs are stable; one
+    /// device an ID).
+    pub fn attach(&mut self, t: Box<dyn ScsiTarget + Send>) -> Result<(), String> {
+        let id = t.id();
+        if id > 7 {
+            return Err(format!("SCSI IDs are 0-7, not {id}"));
+        }
+        if self.index(id).is_some() {
+            return Err(format!("SCSI ID {id} is taken"));
+        }
         self.targets.push(t);
         self.drives.push(Lines::default());
         self.settle();
+        Ok(())
     }
 
-    pub fn targets_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn ScsiTarget + Send>> {
-        self.targets.iter_mut()
+    /// Take the target at `id` off the bus; refused while it holds BSY,
+    /// so a transfer is never cut in half (#15).
+    pub fn detach(&mut self, id: u8) -> Result<Box<dyn ScsiTarget + Send>, String> {
+        let i = self.index(id).ok_or(format!("no target at SCSI ID {id}"))?;
+        if self.drives[i].bsy {
+            return Err(format!("SCSI ID {id} is busy"));
+        }
+        self.drives.remove(i);
+        let t = self.targets.remove(i);
+        self.settle();
+        Ok(t)
+    }
+
+    pub fn target_mut(&mut self, id: u8) -> Option<&mut (dyn ScsiTarget + Send + 'static)> {
+        let i = self.index(id)?;
+        Some(self.targets[i].as_mut())
+    }
+
+    /// The IDs on the bus, in order.
+    pub fn ids(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = self.targets.iter().map(|t| t.id()).collect();
+        v.sort();
+        v
+    }
+
+    fn index(&self, id: u8) -> Option<usize> {
+        self.targets.iter().position(|t| t.id() == id)
     }
 
     /// A CPU read: CS + IOR with A2-A0 = `reg` [DS p10].
@@ -469,7 +504,7 @@ mod tests {
         let got = Arc::new(Mutex::new(Vec::new()));
         let msgs = Arc::new(Mutex::new(Vec::new()));
         let mut c = Ncr5380::new();
-        c.attach(Box::new(Target::new(0, Stub { got: got.clone(), msgs: msgs.clone() })));
+        c.attach(Box::new(Target::new(0, Stub { got: got.clone(), msgs: msgs.clone() }))).unwrap();
         Rig { c, got, msgs }
     }
 
@@ -870,5 +905,33 @@ mod tests {
         c.write(1, 0);
         c.write(1, icr::DBUS | icr::SEL);
         assert!(!c.irq(), "all zeros disables it");
+    }
+
+    #[test]
+    fn ncr5380_targets_are_keyed_by_a_stable_id() {
+        // Mailbox #15.
+        let stub = || Stub { got: Default::default(), msgs: Default::default() };
+        let mut c = Ncr5380::new();
+        for id in [0, 2, 5] {
+            c.attach(Box::new(Target::new(id, stub()))).unwrap();
+        }
+        assert!(c.attach(Box::new(Target::new(2, stub()))).is_err(), "a duplicate ID");
+        assert!(c.attach(Box::new(Target::new(8, stub()))).is_err());
+        assert_eq!(c.detach(2).unwrap().id(), 2);
+        assert_eq!(c.ids(), [0, 5]);
+        assert!(c.detach(2).is_err());
+        c.attach(Box::new(Target::new(2, stub()))).unwrap();
+        assert_eq!(c.ids(), [0, 2, 5]);
+        for id in [0, 2, 5] {
+            assert_eq!(c.target_mut(id).unwrap().id(), id);
+        }
+        assert!(c.target_mut(3).is_none());
+        // Mid-transfer: the target holds BSY, so it stays.
+        c.write(0, 0x80 | 0x20);
+        c.write(1, icr::DBUS | icr::SEL);
+        c.write(1, 0);
+        assert_eq!(c.read(4) & cbs::BSY, cbs::BSY);
+        assert!(c.detach(5).err().unwrap().contains("busy"));
+        assert!(c.detach(0).is_ok(), "an idle target can go");
     }
 }
