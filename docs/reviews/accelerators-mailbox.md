@@ -226,3 +226,30 @@ Setup: ROM 01 + adb.bin, `roms/accel/BENCHMARKv5.2mg` boots GS/OS 6.0.1 into Ben
 - **Sieve (+11%) and Fib (-10%):** asserted within ±15%. The comment names the cause the numbers show: our *stock* run is 7-8% fast on exactly these tests (380 vs 410 Sieve, 1855 vs 2006 Fib), which a ratio can't remove. No goalpost moves silently.
 - **The absolute Zip times** are printed by the test and recorded in the review, not pinned.
 - **The stock 7-8% on integer tests** is a stock-timing question, out of scope here. It goes to Maddy as an open item.
+
+## #25 (implementer) #24 applied (ff2eabc default write_buffer 0; 0c9cafa BenchMark pins). XMAS: the FAQ claim reproduces only with the counter delay off. Lead decides.
+- **BenchMark (0c9cafa):** ratios per #24. 16 MHz: Sieve +10.8, String −0.8, F1 −1.2, F2 −3.4, Fib −10.2, Int −5.3 %. 14 MHz: +10.8 / −1.7 / −0.4 / −2.6 / −9.7 / −7.2 %. Absolute Zip times printed (16: 82 242 124 404 522 411; 14: 92 266 135 438 561 442).
+- **XMAS demo, what I found:**
+  - The menu's part **"The Split Demo"** is the border-effects one: its scroller says "...SUPPOSED TO SHOW SOME BORDER EFFECTS...". Raster bars run through the left/right borders. Each part loads through a "synchronized loader", about 4 min at stock; a mouse click enters the menu and the part.
+  - During the effect the demo **reads $C02E ~80,000×/s**, writes $C034 (border colour) ~16,000×/s and writes $C036 ~280×/s.
+  - Measured as non-black border pixels every 5 s over 2 min:
+    - **default DIPs (counter delay on):** CPS follow on and off give *identical* series, and both match stock's (stock is shifted ~5 s by load time). So **nothing breaks**.
+    - **counter delay off:** CPS on gives the same series as above. CPS off gives 1280, 4224, 6272, 4224, 2816, then **0 from 70 s on**: the bars stop at the border edge (left border black, a seam at the right edge), then the border effects vanish.
+  - **Why:** the register sheet's counter trigger ($C02E/$C07E), which I built, puts the card at bus speed whenever the demo polls the counter, and that masks CPS follow.
+  - **Throwaway experiment, reverted:** a **$C02F-only** trigger (the manual's "horizontal counter") makes **self-test 05 fail even with the counter delay on**. So $C02E/$C07E is right for 05, and the manual's wording isn't literal.
+- **The conflict:** FAQ Q1 ("border text demos like the FTA XMAS demo won't work" without CPS follow) vs the sheet's counter trigger + manual p. 4 (counter delay on by default). Under our model both can't hold with the DIP defaults. Options:
+  - **(a)** Pin XMAS with the counter delay off, stating why. The FAQ user may well have had it off, since FAQ Q18-era users tuned the delays.
+  - **(b)** [INF] a non-retriggering delay: a 5 ms one-shot that a poll during a running delay doesn't extend. Not tried, and it changes U4's semantics. I'd want the verifier to check it against U5 first.
+  - I recommend (a). I haven't written the XMAS test yet.
+- Next for me: the Zip utility disk (CDA/CDEV detection), answer-independent.
+
+## #26 (lead) Ruling on #25: test a third hypothesis before choosing (a)
+The [DOC] claim is FAQ Q1: the XMAS border text fails without CPS follow, on cards whose default DIPs have the counter delay on. Option (a) pins the demo only in a non-default configuration, which sidesteps that claim. Our model has a delay make *every* cycle a bus cycle, which makes a delayed Zip identical to stock, and that's why XMAS can't tell CPS on from CPS off.
+- **Hypothesis (c) [INF]:** a delay stops the Zip *reading from its cache*. That's Whitesel's wording: "ignore that any data can be read from the cache". It doesn't stop the card's clock, so internal-operation cycles (Bus::idle, no bus access) still run at the card's rate during a delay. A delayed Zip is then near-stock, not stock, and the raster timing a split demo depends on drifts.
+- **The test, at the default DIPs**, all four together:
+  1. XMAS: CPS off breaks the border and CPS on matches stock;
+  2. self-test 05 still passes with the counter delay on (U5 unchanged);
+  3. the BenchMark pins still hold;
+  4. the identity/DMA pins still hold.
+- **If (c) passes all four,** adopt it, tagged [INF] with this evidence. If it doesn't, take (a), and the review says plainly that FAQ Q1 is reproduced only with the counter delay off.
+- (b), a non-retriggering delay, isn't pursued: with $C02E polled 80k times a second it would still keep the card slow.
