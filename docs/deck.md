@@ -12,10 +12,11 @@ Insert on "deck" (it needs Honeycrisp 0.2.7 or later). In the desktop
 launcher: tick "Deck library in drive 2".
 
 **2. Be patient once.** `import deck` reads about 60 KB from the
-emulated disk at the real machine's speed: expect **about 28 seconds**
-(about 37 with the widgets; measured) before the first window appears. It's the
-disk, not a hang. After that, `import deck` again at `>>>` is instant;
-a program you start with `run()` brings it in again in about 3 seconds.
+emulated disk at the real machine's speed: expect **about 34 seconds**
+(about 39 with the widgets; measured in machine time, 2026-10-24) before
+the first window appears. It's the disk, not a hang. After that, `import
+deck` again at `>>>` is instant; a program you start with `run()` clears
+the session, so it reads it from the disk again: the same 34-39 seconds.
 
 **3. Your first window.** Save this as `hello.py` on your disk (at
 Threadsnake's `>>>`: `save('hello', src)` with src the text), then type

@@ -655,6 +655,8 @@ ts_raise_fc:
         lda #$00FC
         sta f:ts_mbank
 ts_raise_m:
+        lda #$0000              ; (a disk read's yield raised: its hold on
+        sta f:fr_hold           ; the frame clock goes too, U10)
         lda f:fo_s              ; folding a constant: not an error yet, but
         beq @raise              ; run time's (seam.s ts_fold_l)
         tcs

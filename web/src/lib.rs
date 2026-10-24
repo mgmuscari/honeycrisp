@@ -36,8 +36,9 @@ pub fn parity_report() -> Result<String, String> {
 
 /// What the page offers, by the core's own names (as the CLI takes them)
 /// and labels, as JSON: monitors, ages, crt_faults, audio_faults (each a
-/// list of [name, label]), the audio rate and prefill in samples, and this version (the disk
-/// library checks a disk's `needs` against it).
+/// list of [name, label]), the audio rate and prefill in samples, this version (the disk
+/// library checks a disk's `needs` against it), and `accel`, the
+/// accelerator catalog (`accel::catalog::json`) the Preferences build from.
 #[wasm_bindgen]
 pub fn catalog() -> String {
     let list = |items: Vec<(&str, &str)>| {
@@ -45,7 +46,7 @@ pub fn catalog() -> String {
         format!("[{}]", v.join(","))
     };
     format!(
-        "{{\"monitors\":{},\"ages\":{},\"crt_faults\":{},\"audio_faults\":{},\"rate\":{},\"prefill\":{},\"version\":\"{}\"}}",
+        "{{\"monitors\":{},\"ages\":{},\"crt_faults\":{},\"audio_faults\":{},\"rate\":{},\"prefill\":{},\"version\":\"{}\",\"accel\":{}}}",
         list(Monitor::ALL.iter().map(|m| (m.name(), m.label())).collect()),
         list(Age::ALL.iter().map(|a| (a.name(), a.label())).collect()),
         list(honeycrisp::crt::Fault::ALL.iter().map(|f| (f.name(), f.label())).collect()),
@@ -53,6 +54,7 @@ pub fn catalog() -> String {
         honeycrisp::sound::OUT_RATE,
         honeycrisp::frontend::PREFILL,
         env!("CARGO_PKG_VERSION"),
+        honeycrisp::accel::catalog::json(),
     )
 }
 
@@ -203,6 +205,20 @@ impl Emulator {
             Some(old) => honeycrisp::machine::splice_image(old, img).ok(),
             None => Some(img),
         }
+    }
+
+    /// Fit an accelerator card by spec (`none`, `MODEL[:MHZ[:CACHE_KB[:SWITCHES]]]`, `accel::from_spec`):
+    /// the page calls it right after power on, like the RAM size. The card
+    /// and the machine power up together (a reset).
+    pub fn set_accel(&mut self, spec: &str) -> Result<(), String> {
+        let card = honeycrisp::accel::from_spec(spec)?;
+        self.m.set_accel(card);
+        Ok(())
+    }
+
+    /// The fitted card for the status line ("ZipGSX 8 MHz 8K"), or "".
+    pub fn accel_status(&self) -> String {
+        self.m.accel_status().unwrap_or_default()
     }
 
     /// Reset (F12): a running agent is killed first, as on the desktop.
@@ -768,6 +784,23 @@ mod tests {
         assert!(e.shr(), "on after iigs.shr()");
     }
 
+    /// Preferences > Accelerator: the page fits the card right after
+    /// power on; the status line reads it back.
+    #[test]
+    fn an_accelerator_is_fitted_by_spec() {
+        let mut e = palimpsest();
+        assert_eq!(e.accel_status(), "");
+        e.set_accel("zip:12:32").unwrap();
+        assert_eq!(e.accel_status(), "ZipGSX 12 MHz 32K");
+        assert!(e.set_accel("zip:12:5").is_err());
+        assert_eq!(e.accel_status(), "ZipGSX 12 MHz 32K", "a bad spec changes nothing");
+        e.run(120);
+        e.set_accel("zip:16:64:nocounter").unwrap();
+        assert_eq!(e.accel_status(), "ZipGSX 16 MHz 64K nocounter", "U8: switches");
+        e.set_accel("none").unwrap();
+        assert_eq!(e.accel_status(), "");
+    }
+
     // ---- The modem: the tests play the page and the guest ----------------
 
     /// The guest's side: a byte to the modem port, then time for it to go.
@@ -1237,6 +1270,14 @@ mod tests {
         assert_eq!(c["audio_faults"][5][0], "distort");
         assert_eq!(c["prefill"], honeycrisp::frontend::PREFILL);
         assert_eq!(c["rate"], honeycrisp::sound::OUT_RATE);
+    }
+
+    /// The Preferences' accelerator controls come from the core's catalog.
+    #[test]
+    fn the_catalog_carries_the_accelerator_catalog() {
+        let c: serde_json::Value = serde_json::from_str(&catalog()).unwrap();
+        let core: serde_json::Value = serde_json::from_str(&honeycrisp::accel::catalog::json()).unwrap();
+        assert_eq!(c["accel"], core);
     }
 
     /// The page's ticks, with the guest reading every mouse report between

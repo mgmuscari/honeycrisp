@@ -588,7 +588,7 @@ pd_entry:
 ; Entry A16 I16; exit A16 I16. A, X, Y, t3 clobbered.
 pd_block:
         pha
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         pla
 ; pd_blk: block A of unit pd_unit (T7a U4, #4): unit 0 through the
 ; bridge's rdblk, units 1 and 2 through sony.s. One drive session at a
@@ -636,7 +636,7 @@ pd_blk:
         and #$00FF
         cmp #PD_BUSY            ; a recal under way: KILL and Ctrl-C, then
         bne @got                ; on with it (U11d)
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @rd
 @got:   plx
         cmp #$0000
@@ -682,7 +682,7 @@ pd_blk:
         bcc @map
         cmp #$0001
         bne @eo
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @open
 @eo:    plx
         brl @err
@@ -702,7 +702,7 @@ pd_blk:
         bcc @ok35
         cmp #$0001              ; (busy: a seek's yield, or the retry)
         bne @e35
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @r35
 @ok35:  ply
         plx
@@ -755,7 +755,7 @@ pd_wblk:
         lda f:pd_wpt            ; (a store made: no poll until the block's
         and #$00FF              ; end)
         bne @w0l
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @w0l
 @w0d:   cmp #$0000
         bne @L725
@@ -784,7 +784,7 @@ pd_wblk:
         bcc @wp
         cmp #$0001
         bne @e35
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @open
 @wp:    lda #SN_CSTIN           ; no disk: $28
         jsr sn_stat
@@ -817,7 +817,7 @@ pd_wblk:
         bcc @ok35
         cmp #$0001              ; (busy: a seek's yield, or the retry)
         bne @f35
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @r35
 @f35:   ply
 @e35:   brl @err
@@ -879,7 +879,7 @@ pd_wprot:
         and #$00FF
         cmp #PD_BUSY
         bne @d
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @l
 @d:     cmp #$0000
         beq @ok
@@ -899,7 +899,7 @@ pd_wprot:
         bcc @st
         cmp #$0001
         bne @e
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @open
 @st:    lda #SN_CSTIN
         jsr sn_stat

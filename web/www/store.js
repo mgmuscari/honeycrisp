@@ -5,7 +5,7 @@
 const SETTINGS = "honeycrisp.settings", SETUPS = "honeycrisp.setups";
 
 export const DEFAULTS = {
-  ram: 1152, monitor: "clean", age: "new", crt: {}, audio: {}, joystick: false, remember: true,
+  ram: 1152, accel: "none", monitor: "clean", age: "new", crt: {}, audio: {}, joystick: false, remember: true,
 };
 
 const read = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };

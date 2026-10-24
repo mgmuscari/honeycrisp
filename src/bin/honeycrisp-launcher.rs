@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use eframe::egui;
+use honeycrisp::accel::catalog;
 use honeycrisp::amp::AudioFault;
 use honeycrisp::board::{Channel, Contact, Fault as BoardFault, Profile, Site};
 use honeycrisp::crt::{Age, Fault, Monitor};
@@ -253,6 +254,75 @@ struct Config {
     /// default, is ignored: it never becomes a deny list.)
     #[serde(default)]
     modem_deny: String,
+    /// Some = a ZipGS accelerator card (accel_args). None by default.
+    #[serde(default)]
+    accel: Option<ZipSettings>,
+}
+
+/// A ZipGS (docs/design/accelerators.md): its model, clock and cache
+/// size, its switches, and the 1500's DMA kit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct ZipSettings {
+    /// A `catalog::MODELS` name. Saved before models: the ZipGSX, which
+    /// is what the old `zip` spec is.
+    #[serde(default = "ZipSettings::old_model")]
+    model: String,
+    mhz: u32,
+    cache_kb: u32,
+    /// DIP switches set differently from the manual's, by name
+    /// (`accel::zip::Dips::set`). Empty: as shipped.
+    #[serde(default)]
+    switches: Vec<String>,
+    /// The model's DMA kit is fitted (`catalog::Model::dma_kit`).
+    #[serde(default)]
+    dma_kit: bool,
+}
+
+impl ZipSettings {
+    fn old_model() -> String { "zipgsx".into() }
+
+    fn of(model: &str, mhz: u32, cache_kb: u32, switches: Vec<String>) -> Self {
+        ZipSettings { model: model.into(), mhz, cache_kb, switches, dma_kit: false }
+    }
+
+    /// Its catalog entry (the ZipGSX for a name the catalog doesn't know).
+    fn catalog(&self) -> &'static catalog::Model {
+        catalog::model(&self.model).unwrap_or_else(|| catalog::model("zipgsx").expect("the ZipGSX"))
+    }
+
+    /// Another model: the clock and switches carry over; a cache size or
+    /// DMA kit the new one doesn't have doesn't.
+    fn set_model(&mut self, name: &str) {
+        let Some(m) = catalog::model(name) else { return };
+        self.model = m.name.into();
+        if !m.cache_kb.contains(&self.cache_kb) { self.cache_kb = m.default_kb; }
+        if m.dma_kit.is_none() { self.dma_kit = false; }
+    }
+
+    /// The `--accel` spec.
+    fn spec(&self) -> String {
+        let mut sw = Vec::new();
+        if self.dma_kit && self.catalog().dma_kit.is_some() { sw.push("dma".to_string()); }
+        sw.extend(self.switches.iter().cloned());
+        let s = format!("{}:{}:{}", self.catalog().name, self.mhz, self.cache_kb);
+        if sw.is_empty() { s } else { format!("{s}:{}", sw.join(",")) }
+    }
+
+    /// The DIP switches as set: the manual's, with `switches` applied.
+    fn dips(&self) -> honeycrisp::accel::zip::Dips {
+        let mut d = honeycrisp::accel::zip::Dips::default();
+        for s in &self.switches { let _ = d.set(s); }
+        d
+    }
+
+    /// A catalog switch (`catalog::SWITCHES`), on or off.
+    fn switch(&self, name: &str) -> bool { self.dips().get(name).unwrap_or(false) }
+
+    /// Set one; `switches` keeps only the ones that differ from the manual.
+    fn set_switch(&mut self, name: &str, on: bool) {
+        let mut d = self.dips();
+        if d.put(name, on).is_ok() { self.switches = d.names(); }
+    }
 }
 
 impl Config {
@@ -280,6 +350,7 @@ impl Config {
             deck: false,
             modem: false,
             modem_deny: String::new(),
+            accel: None,
         }
     }
 }
@@ -522,6 +593,13 @@ fn log_path(cfg: &Config) -> PathBuf {
 /// Threadsnake's `import deck` looks ('/DECK' in sys.path). Refused when
 /// drive 2 already holds a disk.
 /// The modem: off unless switched on; a deny list rides along.
+fn accel_args(cfg: &Config) -> Vec<String> {
+    match cfg.accel {
+        Some(ref z) => vec!["--accel".into(), z.spec()],
+        None => Vec::new(),
+    }
+}
+
 fn modem_args(cfg: &Config) -> Vec<String> {
     if !cfg.modem { return Vec::new(); }
     let deny = cfg.modem_deny.trim();
@@ -561,6 +639,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
     }
     cmd.args(deck_args(cfg, &support_dir())?);
     cmd.args(modem_args(cfg));
+    cmd.args(accel_args(cfg));
     if cfg.joystick {
         cmd.arg("--joystick");
     }
@@ -911,6 +990,54 @@ impl App {
                         }
                     }
                 });
+            ui.end_row();
+
+            ui.label("Accelerator");
+            ui.horizontal(|ui| {
+                let current = cfg.accel.as_ref().map(|z| z.catalog().name);
+                egui::ComboBox::from_id_salt("accel")
+                    .selected_text(cfg.accel.as_ref().map_or("None", |z| z.catalog().label))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(current.is_none(), "None").clicked() && current.is_some() { cfg.accel = None; changed = true; }
+                        for m in catalog::MODELS {
+                            let here = current == Some(m.name);
+                            if ui.selectable_label(here, m.label).on_hover_text(m.about).clicked() && !here {
+                                match &mut cfg.accel {
+                                    Some(z) => z.set_model(m.name),
+                                    None => cfg.accel = Some(ZipSettings::of(m.name, m.default_mhz, m.default_kb, Vec::new())),
+                                }
+                                changed = true;
+                            }
+                        }
+                    });
+                if let Some(z) = &mut cfg.accel {
+                    let m = z.catalog();
+                    egui::ComboBox::from_id_salt("accel-mhz").selected_text(format!("{} MHz", z.mhz)).show_ui(ui, |ui| {
+                        for &mhz in m.mhz {
+                            if ui.selectable_value(&mut z.mhz, mhz, format!("{mhz} MHz")).changed() { changed = true; }
+                        }
+                    });
+                    egui::ComboBox::from_id_salt("accel-cache").selected_text(format!("{}K cache", z.cache_kb)).show_ui(ui, |ui| {
+                        for &kb in m.cache_kb {
+                            if ui.selectable_value(&mut z.cache_kb, kb, format!("{kb}K cache")).changed() { changed = true; }
+                        }
+                    });
+                    if let Some(kit) = m.dma_kit {
+                        if ui.checkbox(&mut z.dma_kit, kit).on_hover_text("A slot card that gives the ZipChip GS DMA ($C059 bit 1)").changed() { changed = true; }
+                    }
+                    let n = z.switches.len();
+                    ui.menu_button(if n == 0 { "Switches: as shipped".to_string() } else { format!("Switches: {n} changed") }, |ui| {
+                        for s in catalog::SWITCHES {
+                            if s.name == "slot1" { ui.separator(); }
+                            let mut on = z.switch(s.name);
+                            if ui.checkbox(&mut on, s.label).on_hover_text(s.about).changed() {
+                                z.set_switch(s.name, on);
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+            });
             ui.end_row();
 
             ui.label("Monitor");
@@ -1307,6 +1434,69 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.configs[0].disks[1].as_deref(), Some("/x/b.po"));
         assert_eq!(back.configs[0].changes, Changes::Original);
+    }
+
+    #[test]
+    fn an_accelerator_is_off_by_default_and_passes_its_spec() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        let c = &saved.configs[0];
+        assert!(c.accel.is_none() && accel_args(c).is_empty(), "old settings: no card");
+        assert!(accel_args(&Config::new("x")).is_empty(), "new machines: no card");
+        let zip = Config { accel: Some(ZipSettings::of("zipgsx", 16, 64, Vec::new())), ..c.clone() };
+        assert_eq!(accel_args(&zip), ["--accel", "zipgsx:16:64"]);
+        // U8: the switches that differ from the manual's, by name.
+        let off = Config { accel: Some(ZipSettings::of("zipgsx", 16, 64, vec!["nocounter".into(), "nocps".into()])), ..c.clone() };
+        assert_eq!(accel_args(&off), ["--accel", "zipgsx:16:64:nocounter,nocps"]);
+        assert!(honeycrisp::accel::from_spec(&accel_args(&off)[1]).unwrap().is_some());
+        // Saved before U8: no switches field.
+        let older: ZipSettings = serde_json::from_str(r#"{"mhz":8,"cache_kb":8}"#).unwrap();
+        assert!(older.switches.is_empty());
+        assert_eq!((older.model.as_str(), older.dma_kit), ("zipgsx", false), "saved before models: the ZipGSX `zip` always was");
+        // The emulator accepts every spec the launcher's menus can make:
+        // they're the core's catalog.
+        for m in catalog::MODELS { for &mhz in m.mhz { for &kb in m.cache_kb {
+            let c = Config { accel: Some(ZipSettings::of(m.name, mhz, kb, Vec::new())), ..c.clone() };
+            assert!(honeycrisp::accel::from_spec(&accel_args(&c)[1]).unwrap().is_some());
+        } } }
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&Saved { configs: vec![zip], selected: 0 }).unwrap()).unwrap();
+        assert_eq!(back.configs[0].accel, Some(ZipSettings::of("zipgsx", 16, 64, Vec::new())), "saved and read back");
+    }
+
+    /// A model change keeps what the new model has, and drops what it
+    /// doesn't: a cache it wasn't sold with, the 1500's DMA kit.
+    #[test]
+    fn choosing_a_model_keeps_only_what_it_offers() {
+        let mut z = ZipSettings::of("zipgsx", 16, 64, vec!["nocounter".into()]);
+        z.set_model("zipgs");
+        assert_eq!((z.mhz, z.cache_kb, z.switches.clone()), (16, 8, vec!["nocounter".to_string()]));
+        z.dma_kit = true;
+        let c = Config { accel: Some(z.clone()), ..Config::new("x") };
+        assert_eq!(accel_args(&c), ["--accel", "zipgs:16:8:dma,nocounter"]);
+        assert_eq!(honeycrisp::accel::from_spec(&accel_args(&c)[1]).unwrap().unwrap().describe(), "ZipChip GS 16 MHz 8K dma nocounter");
+        z.set_model("zipplus");
+        assert_eq!((z.cache_kb, z.dma_kit), (16, false));
+        z.set_model("zipgsx");
+        assert_eq!(z.cache_kb, 16, "the GSX has 16K too");
+    }
+
+    /// The Switches menu's checkboxes are the catalog's, each showing the
+    /// switch's state; the spec keeps only what differs from the manual.
+    #[test]
+    fn the_switches_menu_is_the_catalogs_and_keeps_only_changes() {
+        let mut z = ZipSettings::of("zipgsx", 16, 64, vec!["nocounter".into()]);
+        let shown: Vec<(&str, bool)> = catalog::SWITCHES.iter().map(|s| (s.name, z.switch(s.name))).collect();
+        let want: Vec<(&str, bool)> = catalog::SWITCHES.iter().map(|s| (s.name, s.default && s.name != "counter")).collect();
+        assert_eq!(shown, want);
+        z.set_switch("counter", true);
+        assert!(z.switches.is_empty(), "back to the manual's: nothing to name");
+        for s in catalog::SWITCHES {
+            let mut z = ZipSettings::of("zipgsx", 8, 8, Vec::new());
+            z.set_switch(s.name, !s.default);
+            let c = Config { accel: Some(z), ..Config::new("x") };
+            let label = honeycrisp::accel::from_spec(&accel_args(&c)[1]).unwrap().unwrap().describe();
+            assert!(label.ends_with(s.name), "{label}");
+        }
     }
 
     #[test]

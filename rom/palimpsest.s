@@ -1406,6 +1406,11 @@ irq:    sta savea
         pha
         and #$10
         bne brk_e
+        ; This clear shares the Mega II's VBL latch ($C046 bit 3) with
+        ; Threadsnake's frame clock (iigs.s fr_latch, accelerators U9),
+        ; and loses no frame only because the VM runs with I set (its
+        ; native IRQs go to brk_e). Anyone who enables interrupts under
+        ; the VM must count the frame here: fr_n += 1 when bit 3 was set.
         sta clrvblint       ; hardware IRQ: acknowledge what we know about
         lda #$00
         sta $C032

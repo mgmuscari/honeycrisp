@@ -22,6 +22,7 @@ pub mod relay;
 pub mod iwm;
 pub mod drive35;
 pub mod slot;
+pub mod accel;
 pub mod system;
 pub mod pythia_host;
 pub mod agent_panel;

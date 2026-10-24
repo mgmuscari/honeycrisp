@@ -104,13 +104,24 @@ Pinned by `tests/threadsnake/bytearray_str_dev.py`.
 ## iigs.ticks() counts the frames the VM sees
 
 `iigs.ticks()` (no CPython counterpart) is the frame routine's count: a
-frame is counted when the beam has crossed line 192 since the clock's
-last sample, and the VM samples it at every poll and in its long loops
-(graphics C5). A builtin that runs longer than a frame without a sample
+frame is counted when the Mega II has latched a vertical blank since the
+clock's last sample ($C046 bit 3; before accelerators U9, the beam
+crossing line 192, read from $C02E, which stops a ZipGS accelerating),
+and the VM samples it at every poll and in its long loops (graphics C5).
+A builtin that runs longer than a frame without a sample
 (`sorted(range(2000))`, ~138 frames) loses all but one of the frames it
 spans, so over such work ticks() runs slow. A loop paced by `iigs.vbl()`
 is counted exactly. A VBL-interrupt counter would close the gap; it is
 not built.
+
+A disk read (an `import` from disk, `open()`) samples it at its yields
+and at every address field it searches for, so those frames count; its
+frame work (mouse, events, voices) waits until the read is over
+(accelerators U10, U11). Its seek and spin-up waits are cycle-counted
+loops with no sample, and their frames are lost: across `import deck`
+from the 140K disk, ticks() counts about 39% of the frames (746 of
+1,913; before U9, 10%). Counting inside those waits would lengthen them
+(+1.3% on that import), so it isn't done.
 
 ## iigs.events() owns the keyboard while it captures
 

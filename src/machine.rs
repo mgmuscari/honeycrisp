@@ -107,6 +107,19 @@ impl Machine {
         self.cpu.reset(&mut self.sys);
     }
 
+    /// Fit an accelerator card (or take it out: None), as if the machine
+    /// were off: the card and the machine power up together (a reset the
+    /// card sees as power-on).
+    pub fn set_accel(&mut self, card: Option<Box<dyn crate::accel::Accelerator>>) {
+        self.sys.accel = card;
+        self.reset();
+    }
+
+    /// The fitted card, for a status line ("ZipGS 8 MHz 8K").
+    pub fn accel_status(&self) -> Option<String> {
+        self.sys.accel.as_ref().map(|c| c.describe())
+    }
+
     /// Run until the video beam finishes the current frame.
     pub fn run_frame(&mut self) {
         self.sys.frame_done = false;
