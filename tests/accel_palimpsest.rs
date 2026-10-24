@@ -46,3 +46,13 @@ fn a_zip_without_the_counter_delay_accelerates_palimpsest() {
     eprintln!("Palimpsest loop: stock {stock} ticks, ZipGS 16:64 nocounter {zip} ({:.2}x)", stock as f64 / zip as f64);
     assert!(stock as f64 / zip as f64 >= 3.0);
 }
+
+/// U9: Palimpsest's frame clock no longer reads the beam counter ($C02E, a
+/// counter-delay trigger), so a Zip at its default switches accelerates it.
+#[test]
+fn a_zip_at_its_default_switches_accelerates_palimpsest() {
+    let stock = loop_ticks("none");
+    let zip = loop_ticks("zip:16:64");
+    eprintln!("Palimpsest loop: stock {stock} ticks, ZipGS 16:64 {zip} ({:.2}x)", stock as f64 / zip as f64);
+    assert!(stock as f64 / zip as f64 >= 3.0);
+}

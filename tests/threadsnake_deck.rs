@@ -169,6 +169,20 @@ fn deck_u1_fake_and_disk() {
 /// The machine's clock ticks a frame (src/machine.rs's pin: 238,944).
 const TICKS_A_FRAME: u64 = 238_944;
 
+/// The machine's own time (`sys.ticks`) at each `iigs.ticks()` call while
+/// `run()` runs `program`: real time, whatever the frame clock counts
+/// (accelerators U9: a disk native samples it less than once a frame, so
+/// a guest-measured interval across one undercounts).
+fn real_at_ticks(r: &mut Repl, program: &str) -> Vec<u64> {
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    let bp = img.symbols["igb_ticks"];
+    r.load_program(program).unwrap();
+    let mut at = Vec::new();
+    let o = r.exec_hook("run()", 20_000, bp, &mut |m| at.push(m.sys.ticks)).unwrap();
+    assert!(!o.text.contains("Error"), "{}", o.text);
+    at
+}
+
 /// What run() on `setup` then `body` costs, deck's disk in: (CPU cycles,
 /// clock ticks). Ticks are time, slow-RAM stalls included (the SHR bank
 /// is 1 MHz memory), so a frame budget is checked in ticks; cycles are
@@ -710,6 +724,18 @@ fn deck_u5_widgets() {
 /// Frames one `body` costs on the machine, after `setup`: N runs of it
 /// in a loop, the empty loop's subtracted, by the clock (slow-RAM waits
 /// count).
+/// As `frames_each`, but timed alone: real time between `iigs.ticks()`
+/// calls around the loop and around an empty one, in the same run, so the
+/// setup's disk reads (whose time varies run to run) aren't in it
+/// (accelerators U9, lead #38).
+fn frames_alone(setup: &str, body: &str, n: u64) -> f64 {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    let lp = |b: &str| format!("for i in range({n}):\n    {}", b.replace('\n', "\n    "));
+    let at = real_at_ticks(&mut r, &format!("import iigs\n{setup}\niigs.ticks()\n{}\niigs.ticks()\n{}\niigs.ticks()\n", lp(body), lp("pass")));
+    ((at[1] - at[0]) as f64 - (at[2] - at[1]) as f64) / n as f64 / TICKS_A_FRAME as f64
+}
+
 fn frames_each(setup: &str, body: &str, n: u64) -> f64 {
     let lp = |b: &str| format!("for i in range({n}):\n    {}", b.replace('\n', "\n    "));
     let (_, t) = cost_of(setup, &lp(body));
@@ -829,7 +855,7 @@ fn deck_u6_list_and_menu() {
 fn deck_u6_menu_costs() {
     let app = "import deck\nfrom deck.widgets import Menu\ndeck.start(320)\nw = deck.Window('W', 10, 10, 200, 120)\nm = Menu(['Open', 'Save as', 'Close', 'Quit'])\n";
     let open = frames_each(app, "m.open(40, 40)\nm.close()", 10);
-    let hot = frames_each(&format!("{app}m.open(40, 40)\n"), "m.on_move(44, 43)\nm.on_move(44, 52)", 10) / 2.0;
+    let hot = frames_alone(&format!("{app}m.open(40, 40)\n"), "m.on_move(44, 43)\nm.on_move(44, 52)", 10) / 2.0;
     eprintln!("a menu's open and close {open:.2} frames; a highlight's move {hot:.2}");
     // measured 2026-10-18: 12.9 and 4.25 (two rows): Python, mostly
     // attribute access (mailbox #17 (deck-impl)); pinned against creep
@@ -999,13 +1025,14 @@ fn deck_the_getting_started_example_runs() {
     assert_eq!(screen_difference(&wscreen, &gscreen), None);
 }
 
-/// docs/deck.md's import note, measured by the program itself in ticks
-/// (frames), deck in 3.5" drive 2 and already imported once: a second
-/// `import deck` (and its widgets) at the prompt is instant (at most the
-/// one frame boundary its ticks may cross);
-/// a program started with run() (which clears the session first) brings
-/// them in again in about 3 seconds (measured 168 frames, against ~3,750
-/// the first time).
+/// docs/deck.md's import note, deck in 3.5" drive 2 and already imported
+/// once: a second `import deck` (and its widgets) at the prompt is instant
+/// (at most the one frame boundary its ticks may cross); a program started
+/// with run() (which clears the session first) brings them in again from
+/// the disk, in real frames (the machine's clock) about 39 s: measured
+/// 2,337 on b058d1e and 2,331 with U9. (Before accelerators U9 this was
+/// pinned at 240 of the program's own ticks; that clock undercounted the
+/// disk reads 10.7x, 218 ticks for 2,337 frames.)
 #[test]
 fn deck_a_second_import_is_instant_at_the_prompt() {
     let mut r = Repl::boot().unwrap();
@@ -1014,12 +1041,10 @@ fn deck_a_second_import_is_instant_at_the_prompt() {
     let o = r.exec("t = iigs.ticks(); import deck; from deck import widgets; print(iigs.ticks() - t)", 600).unwrap();
     let n: u64 = o.text.trim().parse().unwrap();
     assert!(n <= 1, "at the prompt: {n} frames");
-    r.load_program("import iigs\nt = iigs.ticks()\nimport deck\nfrom deck import widgets\nprint(iigs.ticks() - t)\n").unwrap();
-    let o = r.exec("run()", 12_000).unwrap();
-    let m: u64 = o.text.trim().parse().unwrap();
-    let n = m;
-    eprintln!("a second import under run(): {n} frames");
-    assert!(n <= 240, "under run(): {n} frames");
+    let at = real_at_ticks(&mut r, "import iigs\nt = iigs.ticks()\nimport deck\nfrom deck import widgets\nprint(iigs.ticks() - t)\n");
+    let n = (at[1] - at[0]) as f64 / TICKS_A_FRAME as f64;
+    eprintln!("a second import under run(): {n:.0} real frames");
+    assert!(n <= 2_400.0, "under run(): {n:.0} real frames");
 }
 
 /// A probe for development (not a pin): DECK_RUN=FILE runs FILE on the

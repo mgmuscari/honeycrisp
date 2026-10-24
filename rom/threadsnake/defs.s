@@ -87,8 +87,9 @@ ig_mon     = ig_hg + 2      ; the mouse (U5): 1 once iigs is imported (vm_poll's
 ig_mx      = ig_mon + 2     ; the pointer, in the mode's pixels of its line
 ig_my      = ig_mx + 2
 ig_mb      = ig_my + 2      ; the button: 1 down
-ig_mvbl    = ig_mb + 2      ; (free since U6a: ig_frame's ig_fvbl)
-ig_mdx     = ig_mvbl + 2    ; a report's X delta, waiting for its Y
+fr_n       = ig_mb + 2      ; the frame count: VBLs the Mega II latched ($C046
+                            ; bit 3), counted by iigs.s fr_latch (accelerators U9)
+ig_mdx     = fr_n + 2       ; a report's X delta, waiting for its Y
 ig_mw      = ig_mdx + 2     ; the pointer's line's width - 1
 tn_on      = ig_mw + 2      ; tone (U6): 1 while its oscillator sounds (repl.s
                             ; ts_clear_native halts it: Ctrl-C, KILL, an error)
@@ -97,7 +98,7 @@ tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
 ; the frame routine and the voices (U6a, mailbox #37-#44): iigs.s ig_frame
 IGM_MOUSE  = $0001          ; ig_mon's bits: the mouse is read,
 IGM_MUSIC  = $0002          ; the voices are ticked
-ig_fvbl    = tn_vbl + 2     ; the frame clock: $80 if its last sample was in the blank,
+ig_fvbl    = tn_vbl + 2     ; (free since accelerators U9: the counter clock's blank flag)
 ig_fc      = ig_fvbl + 2    ; and the frames counted (the voices' clock)
 ig_wload   = ig_fc + 2      ; 1: the built-in waves are in DOC RAM (ts_init: 0)
 ig_tk      = ig_wload + 2   ; ig_bres: steps until its next tick
@@ -129,9 +130,8 @@ gc_rend    = ig_bdl + 2       ; gc.s sweep, rescan: where the bank being walked 
 gc_gtk     = gc_rend + 2      ; gc_drain's ticking loop: pops until its next tick
 gc_cend    = gc_gtk + 2       ; gc_cells: where the cells end
 gc_tstep   = gc_cend + 2      ; gc_tline: the walk's tick spacing
-ig_gvl     = gc_tstep + 2     ; the frame clock: $C02E's byte at its last sample
-                              ; (lines 0-255 $80-$FF, 256-261 $7D-$7F: iigs.s ig_sample)
-FV_LINE    = $E0              ; $C02E at line 192, the blank's first
+ig_gvl     = gc_tstep + 2     ; the frame clock: fr_n as it last saw it (iigs.s ig_gcross)
+FV_LINE    = $E0              ; $C02E at line 192, the blank's first (show3200's raster)
 ig_tp      = ig_gvl + 2       ; ig_vstep: the note being read (4)
 ig_tb      = ig_tp + 4        ; play(): the new buffer (4), its notes, the pass,
 ig_tn      = ig_tb + 4        ; the note, its frames and F
@@ -351,8 +351,7 @@ py_len     = py_crc + 2             ; and its payload so far
 py_attreq  = py_len + 2             ; bridge.s br_attkey: the card asked for
                                     ; its driver while ts_repl waited (byte)
 py_ticks   = py_attreq + 2          ; vm_poll: an EXEC/EVAL's frames so far
-py_vbl     = py_ticks + 2           ; and $C02E's line at the last poll, $8000 when
-                                    ; in the blank (#61; C5b's crossing test)
+py_vbl     = py_ticks + 2           ; and fr_n as vm_vbl last saw it (accelerators U9)
 py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its stop
 py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
 py_brg     = py_brs + 2             ; back to
@@ -1559,24 +1558,25 @@ thunk:  jsl entry
 ; exit A16 I16; each as its $FE instance says.
 .macro FRAME_EDGE skip, slow
 ; The frame clock's sample (iigs.s ig_sample, inline for vm_poll: the
-; mouse, the voices, the watchdog, ticks()), once iigs is in use: the
-; line now ($C02E) stored, and ig_gcross (the decision, ig_fwork) only
-; when it is below the last (a wrap) or first in the blank (graphics C5:
-; one clock, counting a crossing of line 192 however far apart the
-; samples). The lint refuses a hand-rolled one. A16 in; A and P clobbered
-; (sites that keep them use FRAME_TICK); `skip` and `slow` are the site's
-; own local labels.
+; mouse, the voices, the watchdog, ticks()), once iigs is in use: ig_gcross
+; (fr_latch, then the decision, ig_fwork) only when the Mega II's VBL latch
+; is set or another sampler (vm_vbl) counted a frame since this clock's last
+; (accelerators U9: one latch, so a blank is counted however far apart the
+; samples, and no read of $C02E, a ZipGS counter-delay trigger). The lint
+; refuses a hand-rolled one. A16 in; A and P clobbered (sites that keep
+; them use FRAME_TICK); `skip` and `slow` are the site's own local labels.
         lda f:ig_mon
         beq skip
-        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
-        and #$00FF
+        sep #$20
+        .a8
+        lda f:$00C046           ; (8 bits: $C047 is the latch's clear)
+        rep #$20
+        .a16
+        and #$0008
+        bne slow
+        lda f:fr_n
         cmp f:ig_gvl
-        sta f:ig_gvl
-        bcc slow                ; (wrapped)
-        cmp #FV_LINE
-        bcc skip
-        lda f:ig_fvbl
-        bne skip
+        beq skip
 slow:   jsl ig_gcross_l
 skip:
 .endmacro
@@ -1591,8 +1591,8 @@ skip:
 skip:
 .endmacro
 .macro FRAME_ENTER skip
-; One clock since graphics C5 (iigs.s ig_sample): ig_gvl the line and
-; ig_fvbl the blank as of the last sample, whoever took it. A counter
+; One clock since graphics C5 (iigs.s ig_sample): ig_gvl the frame count as of
+; the last sample (fr_n, accelerators U9), whoever took it. A counter
 ; region (FRAME_GC's ticks, iigs.s's ig_dtick) still starts with a
 ; sample (ig_gsync) and still takes none through vm_poll inside: the
 ; lint (rom.rs) keeps both rules, now cheap habits rather than a

@@ -249,8 +249,16 @@ fetch from the program bank).
   defaults: `nocounter`, `nocps`, `nopaddle`, `nospeaker`, `nolc`, `ext`,
   `noslotN`/`slotN` (and each one's opposite). The status line names the
   changed ones ("ZipGS 16 MHz 64K nocounter"). The launcher has a
-  Switches menu, the web Preference checkboxes. Owners set them, and
-  Palimpsest's frame clock needs `nocounter` until U9 (#35).
+  Switches menu, the web Preference checkboxes. Owners set them.
+- **Palimpsest's frame clock (U9, #35, #36):** it used to read the beam
+  counter `$C02E` thousands of times a second, and every read restarts a
+  ZipGS counter delay, so a Zip at its default switches never ran
+  Palimpsest fast (a real one wouldn't either). It now counts the Mega II's
+  VBL latch (`$C046` bit 3, cleared through `$C047`; iigs.s `fr_latch`)
+  into one frame count, `fr_n`, which the iigs clock and `vm_vbl` each
+  compare with their own last. A blank between two samples still counts.
+  NOT-FROM-SCHEMATIC: the latch with the VBL interrupt off is the
+  emulator's Mega II model. show3200's raster still reads `$C02E`.
 - **One spec everywhere:** `accel::from_spec` reads `none` or
   `zip[:MHZ[:CACHE_KB[:SWITCHES]]]` (MHz 1–20, cache 8/16/32/64) for `--accel`, the
   launcher's `--accel zip:M:K` and the web's `S.accel`.

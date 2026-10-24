@@ -304,40 +304,18 @@ vm_poll:
         sta f:py_stop
         rts
 
-; Carry set when a frame (a VBL) has started since the last call.
+; Carry set when a frame (a VBL) has started since the last call: the one
+; frame latch (iigs.s fr_latch, accelerators U9), fr_n against py_vbl.
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 vm_vbl:
-        lda f:$00C02E           ; (graphics C5b: the crossing test, as the
-        and #$00FF              ; frame clock's: a blank between two calls
-        tax                     ; counts; X = the line now)
-        lda f:py_vbl            ; the last: its line, $8000 if in the blank
-        pha
-        txa                     ; py_vbl = now, as that
-        cpx #FV_LINE
-        bcc @b
-        ora #$8000
-@b:     sta f:py_vbl
-        pla
-        bmi @in
-        and #$00FF              ; the last before the blank: a frame if the
-        pha                     ; counter wrapped, or now is in the blank
-        txa
-        cmp 1,s
-        pla
-        bcc @yes
-        cpx #FV_LINE
-        bcs @yes
-@no:    clc
+        jsl fr_latch_l
+        lda f:fr_n
+        cmp f:py_vbl
+        beq @no
+        sta f:py_vbl
+        sec
         rts
-@in:    and #$00FF              ; the last in a blank: a frame only if it
-        pha                     ; wrapped and now is in the next one
-        txa
-        cmp 1,s
-        pla
-        bcs @no
-        cpx #FV_LINE
-        bcc @no
-@yes:   sec
+@no:    clc
         rts
 
 ; vm_k and vm_bc for the code object vm_co.

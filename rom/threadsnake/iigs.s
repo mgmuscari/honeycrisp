@@ -51,6 +51,7 @@ ig_yhi     = m0+2
         LONG ig_gtickw_l, ig_gtickw     ; (ig_gtick_l's, once a frame has passed)
         LONG ig_gsync_l, ig_gsync
         LONG ig_gcross_l, ig_gcross     ; (FRAME_EDGE's, past its inline test: C5)
+        LONG fr_latch_l, fr_latch       ; (vm.s vm_vbl's: the one frame latch, U9)
         LONG ig_hush_l, ig_hush         ; (where a program is over: every voice)
         LONG ig_vreset_l, ig_vreset     ; (ts_init's)
         LONG igb_tone_l, igb_tone
@@ -854,49 +855,52 @@ ig_frame:
         rts
 
 ; One sample of the frame clock (graphics C5, reviewer #25, lead #26:
-; one clock, where there were an edge clock and a counter clock). A
-; frame has passed when the beam crossed the blank's first line (192:
-; $C02E reads $E0, FV_LINE) since the last sample, whatever the gap,
-; up to a frame: the line now against ig_gvl (below it: the counter
-; wrapped, a new frame), and ig_fvbl, $80 when the last sample was in
-; the blank. So a blank that falls wholly between two samples is still
+; one clock, where there were an edge clock and a counter clock). A frame
+; has passed when a blank began since the last sample, whatever the gap:
+; the Mega II latches each one in $C046 bit 3 until $C047 is written
+; (fr_latch), so a blank that falls wholly between two samples is still
 ; counted (a level test of $C019 lost it: ticks() 7-15% low over long
-; natives), and no native needs a sample on its way out. FRAME_EDGE is
-; this inline, but for ig_gcross. ($C02E's raw byte: lines 0-255 are
-; $80-$FF, 256-261 $7D-$7F; a frame's last few look like a wrap, which
-; ig_gcross tells from a real one by ig_fvbl.)
+; natives), and no native needs a sample on its way out. Accelerators U9:
+; the latch, not the beam counter ($C02E: before U9 the crossing of line
+; 192), since every $C02E read starts a ZipGS counter delay and the VM
+; samples far more often than its 5 ms, so a Zip never ran Palimpsest
+; fast. NOT-FROM-SCHEMATIC: that the Mega II latches the VBL with its
+; interrupt off ($C041 = 0) is the emulator's ASIC model. FRAME_EDGE is
+; this inline, but for ig_gcross.
 ; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
 ig_sample:
-        lda f:$00C02E           ; (16 bits: $C02F too, the horizontal count)
-        and #$00FF
-        cmp f:ig_gvl
-        sta f:ig_gvl
-        bcc ig_gcross           ; (below the last: wrapped)
-        cmp #FV_LINE
-        bcc @x                  ; before the blank, as the last was
-        lda f:ig_fvbl
-        beq ig_gcross           ; into the blank since the last
-@x:     rts
-; The line ig_gvl is past a wrap, or first in the blank: a frame passed
-; when the last sample (ig_fvbl) was before the blank, or the line is in
-; the next one; ig_fvbl as the line is.
+; A VBL latched, or one another sampler (vm_vbl) counted since this clock
+; last looked: a frame (one, however many: a frame's work runs once).
 ; Entry A16 I16, DBR = $FF; exit A16 I16. A clobbered.
 ig_gcross:
-        lda f:ig_fvbl
-        beq @yes
-        lda f:ig_gvl            ; the last in a blank: a frame only if
-        cmp #FV_LINE            ; this is in the next one
-        bcs @work
-        lda #$0000
-        sta f:ig_fvbl
+        jsr fr_latch
+        lda f:fr_n
+        cmp f:ig_gvl
+        beq @x
+        sta f:ig_gvl
+        jmp ig_gtickw
+@x:     rts
+
+; The one frame latch: if the Mega II latched a VBL ($C046 bit 3), clear it
+; ($C047) and count it in fr_n. Every frame clock (ig_gcross, vm.s vm_vbl)
+; reads fr_n after this, against its own last.
+; Entry A16 I16; exit A16 I16. A clobbered.
+fr_latch:
+        sep #$20
+        .a8
+        lda f:$00C046
+        and #$08
+        beq @x
+        sta f:$00C047           ; (any value clears it)
+        rep #$20
+        .a16
+        lda f:fr_n
+        inc a
+        sta f:fr_n
         rts
-@yes:   lda f:ig_gvl
-        cmp #FV_LINE
-        lda #$0000
-        bcc @s
-        lda #$0080
-@s:     sta f:ig_fvbl
-@work:  jmp ig_gtickw
+@x:     rep #$20
+        .a16
+        rts
 
 ; A frame has passed: count it, drain the mouse, tick the voices.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
@@ -963,7 +967,7 @@ ig_sample_q:
         sta f:ig_gcq
         rts
 
-; A frame passed (ig_gcross, which has set ig_fvbl): ig_fwork, the frame
+; A frame passed (ig_gcross, which has set ig_gvl): ig_fwork, the frame
 ; routine's work. Busy-guarded. Entry: any widths, DBR =
 ; $FF; exit: as entry.
 ig_gtickw:
