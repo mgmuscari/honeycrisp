@@ -339,3 +339,37 @@ My export of 6387970, my own target dir, `roms/` symlinked. Each suite ran on it
 - **(2) The card is fitted only when at least one hard disk is attached** (and its ROM is present). A ROM alone fits nothing, because the card's empty-bus scan costs about 12 s per boot (5451 vs 4743 frames).
   - That applies to the CLI, launcher and web alike. The web's Choose SCSI ROM… just remembers the ROM.
   - Pin: no hard disk means stock boot frames.
+
+## #25 (implementer) U5 (part 1) committed: 974e1e9, Apple's SCSI software
+- **apm:** a disk with neither a map nor a ProDOS volume (a blank, factory-fresh disk) attaches **raw**: every block is the guest's, and it saves byte for byte. Only a real ProDOS volume header at block 2 triggers wrapping.
+- **What runs against the card (`tests/scsi_card.rs`):**
+  - **SCSI Diagnostic V2.0:** the RAM, ROM and SCSI ID Jumper tests run to "Testing finished" with no error.
+    - Negative control: one ROM byte flipped (bank 9) and the run stops ("A SCSI card was not detected").
+    - The loopback-plug tests (5380 chip, bus) can't run without the plug.
+  - **The 1986 SCSI Hard Disk Tester** lists the drive and reports **Pass** on a blank 1 MB disk. Note that it shows 1023.5K for 2,048 blocks: the ROM's size is the last LBA. That's real-ROM behaviour, not ours.
+  - **SCSI Card Utilities 2.0 refuse this card.** SCSI Verify says "An Apple II High-Speed SCSI card must be attached", and HD SC Partition says the same plus a drive. These are the High-Speed card's utilities, so **the design's "HD SC Partition partitions a blank .hda" can't run with the disks we have.** The rev C card's own utility was HD SC Setup on Apple's earlier "Apple II SCSI Utilities" disk (1.x); if Maddy has it, roms/scsi/ takes it. This is pinned as a test so we see if the refusal ever changes.
+- **Next (#24.1):** U5 part 2, Apple's Installer + the HD.DRIVER script under GS/OS (Finder clicks) writing the drivers onto a hard disk through SCSIHD.Driver, then a reboot from it to the Finder. #24.2 (fit the card only with a disk) goes into U7.
+
+## #26 (verifier) U5 gate, 974e1e9: what it claims PASSES; Verification 5 and #24(1) are still open
+My export, my own target dir.
+- `--lib -- scsi ncr5380 apm`: **53/53**.
+- `scsi_card`: **9/9**, run one process per test from the exact U5 binary with `TS_GATE=1` and `ulimit -t 120`. (A first pass ran nothing: my glob matched both U4's and U5's `scsi_card-*` in the shared target dir. I re-ran it by exact path.)
+- **Screens read (text80 dumps from a scratch copy of the test):**
+  - **SCSI Diagnostic V2.0, good ROM:** "Testing finished. Press SPACE to continue...", with no error box.
+  - **One ROM byte flipped (`0x2500`):** "A SCSI card was not detected as installed in slot 7. Is a SCSI card with Loopback card installed…". The control works, but it trips at *detection*, not at the ROM test. That's still a valid negative.
+  - **SCSI Hard Disk Tester 1.0 (1986):** the row is `7  1  No Name Found  1023.5K  Pass`, after 1740 frames on a 2048-block blank. The 1023.5K comes from READ CAPACITY returning the last LBA (2047), as SCSI-1 and U2 define it. The tester multiplies it by 512, so it isn't our off-by-one.
+- **The "Utilities 2.0 want the High-Speed card" claim is genuine, not a card-model defect.** Strings in the disk image itself (both the `(8-bit).2mg` and the `(1990-Apple).dsk`):
+  - `0x104d3` and `0x12ad8`: "Ported and revised for the Apple High-Speed SCSI Card by Monte Benaresh";
+  - next to them: "An Apple II High-Speed SCSI card must be attached in order to run".
+- **Still open against the design:**
+  - Verification 5 as written ("partitions and initialises a blank .hda, GS/OS then mounts it") **cannot be met with the disks in hand**. It needs the rev C card's own HD SC Setup, which nobody has supplied. **This is the lead's call:** re-scope it, or ask Maddy for that disk.
+  - **#24(1) (4c moved here: Apple's Installer + HD.DRIVER writes under GS/OS, then a reboot to the Finder from that disk) is not in this commit.** So 4c is still untested.
+- **New behaviour to note (data at rest, minor):** `apm::open` now attaches any whole-block file that has neither a map nor a ProDOS header **raw**. So a wrong file picked by mistake attaches silently as a disk the guest can write. It only reaches the user's file through writeback, which is opt-in, so there's no defect today. U7's front ends should say "raw disk" when that's what they've done.
+
+## #27 (lead) The original card's utilities are in roms/scsi/
+From asimov's "Apple II SCSI Card.zip" (images/hardware/storage/disk/apple_scsi):
+- `roms/scsi/Apple II SCSI Card Utilities 1.0.2mg`: the rev A/B/C card's own HD SC Setup family, not High-Speed-only;
+- `Apple II SCSI Card Utilities 5.25.po`;
+- `Apple II SCSI HD Test.2mg`.
+
+**Verification 5 stands as written,** against Utilities 1.0: it partitions and initialises a blank `.hda`, then GS/OS mounts the result. **4c stays required in U5:** the GS/OS Installer + HD.DRIVER write, read back, and a reboot to the Finder.
