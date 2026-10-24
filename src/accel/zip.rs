@@ -59,6 +59,12 @@ impl ZipConfig {
     }
 }
 
+/// [DOC] Paddle, counter, speaker and external delays: 5 ms (register
+/// sheet; FAQ Q2, Whitesel).
+pub const DELAY: u64 = TICKS_PER_SECOND * 5 / 1000;
+/// [DOC] Slot delays: "all slots 52-54 ms" (register sheet); the middle.
+pub const SLOT_DELAY: u64 = TICKS_PER_SECOND * 53 / 1000;
+
 /// $C059 bits 7-3 [DOC, register sheet].
 mod c059 {
     pub const LC_CACHE_DISABLE: u8 = 0x80;
@@ -96,12 +102,18 @@ pub struct Zip {
     tag_updated: bool,
     /// The bank of the previous cycle, for $C05D.
     bank: u8,
+    /// $C05E read: the next write fills a trash tag [DOC].
+    trash_next: bool,
+    /// The tag RAM: per line, the stored tag + 1 (0 = empty). Tags only:
+    /// data always comes from the motherboard's storage (#3, #7).
+    tags: Vec<u32>,
 }
 
 impl Zip {
     pub fn new(cfg: ZipConfig) -> Self {
         let mut z = Zip { cfg, clock: Clock::new(cfg.hz), options: 0, slot_delays: 0, disabled: false, unlocked: false, unlock_count: 0,
-                          warm: false, force_cold: false, fresh: true, delay_until: 0, last_tag: 0, tag_updated: false, bank: 0 };
+                          warm: false, force_cold: false, fresh: true, delay_until: 0, last_tag: 0, tag_updated: false, bank: 0,
+                          trash_next: false, tags: vec![0; cfg.cache_kb as usize * 1024 / 2] };
         z.power_up();
         z
     }
@@ -162,10 +174,100 @@ impl Zip {
     }
 }
 
+impl Zip {
+    /// The cache key for a cycle, if it is cacheable.
+    ///
+    /// NOT-FROM-SCHEMATIC [INF]: direct mapped, one-byte lines, unified, on
+    /// the FPI's decode (`Target`), not the CPU's address: the real card
+    /// sees only the pins and must track bank, language-card and aux
+    /// switching itself; this assumes it does so perfectly.
+    fn key(&self, a: &Access) -> Option<u32> {
+        let k = match a.target {
+            Target::Fast(o) => o,
+            Target::Slow(o) => 1 << 24 | o,
+            Target::Rom(o) => 2 << 24 | o,
+            Target::Io(_) | Target::Slot(..) | Target::None => return None,
+        };
+        // [DOC] SW1/1 "Cxxx/Dxxx cache disable" (manual p. 3).
+        if self.options & c059::LC_CACHE_DISABLE != 0 && (0xC000..0xE000).contains(&(a.addr & 0xFFFF)) { return None; }
+        Some(k)
+    }
+
+    fn line(&self, k: u32) -> (usize, u32) {
+        let n = self.tags.len() as u32;
+        ((k % n) as usize, k / n + 1)
+    }
+
+    fn hit(&self, k: u32) -> bool {
+        let (i, t) = self.line(k);
+        self.tags[i] == t
+    }
+
+    fn fill(&mut self, k: u32, write: bool) {
+        let (i, t) = self.line(k);
+        if write {
+            self.last_tag = (t - 1) as u8;
+            self.tag_updated = true;
+            if std::mem::take(&mut self.trash_next) { self.tags[i] = 0; return; }
+        }
+        self.tags[i] = t;
+    }
+
+    /// The addresses that start a delay (whether or not the cache is on).
+    fn watch(&mut self, a: &Access, now: u64) {
+        let lo = (a.addr & 0xFFFF) as u16;
+        let io_bank = matches!(a.addr >> 16, 0x00 | 0x01 | 0xE0 | 0xE1);
+        let on = |m: u8| self.options & m != 0;
+        let len = match (a.kind, a.target) {
+            (Kind::Vector, _) if on(c059::EXTERNAL) && matches!(lo, 0xFFFE | 0xFFEE) => DELAY,
+            (Kind::Read | Kind::Write, Target::Io(io)) => match io {
+                0xC070 | 0xC020 if on(c059::PADDLE) => DELAY,
+                0xC02E | 0xC07E if on(c059::COUNTER) => DELAY,
+                0xC030 if self.slot_delays & 1 != 0 => DELAY,
+                0xC090..=0xC0FF if self.slot_delays & 1 << ((io >> 4) & 7) != 0 => SLOT_DELAY,
+                _ => return,
+            },
+            // [INF] a slot's $Cn00 page, whichever ROM answers it.
+            (Kind::Read | Kind::Write, Target::Slot(..) | Target::Rom(_)) if io_bank && (0xC100..0xC800).contains(&lo)
+                && self.slot_delays & 1 << (lo >> 8 & 7) != 0 => SLOT_DELAY,
+            _ => return,
+        };
+        self.start_delay(now, len);
+    }
+}
+
 impl Accelerator for Zip {
-    fn cycle(&mut self, a: Access, _bus: &BusState) -> Spend {
+    fn cycle(&mut self, a: Access, bus: &BusState) -> Spend {
+        let now = bus.now;
         if a.kind != Kind::Idle { self.bank = (a.addr >> 16) as u8; }
-        Spend::Transparent
+        self.watch(&a, now);
+        // Off the clock: disabled, following the system's slow speed
+        // (CPS follow, `!fast_mode`), or in a delay ("board disabled":
+        // uncached, at bus speed [DOC, Whitesel; INF: the CPU runs on
+        // the motherboard's clock]).
+        if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) || self.delaying(now) {
+            return Spend::Transparent;
+        }
+        match a.kind {
+            Kind::Idle => Spend::Card { until: self.clock.cycle(now) },
+            Kind::Read | Kind::Vector => match self.key(&a) {
+                Some(k) if self.hit(k) => Spend::Card { until: self.clock.cycle(now) },
+                Some(k) => { self.fill(k, false); Spend::Motherboard { slow: a.slow } }
+                None => Spend::Motherboard { slow: a.slow },
+            },
+            Kind::Write => {
+                if let Some(k) = self.key(&a) { self.fill(k, true); }
+                match a.target {
+                    // [INF] posted writes: RAM only (#4); a full buffer
+                    // waits for its oldest entry.
+                    Target::Fast(_) | Target::Slow(_) | Target::Rom(_) | Target::None if self.cfg.write_buffer > 0 => {
+                        let start = if bus.posted >= self.cfg.write_buffer { bus.oldest_posted } else { now };
+                        Spend::Posted { slow: a.slow, until: self.clock.cycle(start) }
+                    }
+                    _ => Spend::Motherboard { slow: a.slow },
+                }
+            }
+        }
     }
 
     fn resync(&mut self, now: u64) -> u64 { self.clock.resync(now) }
@@ -179,7 +281,7 @@ impl Accelerator for Zip {
             0xC05B => self.c05b(now),
             0xC05C => self.slot_delays,
             0xC05D => self.bank,
-            0xC05E => self.last_tag,
+            0xC05E => { self.trash_next = true; self.last_tag }
             0xC05F => { self.tag_updated = false; self.last_tag }
             // [INF] $C058 reads are a no-op on the sheet: the value isn't given.
             _ => 0,
@@ -229,6 +331,7 @@ mod tests {
     use super::*;
     use crate::cpu::Bus;
     use crate::system::System;
+    use crate::timing::TICKS_PER_SECOND;
 
     fn sys_with(cfg: ZipConfig) -> System {
         let mut s = System::new(vec![0; 0x2_0000], 2);
@@ -398,6 +501,214 @@ mod tests {
         s.reset();
         unlock(&mut s);
         assert_eq!(s.read(0x00_C059) & 0x04, 0x04, "the next one is warm");
+    }
+
+    // ---- U4: the cache, posted writes, slowdowns ----
+
+    /// Ticks `f` took.
+    fn cost(s: &mut System, f: impl FnOnce(&mut System)) -> u64 {
+        let t = s.ticks;
+        f(s);
+        s.ticks - t
+    }
+
+    /// 8 MHz: one card cycle is 1.79 ticks.
+    const CARD8: f64 = TICKS_PER_SECOND as f64 / 8_000_000.0;
+    const MS5: u64 = TICKS_PER_SECOND * 5 / 1000;
+
+    #[test]
+    fn zip_a_tight_loop_runs_from_the_cache_after_the_first_pass() {
+        let mut s = zip();
+        let pass = |s: &mut System| for a in 0x1000..0x1010u32 { s.read(a); };
+        let first = cost(&mut s, pass);
+        assert!(first >= 16 * crate::system::TICKS_FAST, "16 misses: {first}");
+        for _ in 0..10 {
+            let c = cost(&mut s, pass);
+            assert!((c as f64 - 16.0 * CARD8).abs() <= 1.0, "16 hits = 16 card cycles: {c}");
+        }
+    }
+
+    #[test]
+    fn zip_a_loop_over_twice_the_cache_misses_every_access() {
+        // 8K = 4K tag + 4K data: 4096 one-byte lines, direct mapped.
+        let mut s = zip();
+        let pass = |s: &mut System| for a in 0x1_0000..0x1_2000u32 { s.read(a); };
+        pass(&mut s);
+        let c = cost(&mut s, pass);
+        assert!(c >= 8192 * crate::system::TICKS_FAST, "every one a motherboard cycle: {c}");
+        // And the cache really is 4096 lines: half the loop fits.
+        let half = |s: &mut System| for a in 0x1_0000..0x1_1000u32 { s.read(a); };
+        half(&mut s);
+        let c = cost(&mut s, half);
+        assert!((c as f64 - 4096.0 * CARD8).abs() <= 1.0, "{c}");
+    }
+
+    #[test]
+    fn zip_the_cache_keys_on_the_decoded_target() {
+        // $00:0400 and $01:0400 are different bytes of RAM, the same
+        // address bits below the bank. Reading one doesn't hit the other.
+        let mut s = zip();
+        s.read(0x00_0400);
+        let c = cost(&mut s, |s| { s.read(0x01_0400); });
+        assert!(c >= crate::system::TICKS_FAST, "a miss: {c}");
+    }
+
+    #[test]
+    fn zip_a_shadowed_video_write_reaches_the_mega2_at_once_and_is_posted() {
+        let mut s = zip();
+        let c = cost(&mut s, |s| s.write(0x00_0400, 0xC1));
+        assert_eq!(s.mem.slow[0x400], 0xC1);
+        assert!(c < crate::system::TICKS_SLOW, "posted: the CPU didn't wait for the 1 MHz cycle: {c}");
+        // A second write waits for the first (one-entry buffer).
+        let c = cost(&mut s, |s| s.write(0x00_0401, 0xC2));
+        assert!(c >= crate::system::TICKS_SLOW - 3, "the buffer was full: {c}");
+        // The written byte is in the cache: reading it back is a hit.
+        for _ in 0..30 { s.idle(0); }
+        let c = cost(&mut s, |s| { assert_eq!(s.read(0x00_0400), 0xC1); });
+        assert!(c <= 2, "{c}");
+    }
+
+    #[test]
+    fn zip_a_dma_write_updates_a_cached_byte() {
+        let mut s = zip();
+        s.read(0x00_2000);
+        s.dma_write(0x00_2000, 0x5A);
+        let c = cost(&mut s, |s| { assert_eq!(s.read(0x00_2000), 0x5A); });
+        assert!(c <= 2, "still a hit: {c}");
+    }
+
+    fn mixed(s: &mut System) {
+        for i in 0..5000u32 {
+            s.read(0x00_0300 + (i & 0xFF));
+            if i % 7 == 0 { s.read(0xE0_2000); }
+            if i % 11 == 0 { s.write(0x00_0400, i as u8); }
+            if i % 13 == 0 { s.idle(0); }
+            if i % 17 == 0 { s.read(0x00_C000); }
+        }
+    }
+
+    #[test]
+    fn zip_cps_follow_with_the_system_slow_is_stock_exactly() {
+        let mut stock = System::new(vec![0; 0x2_0000], 2);
+        stock.reset();
+        let mut z = zip();
+        for s in [&mut stock, &mut z] {
+            s.cyareg = 0x00;
+            mixed(s);
+        }
+        assert_eq!(z.ticks, stock.ticks);
+        assert_eq!(z.mega2_cycles(), stock.mega2_cycles());
+    }
+
+    #[test]
+    fn zip_disabled_is_stock_exactly() {
+        let mut stock = System::new(vec![0; 0x2_0000], 2);
+        stock.reset();
+        let mut z = sys_with(ZipConfig { dips: Dips { disabled: true, ..Dips::default() }, ..ZipConfig::new(8_000_000, 8) });
+        for s in [&mut stock, &mut z] { mixed(s); }
+        assert_eq!(z.ticks, stock.ticks);
+    }
+
+    #[test]
+    fn zip_without_cps_follow_runs_fast_while_the_system_is_slow() {
+        let mut z = sys_with(ZipConfig { dips: Dips { cps_follow: false, ..Dips::default() }, ..ZipConfig::new(8_000_000, 8) });
+        z.cyareg = 0x00;
+        z.read(0x00_0300);
+        let c = cost(&mut z, |s| { s.read(0x00_0300); });
+        assert!(c <= 2, "a hit at card speed: {c}");
+    }
+
+    /// Run fast-RAM hits until `ticks` passes `until`.
+    fn run_until(s: &mut System, until: u64) {
+        while s.ticks < until { s.read(0x00_0300); }
+    }
+
+    /// `trigger` starts a delay of `len` ticks: the card runs at bus speed,
+    /// $C05B bit 3 reads 1, then both clear.
+    fn delays(mut s: System, trigger: impl Fn(&mut System), len: u64, what: &str) {
+        unlock(&mut s);
+        s.read(0x00_0300);
+        let t0 = s.ticks;
+        trigger(&mut s);
+        assert_eq!(s.read(0x00_C05B) & 0x08, 0x08, "{what}: delay in effect");
+        let c = cost(&mut s, |s| { s.read(0x00_0300); });
+        assert!(c >= crate::system::TICKS_FAST, "{what}: at bus speed: {c}");
+        run_until(&mut s, t0 + len - 200);
+        assert_eq!(s.read(0x00_C05B) & 0x08, 0x08, "{what}: still in effect near the end");
+        run_until(&mut s, t0 + len + 200);
+        assert_eq!(s.read(0x00_C05B) & 0x08, 0, "{what}: over");
+        let c = cost(&mut s, |s| { s.read(0x00_0300); });
+        assert!(c <= 2, "{what}: card speed again: {c}");
+    }
+
+    #[test]
+    fn zip_each_delay_trigger_slows_the_card_then_releases() {
+        // [DOC] register sheet: paddle $C070/$C020, counter $C02E/$C07E,
+        // speaker $C030; 5 ms. Slots: 52-54 ms.
+        for a in [0x00_C070u32, 0x00_C020, 0x00_C02E, 0x00_C07E, 0x00_C030] {
+            delays(zip(), move |s| { s.read(a); }, MS5, &format!("{a:06X}"));
+        }
+        // Slot 6's delay is on by default: its I/O and its ROM page.
+        delays(zip(), |s| { s.read(0x00_C0E0); }, SLOT_DELAY, "slot 6 I/O");
+        delays(zip(), |s| { s.read(0x00_C600); }, SLOT_DELAY, "slot 6 ROM");
+        // [INF] external: an IRQ taken (its vector pulled) while enabled.
+        let mut s = zip();
+        unlock(&mut s);
+        s.write(0x00_C059, 0x7B); // + external delay
+        delays(s, |s| { s.read_vector(0x00_FFFE); }, MS5, "IRQ");
+    }
+
+    #[test]
+    fn zip_a_disabled_delay_doesnt_trigger() {
+        let mut s = zip();
+        unlock(&mut s);
+        s.write(0x00_C059, 0x08); // only CPS follow: no paddle, counter delays
+        s.write(0x00_C05C, 0x00); // no slot or speaker delays
+        for a in [0x00_C070u32, 0x00_C02E, 0x00_C030, 0x00_C0E0, 0x00_C600] {
+            s.read(a);
+            assert_eq!(s.read(0x00_C05B) & 0x08, 0, "{a:06X}");
+        }
+        s.read_vector(0x00_FFFE);
+        assert_eq!(s.read(0x00_C05B) & 0x08, 0, "IRQ");
+    }
+
+    #[test]
+    fn zip_the_cd_cache_bit_keeps_cxxx_dxxx_out_of_the_cache() {
+        // SW1/1 / $C059 bit 7, "Cxxx/Dxxx cache disable" [DOC manual p. 3].
+        let mut s = zip();
+        unlock(&mut s);
+        s.write(0x00_C059, 0xD8);
+        s.read(0x00_D000);
+        let c = cost(&mut s, |s| { s.read(0x00_D000); });
+        assert!(c >= crate::system::TICKS_FAST, "uncached: {c}");
+        s.read(0x00_E000);
+        let c = cost(&mut s, |s| { s.read(0x00_E000); });
+        assert!(c <= 2, "$E000 is still cached: {c}");
+    }
+
+    /// A machine running from the card's cache with VBL interrupts on: the
+    /// lines still end, so it takes one IRQ a frame (#4, #7).
+    #[test]
+    fn zip_a_fully_cached_loop_still_takes_its_vbl_irqs() {
+        let mut rom = vec![0u8; 0x2_0000];
+        let code: &[u8] = &[
+            0xA9, 0x08, 0x8D, 0x41, 0xC0, // E000 LDA #$08; STA $C041 (VBL IRQ on)
+            0x58, 0x80, 0xFE, // E005 CLI; E006 BRA E006
+            0x48, 0x8D, 0x47, 0xC0, 0xE6, 0x10, 0x68, 0x40, // E008 PHA; STA $C047; INC $10; PLA; RTI
+        ];
+        rom[0x1_E000..0x1_E000 + code.len()].copy_from_slice(code);
+        rom[0x1_FFFC..0x1_FFFE].copy_from_slice(&[0x00, 0xE0]);
+        rom[0x1_FFFE..0x2_0000].copy_from_slice(&[0x08, 0xE0]);
+        let mut m = crate::machine::Machine::new(rom, 2);
+        m.sys.accel = Some(Box::new(Zip::new(ZipConfig::new(8_000_000, 8))));
+        m.reset();
+        m.run_frame();
+        let (n0, f0) = (m.sys.mem.fast[0x10], m.sys.frame);
+        for _ in 0..3 { m.run_frame(); }
+        assert_eq!(m.sys.frame - f0, 3);
+        assert_eq!(m.sys.mem.fast[0x10].wrapping_sub(n0), 3, "one VBL IRQ a frame");
+        // And the loop ran from the cache: far more cycles than stock's.
+        assert!(m.cpu.cycles > 3 * 50_000, "{}", m.cpu.cycles);
     }
 
     fn zip_of(s: &mut System) -> &mut Zip {

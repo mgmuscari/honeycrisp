@@ -74,6 +74,10 @@ pub struct System {
     /// An accelerator card between the CPU and the FPI (docs/design/
     /// accelerators.md). None = the stock machine: every cycle is `charge`.
     pub accel: Option<Box<dyn Accelerator>>,
+    /// With a card: the tick the motherboard bus is next free (the end of
+    /// the last FPI cycle, posted or not), and the posted writes in flight.
+    bus_free_at: u64,
+    posted: std::collections::VecDeque<u64>,
 }
 
 /// In `System::disk_catalog`'s text, a library card's first line starts
@@ -128,6 +132,8 @@ impl System {
             dma_cycles: 0,
             dma_bank: 0,
             accel: None,
+            bus_free_at: 0,
+            posted: Default::default(),
         }
     }
 
@@ -179,7 +185,7 @@ impl System {
         self.board.update(self.ticks as f32 / crate::timing::TICKS_PER_SECOND as f32);
     }
 
-    fn dma_write(&mut self, addr: u32, val: u8) {
+    pub(crate) fn dma_write(&mut self, addr: u32, val: u8) {
         self.charge(true);
         self.dma_cycles += 1;
         let t = self.mem.decode(addr, true);
@@ -263,21 +269,46 @@ impl System {
     /// the setup to 3..=11 ticks. NOT-FROM-SCHEMATIC: the 14M/5 fast clock
     /// and the one-fast-cycle setup are FPI internals.
     fn charge(&mut self, slow: bool) {
+        self.ticks = self.fpi_cycle(self.ticks, slow);
+        self.catch_up_lines();
+    }
+
+    /// One FPI cycle starting at `t`: the tick it ends on. Moves the FPI's
+    /// own state (1 MHz sync, refresh), not `ticks`, so a card's posted
+    /// write can run it in the background.
+    fn fpi_cycle(&mut self, mut t: u64, slow: bool) -> u64 {
         if slow || !self.fast_mode() {
-            let start = if self.synced { self.ticks } else { self.ticks + SYNC_SETUP };
+            let start = if self.synced { t } else { t + SYNC_SETUP };
             let b = self.next_boundary(start);
-            self.ticks = self.next_boundary(b + 1);
+            t = self.next_boundary(b + 1);
             self.synced = true;
-            if self.ticks >= self.next_refresh { self.next_refresh = self.ticks + REFRESH_TICKS; }
+            if t >= self.next_refresh { self.next_refresh = t + REFRESH_TICKS; }
         } else {
-            if self.ticks >= self.next_refresh {
-                self.ticks += TICKS_FAST;
-                self.next_refresh = self.ticks + REFRESH_TICKS;
+            if t >= self.next_refresh {
+                t += TICKS_FAST;
+                self.next_refresh = t + REFRESH_TICKS;
             }
-            self.ticks += TICKS_FAST;
+            t += TICKS_FAST;
             self.synced = false;
         }
-        self.catch_up_lines();
+        t
+    }
+
+    /// When a motherboard cycle the CPU asks for at `at` can start: after
+    /// any posted write still on the bus. If the bus sat idle in between
+    /// (the CPU ran from the card), the FPI has left the 1 MHz phase, and
+    /// refreshes that fell due in the gap ran there, hidden.
+    /// NOT-FROM-SCHEMATIC [INF]: the FPI refreshing in bus idle time is
+    /// how stock hides a refresh in a slow cycle; the gap rule is ours.
+    fn bus_start(&mut self, at: u64) -> u64 {
+        if self.bus_free_at >= at { return self.bus_free_at; }
+        self.synced = false;
+        let mut due = self.next_refresh.max(self.bus_free_at);
+        while due + TICKS_FAST <= at {
+            self.next_refresh = due + TICKS_FAST + REFRESH_TICKS;
+            due = self.next_refresh;
+        }
+        at
     }
 
     /// Run `end_line` for every line `ticks` has passed: the one place
@@ -292,25 +323,44 @@ impl System {
     /// `charge(slow)` and nothing else, so stock timing is unchanged.
     fn spend(&mut self, kind: Kind, addr: u32, target: Target, slow: bool) {
         if self.accel.is_none() { return self.charge(slow); }
-        let bus = BusState { now: self.ticks, fpi_fast: self.fast_mode() };
+        let now = self.ticks;
+        while self.posted.front().is_some_and(|&e| e <= now) { self.posted.pop_front(); }
+        let bus = BusState { now, fpi_fast: self.fast_mode(), posted: self.posted.len(), oldest_posted: self.posted.front().copied().unwrap_or(now) };
         let access = Access { kind, addr, target, slow };
         let Some(card) = self.accel.as_mut() else { unreachable!() };
         match card.cycle(access, &bus) {
-            Spend::Transparent => self.charge(slow),
+            Spend::Transparent => self.motherboard(slow),
             Spend::Card { until } => {
                 debug_assert!(until >= self.ticks, "a card cycle can't end before it starts");
                 self.ticks = until.max(self.ticks);
-                // The CPU left the 1 MHz phase: the next Mega II cycle
-                // needs its setup again.
-                self.synced = false;
                 self.catch_up_lines();
             }
             Spend::Motherboard { slow } => {
-                self.charge(slow);
+                self.motherboard(slow);
                 if let Some(c) = self.accel.as_mut() { self.ticks = c.resync(self.ticks); }
                 self.catch_up_lines();
             }
+            Spend::Posted { slow, until } => {
+                let start = self.bus_start(self.ticks);
+                let end = self.fpi_cycle(start, slow);
+                self.bus_free_at = end;
+                self.posted.push_back(end);
+                self.ticks = until.max(self.ticks);
+                self.catch_up_lines();
+            }
         }
+    }
+
+    /// A motherboard cycle the CPU waits out, after the bus is free.
+    fn motherboard(&mut self, slow: bool) {
+        let start = self.bus_start(self.ticks);
+        if start > self.ticks {
+            self.ticks = start;
+            self.catch_up_lines();
+        }
+        self.charge(slow);
+        self.bus_free_at = self.ticks;
+        self.posted.clear();
     }
 
     /// The card answers a CPU read itself (`Accelerator::read`): the value,
@@ -1060,6 +1110,7 @@ mod tests {
             match self.spend {
                 // Scripted `until` is relative: the card walks forward that many ticks.
                 crate::accel::Spend::Card { until } => crate::accel::Spend::Card { until: bus.now + until },
+                crate::accel::Spend::Posted { slow, until } => crate::accel::Spend::Posted { slow, until: bus.now + until },
                 s => s,
             }
         }
@@ -1102,9 +1153,49 @@ mod tests {
             assert_eq!(s.ticks, t + 3);
         }
         assert_eq!(s.next_refresh, refresh, "no FPI refresh on card cycles");
-        assert!(!s.synced, "the CPU left the 1 MHz phase");
         let a = *log.borrow().seen.last().unwrap();
         assert_eq!(a, Access { kind: Kind::Read, addr: 0x00_030A, target: Target::Fast(0x030A), slow: false });
+        // The CPU left the 1 MHz phase: the next Mega II cycle pays its
+        // setup again, as from a fast cycle.
+        let t = s.ticks;
+        let want = s.next_boundary(s.next_boundary(t + SYNC_SETUP) + 1);
+        s.accel = Some(Box::new(Scripted { spend: Spend::Motherboard { slow: true }, resync_by: 0, log: log.clone() }));
+        s.read(0xE0_2000);
+        assert_eq!(s.ticks, want);
+    }
+
+    #[test]
+    fn accel_posted_writes_run_behind_the_cpu() {
+        use crate::accel::Spend;
+        let (mut s, log) = with_card(Spend::Transparent, 0);
+        s.read(0xE0_2000); // on the 1 MHz phase
+        let t = s.ticks;
+        let slow_end = s.next_boundary(t + 1); // the posted slow write, back to back
+        s.accel = Some(Box::new(Scripted { spend: Spend::Posted { slow: true, until: 2 }, resync_by: 0, log: log.clone() }));
+        s.write(0x00_0400, 0xC1); // shadowed: a slow FPI cycle
+        assert_eq!(s.mem.slow[0x400], 0xC1, "the write lands at once");
+        assert_eq!(s.ticks, t + 2, "the CPU goes on");
+        assert_eq!(s.bus_free_at, slow_end);
+        // The next motherboard cycle waits for the bus, then runs back to
+        // back with the posted one (no setup).
+        s.accel = Some(Box::new(Scripted { spend: Spend::Motherboard { slow: true }, resync_by: 0, log: log.clone() }));
+        s.read(0x00_C030);
+        assert_eq!(s.ticks, s.next_boundary(slow_end + 1));
+    }
+
+    #[test]
+    fn accel_refresh_falls_due_in_bus_idle_time_hidden() {
+        use crate::accel::Spend;
+        let (mut s, log) = with_card(Spend::Transparent, 0);
+        s.read(0x00_0300);
+        let refresh = s.next_refresh;
+        s.accel = Some(Box::new(Scripted { spend: Spend::Card { until: 3 }, resync_by: 0, log: log.clone() }));
+        while s.ticks < refresh + 2 * REFRESH_TICKS { s.read(0x00_0300); }
+        s.accel = Some(Box::new(Scripted { spend: Spend::Motherboard { slow: false }, resync_by: 0, log: log.clone() }));
+        let t = s.ticks;
+        s.read(0x00_0300);
+        assert_eq!(s.ticks, t + TICKS_FAST, "no refresh charged: it ran while the bus was idle");
+        assert!(s.next_refresh > t);
     }
 
     #[test]

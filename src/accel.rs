@@ -44,6 +44,10 @@ pub struct BusState {
     /// The FPI is running fast: $C036 bit 7 set and no slot 4-7 drive
     /// slowdown (`System::fast_mode`).
     pub fpi_fast: bool,
+    /// Posted writes still on the motherboard bus, and when the oldest
+    /// ends (`now` if none).
+    pub posted: usize,
+    pub oldest_posted: u64,
 }
 
 /// How a cycle is spent.
@@ -52,6 +56,12 @@ pub enum Spend {
     /// On the card's own clock, ending at tick `until`. The motherboard bus
     /// isn't used: FPI refresh and 1 MHz sync state don't move.
     Card { until: u64 },
+    /// A write the card posts: the CPU goes on with a card cycle ending at
+    /// `until` while the motherboard runs the write's FPI cycle (`slow`) in
+    /// the background, as soon as the bus is free. The next motherboard
+    /// cycle waits for it. Only RAM writes are posted; a device must see
+    /// its write at the real time (#4).
+    Posted { slow: bool, until: u64 },
     /// The CPU stalls for a real FPI cycle (`charge(slow)`), then waits for
     /// the card's next clock edge (`Accelerator::resync`).
     Motherboard { slow: bool },

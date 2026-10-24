@@ -147,20 +147,28 @@ constant gets a [DOC] or [INF] tag naming its source.
   itself; Target keying assumes it does so perfectly.
 - **[INF] Organization:** direct-mapped, 1-byte lines, unified.
 - **What's cached:** `Fast`/`Slow`/`Rom` targets. `Io`/`Slot`/`None` never
-  fill. The language card (`$D000–$FFFF` when LC RAM is banked in) is
-  cached unless the "C/D cache" bit (`$C059` bit 7) is set to disable it.
+  fill. With the "Cxxx/Dxxx cache disable" bit (`$C059` bit 7, SW1/1)
+  set, addresses `$C000–$DFFF` aren't cached [DOC, manual p. 3: the
+  switch's name; the research's "$D000–$FFFF" was a paraphrase].
 - **Reads:**
   - **A hit** is `Card`.
   - **A miss** is `Motherboard { slow: decoded slow }`, and fills the line.
 - **Writes:**
   - Every write fills the line and also goes to the motherboard (write
     through), because shadowing must see it.
-  - **[INF] Posted writes:** only `Fast`/`Slow` writes are posted, into a
-    1-entry buffer. The CPU continues on `Card` cycles; the posted cycle is
-    accounted with a bus-free cursor (the next motherboard access starts at
-    `max(ticks, bus_free_at)`), not a second `charge`. I/O and slot writes
-    drain the buffer and run synchronously, so devices see them at their
+  - **[INF] Posted writes:** RAM writes (and writes to ROM/nothing) are
+    posted, into a 1-entry buffer: `Spend::Posted { slow, until }`. The
+    CPU continues on its card cycle; `System` runs the write's FPI cycle
+    (`fpi_cycle`, which moves the FPI's sync/refresh state but not
+    `ticks`) from `max(ticks, bus_free_at)`, and the next motherboard
+    access starts after `bus_free_at`. A full buffer makes the card's
+    cycle start when the oldest entry ends. I/O and slot writes run
+    synchronously after the buffer drains, so devices see them at their
     real time (#4).
+  - **[INF] Bus idle time:** when a motherboard cycle starts after a gap
+    (the CPU ran from the card), the FPI has left the 1 MHz phase (it pays
+    `SYNC_SETUP` again) and the refreshes that fell due in the gap ran
+    there, hidden. Back to back with a posted cycle, it stays in phase.
   - The "single-entry" figure comes from a game author's README, not a
     primary source, and is tagged so; `ZipConfig` keeps the depth as a
     parameter.
@@ -172,15 +180,17 @@ constant gets a [DOC] or [INF] tag naming its source.
 - **CPS follow** (`$C059` bit 3): when the FPI would run slow (`$C036`
   bit 7 clear, or the motor-detect slowdown, i.e. today's `!fast_mode()`),
   the Zip is transparent and every cycle is today's `charge`.
-- **Delays** last 5 ms (slots ~50 ms) of "board disabled": uncached, at bus
-  speed. Triggers:
+- **Delays** last 5 ms (slots 53 ms, the middle of the sheet's "52-54
+  ms") of "board disabled": uncached, at bus speed (the cycles are
+  `Transparent`). Triggers:
   - paddle: `$C070` and `$C020` [DOC, register sheet];
   - counter: `$C02E`, `$C07E`;
   - speaker: `$C030`, enabled by `$C05C` bit 0;
   - external: [INF] an IRQ taken while it's enabled, per Whitesel's
     AppleTalk note;
-  - slot n: an access to `$C0n0–$C0nF` (n≥1) or `$Cn00–$CnFF`, enabled by
-    `$C05C` bit n [INF: the trigger addresses].
+  - slot n: an access to `$C0n0–$C0nF` (n≥1) or `$Cn00–$CnFF` in banks
+    $00/$01/$E0/$E1, whichever ROM answers, enabled by `$C05C` bit n [INF:
+    the trigger addresses].
 - **`$C05B` bit 3** reads 1 while a delay runs.
 - **Disable** (`$C05A` ← any value but `$5x`/`$Ax`): the Zip is
   transparent until it's enabled again by a write to `$C05B` (#6).
