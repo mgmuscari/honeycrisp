@@ -167,8 +167,9 @@ pub trait Accelerator {
     fn write(&mut self, _addr: u32, _target: &Target, _val: u8, _now: u64) -> bool {
         false
     }
-    /// A slot DMA write went by (cache snoop).
-    fn dma_write(&mut self, _addr: u32, _val: u8) {}
+    /// A slot DMA write went by (cache snoop), with the FPI's decode of it
+    /// so a cache keys it as it keys the CPU's cycles.
+    fn dma_write(&mut self, _addr: u32, _target: &Target, _val: u8) {}
     /// /RESET. `cold` = power on.
     fn reset(&mut self, _cold: bool) {}
     /// For the status line ("ZipGS 8 MHz 8K").

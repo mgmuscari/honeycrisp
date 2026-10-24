@@ -64,7 +64,7 @@ pub trait Accelerator {
     /// The card takes a write: true, and the motherboard doesn't see it.
     fn write(&mut self, addr: u32, t: &Target, v: u8, now: u64) -> bool { false }
     /// A slot DMA write went by (cache snoop).
-    fn dma_write(&mut self, addr: u32, val: u8) {}
+    fn dma_write(&mut self, addr: u32, t: &Target, val: u8) {}
     fn reset(&mut self, cold: bool) {}
     fn describe(&self) -> String;
 }

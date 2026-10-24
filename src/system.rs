@@ -203,7 +203,7 @@ impl System {
             Target::Slot(n, a) => { self.slot_access(n, a, Some(val)); }
             Target::Rom(_) | Target::None => {}
         }
-        if let Some(c) = self.accel.as_mut() { c.dma_write(addr, val); }
+        if let Some(c) = self.accel.as_mut() { c.dma_write(addr, &t, val); }
     }
 
     /// One bus cycle to a card's /IOSEL or /IOSTROBE space.
@@ -1093,7 +1093,7 @@ mod tests {
     #[derive(Default)]
     struct Script {
         seen: Vec<crate::accel::Access>,
-        dma: Vec<(u32, u8)>,
+        dma: Vec<(u32, Target, u8)>,
         writes_seen: Vec<(u32, u8)>,
     }
     type Shared = std::rc::Rc<std::cell::RefCell<Script>>;
@@ -1127,7 +1127,7 @@ mod tests {
             self.log.borrow_mut().writes_seen.push((addr, v));
             matches!(t, Target::Io(0xC05A))
         }
-        fn dma_write(&mut self, addr: u32, val: u8) { self.log.borrow_mut().dma.push((addr, val)); }
+        fn dma_write(&mut self, addr: u32, t: &Target, val: u8) { self.log.borrow_mut().dma.push((addr, *t, val)); }
         fn describe(&self) -> String { "scripted".into() }
         fn as_any(&mut self) -> &mut dyn std::any::Any { self }
     }
@@ -1276,7 +1276,7 @@ mod tests {
         assert_eq!(log.borrow().writes_seen, vec![(0x00_C05A, 0), (0x00_C05E, 0), (0x00_C05F, 0)]);
         let cycles = log.borrow().seen.len();
         s.dma_write(0x00_2000, 0x5A);
-        assert_eq!(log.borrow().dma, vec![(0x00_2000, 0x5A)]);
+        assert_eq!(log.borrow().dma, vec![(0x00_2000, Target::Fast(0x2000), 0x5A)], "keyed as the CPU's cycles are");
         assert_eq!(s.mem.fast[0x2000], 0x5A);
         assert_eq!(log.borrow().seen.len(), cycles, "a DMA cycle is the FPI's, not the CPU's");
     }
