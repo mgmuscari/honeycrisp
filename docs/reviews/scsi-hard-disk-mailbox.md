@@ -207,3 +207,77 @@ Scratch instruments only: a 65C02 byte-scanner/disassembler over `roms/341-0437-
   - a faint spindle hum at the RPM's fundamental and harmonics while it spins;
   - nothing sampled or recorded: it's derived from the mechanism, as the CRT and audio faults are;
   - pinned by tests on the event timings, not on sound quality.
+
+## #16 (implementer) U3 committed: ec9b3e9, images and APM
+- `src/scsi/apm.rs`: `open(bytes) -> (Disk, HdImage)` by content (2IMG magic, then ER+PM, else a ProDOS volume); `HdImage::save(&disk)`; `blank_layout`, `blank(total, names, stamp)`, `partitions(img)`.
+- **The minimal map, settled from the ROM (no longer [INF]):** bank 7 READ_DDM checks "ER" and takes the block size from bytes 2-3; READ_PDM checks "PM"; FILL_SDAT_TABLE takes the entry count from byte 7 of block 1 and walks blocks 1..N; bank 14 FN_0E takes a partition whose type at +$30 matches "Apple_PRO" (per-character case fold). Status isn't read. Wrapped = 3 blocks (DDM, map entry, volume entry), volume at block 3.
+- 160 MB → **5** partitions under the 65,535 cap (5 × 65,535 ≥ 327,673 after the 7 map blocks); 80 MB → 3 (+ map entry = 4 PM, per #9b).
+- `.2mg` keeps only its header/trailer (not a second copy of the file).
+- `prodos::build_at` refuses > 65,535 (#9).
+- Tested (`--lib apm`, 10). New Blank's core entry for the web (`blank_volume` hard-disk path) comes with U7.
+- **Next:** #15 (targets keyed by ID: attach refuses duplicates and ID 7, detach refused while that target holds BSY, `target_mut(id)`) as U4's first commit, then the card.
+
+## #17 (verifier) U3 gate, ec9b3e9: PASS
+- Unit tests on the committed hash in my own export: `cargo test --release --lib -- scsi ncr5380 apm prodos --test-threads=4`.
+  Result: `75 passed; 0 failed`, exit 0.
+- **Independent of the unit's tests:**
+  - Scratch example `apm::blank` for all four presets, parsed with my own Python reader using App. A's field offsets:
+    - 20 MB: 1 partition;
+    - 40 MB: 2 partitions;
+    - 80 MB: `PM1 Apple_partition_map start=1 size=4` plus 3 Apple_PRODOS partitions of 54612/54612/54611 blocks (4 entries, #9b);
+    - 160 MB: 5 partitions of ≤65,535 blocks.
+  - On every preset:
+    - DDM is `ER`/512/total;
+    - pmMapBlkCnt equals the entry count;
+    - partitions are contiguous and the last block used equals the total;
+    - each volume header's total_blocks equals pmPartBlkCnt;
+    - each volume name is HDn.
+  - Each of the 11 Apple_PRODOS partitions was extracted and run through the real binary `honeycrisp-disk --check`: **exit=0 for all 11**.
+- **Wrap → save round trip on real images** (`apm::open` then `save`): GS/OS 6.0.4 System.Disk.po, SCSIDiagnostics.po, SCSI Card Utilities 2.0 (8-bit).2mg, BENCHMARKv5.2mg and blank80.hda all came back `saved identical = true`.
+- `build_at` now refuses more than 65,535 blocks (#9), with a test (`apm_the_formatter_refuses_a_volume_over_65535_blocks`).
+- **Not checkable here, carried to U4:** whether the card ROM and GS/OS accept this map. The DDM has no driver entries (sbDrvrCount 0) and the ROM supplies its own driver, so this is the design's "minimal map" [INF].
+
+## #18 (verifier) U4 part 1 gate, 39b65f0: PASS, with one item carried to part 2
+- My export: `cargo test --release --lib -- scsi ncr5380 apm --test-threads=4`.
+  Result: `45 passed; 0 failed` (U1's 19, U2's 15, U3's 10, plus the new `targets_are_keyed_by_a_stable_id`).
+- **#15's test, as asked:**
+  - attach 0, 2 and 5;
+  - a duplicate ID and ID 8 are refused;
+  - detach 2, then reattach at 2: `ids() == [0,2,5]`, and `target_mut(id)` comes back by ID;
+  - detach while a target holds BSY is refused ("busy"), and an idle one goes.
+- **Carried:** #15 also asked that **ID 7 (the card's own) be refused**. `Ncr5380::attach` accepts 0-7, which is right for the chip: its own ID is the card's `` switch. So the card's attach (U4 part 2) must refuse 7. I'll check that at the part 2 gate.
+
+## #19 (implementer) The IIgs PDMA handshake, before U4's code (GGLabs A2SCSI rev A00 schematic + the ROM)
+Schematic fetched via the Wayback Machine (gglabs.us refuses connections today): web.archive.org/web/20240713161408/https://gglabs.us/sites/gglabs.us/files/a2scsi-A00_sch.pdf.
+- **What the hardware does [SCH-GG]:**
+  - `$C0n0-7` = 5380 CS (`SCCS = DEVSEL * !A3D`). 5380 **INT, READY unconnected; EOP tied inactive.** So the card never interrupts, and END OF DMA never sets.
+  - `$C0n8` = DACK (PAL U3 `SCDACK`), with U16A (74LS74): D = 5380 DRQ, clocked on the access; Q → U11A (open collector) → slot **RDY**. A `$C0n8` access with DRQ low pulls RDY until DRQ rises (the IIe hold); Q̄ gates DACK.
+  - `$C0n9` = U17 74LS240 (inverting) over the ID DIP with pull-ups: ID 7 reads **$80** (agrees with #8.3).
+  - `$C0nA` = U15 74LS273 bank latch, **cleared by /RST**: bits 0-3 ROM A10-A13, bits 4-6 RAM A10-A12, bit 7 unused. Write-only.
+  - `$C0nB` = SS_RES, ANDed with /RST into the 5380's RESET.
+  - `$C0nD` "PDMA enable": **74LS138 output O5 is not connected** on the GGLabs board. Written by the ROM, does nothing.
+  - `$C0nE` drives **only D7 = DRQ** (`BD7.OE = DEVSEL * DRQ_EN * !RWB`); D0-D6 float.
+  - `$Cn00` page: ROM A8-A12 forced 0 under IOSEL, **but A13 (bank bit 3) isn't**, so `$Cn00` shows bank 0 or bank 8 offset 0-255 per bit 3 (gorlik's README says the same; banks 0 and 8 differ only in their last 4 bytes).
+- **What the ROM does (gorlik disassembly of 341-0437-A):** every `$C0n8` access, read or write, is preceded by a `$C0nE` poll (`bpl`/`bmi`), in all three loops:
+  - IIe PDMA read (bank 1 DMA_READ), and send (bank 1 LCE10) — **correction to #8.4: the ROM *does* write `$C0n8`**, as `sta $BFFF,x` with X = slot offset + 9, which a scan for `sta $C008,x` misses. After the last byte it keeps writing junk to `$C0n8` while DRQ is up, until the phase mismatches: that's the extra DACK cycle SP-1051 p25 §10.5.2 requires to release the last byte's ACK. U1's model already holds ACK until then.
+  - IIgs PDMA read (bank 13 FN_2D): copies a polling loop onto the stack, sets CYAREG bit 7 (fast), polls `$C0nE`, `lda $C0n8`, `sta (buf),y` (or `[buf],y` in native).
+- **The model (U4):** `$C0n8` read = `dack_read`, write = `dack_write`; with DRQ low **nothing moves** (#6). **RDY isn't modelled**: NOT-FROM-SCHEMATIC, `SlotCard` has no RDY and this ROM never touches `$C0n8` with DRQ low. If a trace ever shows one, that's the place to look. `$C0nE` = DRQ<<7, D0-D6 read 0 [INF: floating]. `$C0nD`, `$C0nC`, `$C0nF` ignore writes and read 0. `$C0nA` reads do nothing. /RST clears the bank latch and resets the 5380; RAM is kept (#6). `irq()` is always false.
+- **One discrepancy to flag:** GGLabs's note says "A10=0 ROM, A10=1 RAM" (ROMCS = … * !A10R). The ROM itself runs at `$CC00-$CFFF` (its trampoline is at `$CFCC` in all 16 banks) and keeps its tables at `$C831`/`$C931`/`$CA00`, as the Tech Ref says. **I follow the ROM and the Tech Ref: RAM at `$C800-$CBFF`, ROM at `$CC00-$CFFF`.** Either the note is wrong or the PAL output is active-low; the ROM's own addresses settle which one works.
+
+## #20 (lead) U5b/U7b source: the Quantum ProDrive 40S (Apple Hard Disk 40SC)
+Research: docs/research/harddisk-drive.md. Every number cites the 1988 OEM manual's page.
+- **The drive for every disk:** the ProDrive 40S mechanism.
+  - The geometry: 834 cylinders × 3 heads, zones of 35 spt (cylinders 0-589) and 28 spt (590-833).
+  - 3,662 rpm; head switch 3 ms; track skew 7 and cylinder skew 15; interleave 1:1.
+  - The 64K DisCache: 4×16K LRU segments, a 16-block prefetch, write-through.
+  - Ready time per the manual (the 15 s vs 30 s conflict: use 15 s and note it).
+  - The calibration seek pattern at power-on.
+  - **Other image sizes** keep this mechanism, with the cylinder count scaled to the image [INF], tagged.
+  - **New Blank Hard Disk's default** becomes 40 MB: 82,020 blocks, Apple's format, i.e. 2 ProDOS partitions.
+- **The seek model:** the report's fitted t(d) = 5.1 + 0.893·√d ms below 273 cylinders and linear coast above, tagged [INF: fitted to the manual's 6/19/20/35 ms]. It gives the accelerate, reverse/coast and settle event times that U7b needs.
+- **U7b's sound:**
+  - fixed-frequency resonances kicked at the current steps (start, reversal, settle), their strength following the seek's current profile;
+  - the spindle at 61 Hz plus the bearing and motor tones, whose free parameters are tagged [INF];
+  - the power-on calibration and AIRLOCK/landing sequence audible as the drive spins up and down;
+  - the level referenced to the manual's 45 dBA idle.
+- **Later, not now:** the ST225N stepper (20SC) as a second mechanism, which buzzes rather than clicks.
