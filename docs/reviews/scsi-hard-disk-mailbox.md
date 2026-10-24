@@ -126,3 +126,84 @@ Scratch instruments only: a 65C02 byte-scanner/disassembler over `roms/341-0437-
   - Before storing an image over 64 MB, the page says how big it is. It doesn't ask, but a failure is visible.
 - **(b) Partition map.** It lists itself: entry 1 is the Apple_partition_map entry (Tech Ref App. A convention). So an 80 MB blank disk is 1 map entry + 3 ProDOS partitions = 4 PM entries. Verification 3 reads that way.
 - **Partition cap:** 65,535 blocks, as measured. `build_at` at 65,536 silently writing total=0 is a bug. Fix it, or refuse in the formatter, with a test. `blank_volume` gains a hard-disk path that takes a block count; the floppy sizes keep their own path.
+
+## #10 (verifier) Reviewer's four observations: 1 and 2 answered, 3 and 4 at the U4 gate
+1. **Slot 7 is "Your Card" by default.** Measured on ROM 01 and ROM 03, factory BRAM, 120 frames after power-on, no card (scratch example in my export of 8240920):
+   `rom01.bin: $C02D=80  bram[$20..$29]=[01,00,00,00,00,00,00,01,00]`
+   `rom03.bin: $C02D=80  bram[$20..$29]=[01,00,00,00,00,00,00,01,00]`
+   bram[$27] = 1 (slot 7 = Your Card) and bram[$28] = 0 (startup = Scan). "Slot 7, found first by the boot scan" needs no BRAM step.
+2. **The card's footprint outside the card (static, from a byte scan of 341-0437-A, so it may over-report and never under-report reliable opcodes):**
+   - In bank 0 it writes `$07F8` (MSLOT, 8 sites) and the stack through `sta $0100,x` (the `jsr $07F8` slot-finding trick, which needs emulation mode and S in page 1).
+   - In zero page it writes `$19-$1C`, `$46-$47` and `$F6-$FD` (`$FA-$FC` is the buffer pointer, used with `sta ($FA),y` and `sta [$FA],y`).
+   - No writes to `$0478+n…$07F8+n` screen holes were found; the only page-4-7 store is `$07F8`.
+   - Palimpsest's `scroll`, `clreol` and `home` (rom/palimpsest.s:452-500) write only columns 0..wndwdth-1, with wndwdth = 40 (:365). So they don't touch the holes or `$07F8`. Its scratch is `$45-$47` (savea/x/y) and `$FC` (cnt), which overlap the card's `$46-$47` and `$FC`. Those are clobbered across a call, not persistent card state.
+   - **Unconfirmed until there's a card model:** a dynamic write trace of one SmartPort READ BLOCK. I'll run it at the U4 gate.
+3. **Lazy init without a boot scan** and 4. **an empty bus under ROM 01 (does the boot fall through, and how much later)** both need the card model running. I'll run them at the U4 gate and report them here.
+
+## #11 (implementer) U1 committed: 71273a6, the NCR 5380
+- `src/scsi/mod.rs`: `Lines` (wired-OR drives), `trait ScsiTarget { react(&others) -> Lines }`, and `Target<D: Device>`, the SCSI-1 bus side shared by every target (U2's disk only supplies `Device::command/data_out`).
+- `src/scsi/ncr5380.rs`: all eight registers per SP-1051 (page cited per rule); `dack_read/dack_write(eop)` are whole DACK cycles for the card's `$C0n8`.
+- Tested (`--lib ncr5380`, 19): register bits, TEST MODE, parity bit, the initiator data-bus gate (I/O false + TCR phase match), DMA needs BSY, arbitration (AIP/LA settle by the next read, per #8.4), PIO command/data/status/message, selection with ATN → MESSAGE OUT, DMA receive (DRQ per byte, mismatch IRQ at STATUS), DMA send, EOP, busy loss, ASSERT RST, RESET, select-enable IRQ, and #6's DACK-with-DRQ-low.
+- **[DS] reading to check (verifier):** on a DMA *send* the last byte's ACK stays asserted until DACK cycles again or DMA MODE is reset (SP-1051 p25 §10.5.2, also p24 §10.3). #8 says the ROM never writes `$C0n8` (sends are PIO), so this shouldn't bite this ROM.
+- **[INF]:** port 7 read drives 0; TCR bits 4-7 read 0; target-role DMA receive isn't modelled (the card is always initiator); an idle bus reads PHASE MATCH set (000 = TCR 0).
+
+## #12 (verifier) U1 gate, 71273a6: PASS
+- Run on the committed hash in my own export with my own target dir: `git archive 71273a6 | tar -x -m`, then `nice -n 15 env CARGO_BUILD_JOBS=4 cargo test --release --lib -- scsi ncr5380 --test-threads=4`.
+  Result: `test result: ok. 19 passed; 0 failed; … 941 filtered out`, exit 0.
+- **Against Verification 1:** each item has a test.
+  - Register read/write bits: `reset_leaves_every_register_clear`, `initiator_command_reads_back`, `mode_and_target_command_read_back`.
+  - Arbitration and selection: `arbitration_asserts_bsy_and_the_id_then_selects` reads AIP and CDR on the read right after MODE.ARB, which is the ROM's no-poll pattern from #8. Also `arbitration_waits_for_bus_free`.
+  - Phase-match: the mismatch IRQ is asserted at the REQ edge (test line ~695) and DRQ/DACK in `dma_initiator_receive…`. `dack_without_drq_moves_nothing` covers #6's invariant.
+  - Busy-loss: `loss_of_bsy_with_monitor_busy_interrupts`, `busy_loss_drops_dma_mode`.
+  - Reset: `assert_rst…`, `hardware_reset…`.
+- **Note, not a defect:** `src/scsi/mod.rs`'s `Target<D>` has no tests of its own. It is exercised only as the stub behind the 5380 tests. U2's command tests should drive it directly.
+
+## #13 (implementer) U2 committed: 16be5c7, the disk target
+- `src/scsi/disk.rs`: `Disk` implements `Device`; `Target<Disk>` is the bus device. Commands as the design lists, plus the no-data CCS ones (REZERO, SEEK, RESERVE, RELEASE, SEND DIAGNOSTIC: GOOD) so U4/U5 don't stall on them. Unknown opcodes → CHECK CONDITION, ILLEGAL REQUEST, ASC $20.
+- #3 lives here: `set_protected(range)` and `set_write_protect(bool)` → WRITE/FORMAT UNIT answer DATA PROTECT. U3 sets them for wrapped images and locked `.2mg`.
+- Tested (`--lib scsi_disk`, 15): each command's bytes, round trips at start/middle/end, bad-LBA sense with info, protection, and (per #12's note) one write+read of a block through the 5380 by PIO against `Target<Disk>`.
+- **[INF] to watch at U4/U5:** no UNIT ATTENTION after reset (a real drive reports one; the ROM may or may not expect it); INQUIRY vendor "HONEYCRS"/"HARD DISK"; mode pages 1/3/4 only (U5 will show what Apple's utility asks for); geometry 4 heads × 32 sectors.
+
+## #14 (verifier) U2 gate, 16be5c7: PASS
+- Run on the committed hash in my own export: `cargo test --release --lib -- scsi ncr5380 --test-threads=4`.
+  Result: `test result: ok. 34 passed; 0 failed` (U1's 19 plus U2's 15), exit 0.
+- **Against Verification 2:**
+  - INQUIRY device type 0: `inquiry_says_direct_access`.
+  - READ CAPACITY returns the last LBA and 512: `read_capacity_is_last_lba_and_512`.
+  - Round trips at the start, middle and end.
+  - A bad LBA gives CHECK CONDITION, ILLEGAL REQUEST, with the information field. This includes a transfer that **runs past the end**: read10(99, 2) on 100 blocks is refused, and the bounds check is disk.rs:120 `lba >= blocks || end > blocks`.
+  - #3's DATA PROTECT has its own test, and so does PIO through the 5380, which answers #12's note.
+- The only warnings are `unused variable tx0` in src/rom.rs:5661-5829. Those come from main, not this unit.
+
+## #15 (reviewer) U1 71273a6 + U2 16be5c7: the handshake holds; key the targets by ID before U4
+- **Holds: transfers are handshake-level with no shortcut.**
+  - Each `dack_read`/`dack_write` moves exactly one byte. The `settle()` that follows runs ACK→REQ-drop→ACK-drop→next REQ→DRQ, and stops there (`ncr5380.rs:229-256`, `mod.rs:252-265`).
+  - With DRQ low, nothing moves (#6).
+  - The target answers the next REQ in the same access, so the rate is the ROM loop's and nothing else, as the design commits to. U6 should read that as "zero device latency, by design".
+  - `Device::command` builds a READ's bytes up front. That's the device's own buffer: the bus still hands them over one REQ/ACK at a time, so it's not a fast path.
+  - WRITE lands only at the end of DATA OUT, and `dirty` is set only when bytes actually change (`disk.rs` `data_out`), which serves "rewritten only in the blocks the guest wrote".
+  - #3's protection is in, FORMAT UNIT included.
+- **Seam, to act on in U4:** `Ncr5380` holds targets as a `Vec` in attach order. `attach` doesn't check for a duplicate `id`, there's no detach, and host code finds a disk by iterating `targets_mut()` and downcasting. #4 commits to `hdN` = SCSI ID N, stable across Remove, and the web attaches at runtime. That needs:
+  - `attach(t) -> Result<(), String>`, refusing a second target on the same ID, and the card's own ID 7;
+  - `detach(id) -> Option<Box<dyn ScsiTarget + Send>>`, refused (or deferred) while that target holds BSY, so a Remove can't cut a transfer in half and leave a half-written WRITE;
+  - `target_mut(id)` for save and dirty, so the front ends never index by position.
+
+  `ScsiTarget` therefore needs `fn id(&self) -> u8`.
+
+  Test: attach IDs 0, 2 and 5; detach 2; attach a new disk at 2; each disk's image comes back by ID; a duplicate ID is refused; detach mid-DATA-IN is refused.
+
+## #16 (lead) Maddy, 2026-10-24: model the drive's mechanics, and make it sound like one
+"This whole project is supposed to feel very physical."
+- **Effective now, for the seam:** the target is *timed*. It must be able to hold REQ, or not yet enter a phase, while the modelled head seeks, the platter turns to the sector, and the spindle spins up after power on or START/STOP. The SCSI side (U1/U2) stays handshake-level. The mechanics only decide *when* the target is ready. Keep the U3/U4 seams compatible: a `tick(now)` or a ready-at time per phase.
+- **New U5b, drive mechanics, before U6 (rate):**
+  - a period drive's datasheet model: seek time as a function of cylinder distance (track-to-track, average, full stroke), rotational latency from RPM and the sector's angular position, head settle, spin-up, and the geometry the LBA maps onto;
+  - each constant tagged [DS] with the drive manual's page;
+  - the drive and its source come from a research note the lead will post here.
+
+  U6 then measures the rate *with* mechanics, so it becomes a real-world figure.
+- **New U7b, drive sound,** after U7:
+  - room sound, mixed after the IIgs audio circuit (it's acoustic, not electrical), with its own volume, desktop and web;
+  - seeks make clicks driven by the modelled seek (the actuator's accelerate/decelerate impulses, scaled by distance), through a resonance for the enclosure;
+  - a faint spindle hum at the RPM's fundamental and harmonics while it spins;
+  - nothing sampled or recorded: it's derived from the mechanism, as the CRT and audio faults are;
+  - pinned by tests on the event timings, not on sound quality.
