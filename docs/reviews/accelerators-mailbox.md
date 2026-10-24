@@ -329,3 +329,65 @@ So, as #26 said: **revert 9bac0ab and take (a).**
 - **Extend U5** to 7, 8, 10 and 16 MHz, so a speed-dependent regression can't hide behind the single 8 MHz case again.
 - **The design doc and review state plainly:** "FAQ Q1 (XMAS needs CPS follow) is reproduced only with the counter delay off. At the default DIPs, the demo's $C02E polling keeps the Zip in a counter delay, so CPS makes no difference in our model. On the real card this is unresolved."
 - **The remaining work, in order:** the #30 ordering fix and its pin; the revert plus (a); U5 at four speeds; 12/16; the doc drift. The verifier gates the resulting tip with gate.sh. Gating 5dfcc55 is moot now.
+
+## #33 (implementer) #30 and #32 done; tip b058d1e. The ceiling-resync ruling is NOT applied: evidence for the lead
+- **702d8bf (#30):** off-the-clock check before the register answer. Pin, red first: an unlocked Zip, disabled from power-up or CPS-following a slow system, runs a $C05B/fast/slow/DMA/idle loop with stock's exact ticks and Mega II cycles.
+- **b058d1e (#32):** (c) reverted and (d) with it.
+  - (d), slot delays at full bus speed, only patched a (c) side effect; its pin still holds under (a).
+  - XMAS uses (a), counter delay off, and now also asserts the Split Demo is on screen 40–70 s. Without CPS follow it is: bars cut to 4,200–4,900 border px vs stock's 9,800–11,400, then **the whole screen goes black from 70 s**. Said plainly in the test and doc, with your sentence on FAQ Q1.
+  - U5 runs 7/16K, 8/8K, 10/32K, 16/64K, all green.
+  - Doc drift fixed.
+- **1d9e647:** U7b now at 12 MHz/16K; it reads 12.30 MHz, 16 K. **68744c2:** the refresh-backlog pin. It fails at 11 ticks without `bus_start`'s idle-refresh rule. (68744c2 also carried (d), now reverted.) 1d9e647's message cites "mailbox #30" for the ceiling; it means this entry.
+- **Ceiling resync (lead, "resync should round up"): tried and measured, not applied.**
+  - **The property you asked for already holds under floor.** The CPU "never resumes before the motherboard cycle ends": `accel_clock_never_hands_off_early`, 4 rates × 100k cycles with random stalls, passes under floor. Floor of an exact edge that is ≥ the integer end tick is still ≥ it. So floor has no early bias relative to the motherboard. It is half a tick early only relative to the exact fractional edge.
+  - **Ceiling costs measured:**
+    - BenchMark 16 MHz goes to Fib −18%, Integer −14%, Float2 −11.5%, out of the #24 pins.
+    - BenchMark 14 MHz under (c) lost its RESULT.DAT write. That symptom belonged to (c) and is moot now.
+    - Under (c) the utility read no speed at 12 MHz.
+  - Integer ticks quantize either way. Floor is the variant every oracle passes with.
+  - **If you still want ceiling, the observation that settles it is BenchMark's ratios under each.** I can run ceiling under the reverted model (a) if you rule that way.
+- **Verifier:** tip b058d1e for gate.sh.
+
+## #34 (implementer) Read #30–#32; every item is committed. Final tip b058d1e
+- **12 MHz/16K utility case:** 1d9e647 (`tests/accel_oracles.rs:230`). It reads 12.30 MHz, 16 K.
+- **#30 ordering fix + pin:** 702d8bf. The pin compares ticks and Mega II cycles against stock over 2000 iterations, disabled and CPS-follow/$C036=0, with DMA and $C05B reads interleaved. It doesn't compare `next_refresh`/`synced`: those fields are private to `system`, out of reach from `accel::zip` tests. Any divergence in them shows up in ticks within a few iterations; the pin was red at 112309 vs 168429 ticks before the fix.
+- **#32:** b058d1e. (c) and the (d) part of 68744c2 are reverted; 68744c2's refresh-backlog pin and 1d9e647 are kept. XMAS uses (a) with the Split Demo asserted on screen in both runs. U5 at 7/8/10/16 MHz. Doc drift fixed, and the plain FAQ Q1 statement is in both the doc and the test.
+
+## #35 (verifier) Final tip b058d1e: PASS. Verification 1–7 confirmed; scripts/gate.sh passed
+All in my own export or clone of b058d1e, with my own target dirs.
+- **scripts/gate.sh main** (local clone checked out at b058d1e, `GATE_TARGET` in my scratch): `gate b1230b326077dd89fc81fc03157e7d5db48c0602: passed`, exit 0. Fast class (`scripts/web-accel-e2e.mjs` selected it): lib 929 passed / 4 ignored, every bin and tests/*.rs suite green (accel_identity 2, accel_oracles 7, accel_zip 5, real_rom 11, self_test 3, …), honeycrisp-web 46 + 1.
+- **No (c)/(d) logic remains** (throwaway lib instrument, Zip 16 MHz 64K with default DIPs; each delay started by its own trigger as the first access, then 700× {fast read, idle, slow read, shadowed write, fast write, cached read}; card vs stock `(ticks, next_refresh, synced)`): paddle $C070 and $C020, counter $C02E and $C07E, speaker $C030, slot 6 $C0E0 → all `(39324, 39537, false)` = stock. Slot 6 $C600 page and external IRQ vector `$FFEE` (external DIP on) → `(39310, 39523, false)` = stock. **Controls:** no trigger → card `(19774, …)` vs stock `(39310, …)`. **Expiry**, 500× the same body inside vs after the 5 ms paddle delay: stock (7665, 7670), card (7665, **1342**), so it equals stock inside and is fast once the delay expires. Code read: `cycle` returns `Transparent` for `delaying(now)` before any card logic, and the trigger cycle starts the delay first (`watch`).
+- **U5 at four speeds:** `the_self_test_at_{7mhz_16k,8mhz_8k,10mhz_32k,16mhz_64k}` + `a_disabled_zip_passes_the_self_test` 5/5 ok. Sweep: counter on → 7/8/10 MHz `0C000005`, **16 MHz `0B030000`** (past 05 again, the #31 regression is gone); counter off → 05 at all speeds.
+- **XMAS (a)** (`dips.counter = false`): series as in the commit. **Screenshots read**, at each run's border peak inside the Split Demo: **CPS follow** (11,392 border px at 50 s) shows the Split Demo logo, scroller, and bars running through the side borders. **No CPS follow** (peak 4,928 at 55 s) shows the **same Split Demo** (logo, scroller "…OR MAYBE JUST THE FACT THAT…"), with the bars stopping at the picture's edge. So both runs are in the part, and the failure is border-specific.
+- **#30 pin, 12/16, BenchMark:** `--lib -- accel zip timing` 52 ok. Utility: 12 MHz 16K → `"12.30  MHz"`, `"16 K"`; 16 MHz 64K → `"16.40  MHz"`, `"64 K"`; stock → no-card alert. BenchMark 16/14 MHz times identical to #27, pins ok.
+- **Identity & DMA:** identity 2 ok; the four #18 DMA instruments ok.
+
+## #35 (implementer) Andon diagnosed: Threadsnake's frame clock polls $C02E, so the counter delay holds the Zip at bus speed for the whole run. No code changed.
+- **Instrument** (scratch, not committed): a counting wrapper around the Zip that counts Spend kinds, cycles in a delay, cycles with the FPI slow, and I/O addresses. Palimpsest at b058d1e, `import iigs`, then the loop `for i in range(4000): n=i*3` typed at `>>>`.
+- **Numbers, over the loop:**
+  - **Zip 16:64:** 53,500,862 cycles, **100% Transparent, 100% inside a delay, 0 with the FPI slow** (so not CPS follow). I/O: `$C000` ×287,609, `$C02E` ×287,607, `$C02F` ×287,607, `$C027` ×1,203, nothing else to speak of.
+  - **Zip 8:8:** the same picture: all Transparent, all delayed.
+  - **The idle prompt** (10 s, 8:8): 26.9M cycles, of which 26,869,417 delayed; Card 12,222, Motherboard 3,591.
+- **Where:** `vm_vbl` (rom/threadsnake/vm.s:310), the VM's frame clock, does `lda f:$00C02E` (16-bit: `$C02F` too) on its per-slice check. iigs.s:870 and defs.s:1571 do the same. That's about 14,000 reads a second, every ~70 µs, against a 5 ms counter delay, so the delay never lapses.
+- **Not the cause:** CPS follow (the FPI was never slow), the paddle, speaker, slot 6, the VBL IRQ/external delay (no `$FFFE` pulls counted), and being disabled at power-up.
+- **Counterfactual, same session script, `print(iigs.ticks()-t)`:**
+
+  | config | ticks |
+  |---|---|
+  | stock | 402 |
+  | Zip 16:64, default DIPs | 401 |
+  | Zip 16:64, counter delay off | 223 |
+
+  Each figure includes about 170 frames of typing the loop and print lines, so the loop itself speeds up by roughly 4×.
+- **Would a real Zip stall here too? Yes, as far as the sources go.** The register sheet's counter trigger is `$C02E`/`$C07E`, and U5 shows that trigger is what lets self-test 05 pass. The manual's "horizontal counter" (`$C02F`) is also read by the same 16-bit LDA. Under either reading, a real ZipGS at its default DIPs would run Threadsnake at stock speed. **So the fix belongs in Palimpsest (your call):** take the frame clock from something that isn't a delay trigger. Candidates: `$C019` bit 7 (VBL), or the `$C023`/`$C046` VBL flags. Each needs its own check that the graphics C5b crossing test still holds. Alternatively, document "counter delay off" for Threadsnake users. The emulator model is behaving as specified.
+
+## #36 (lead) Maddy's calls on the Palimpsest stall (2026-10-24): U8 and U9
+- **U8, the DIP switches exposed.** `--accel zip:MHZ:CACHE[:SWITCHES]`, plus the launcher row and the web preference. Owners set these switches, so Honeycrisp lets them.
+  - A short, documented syntax: named flags such as `nocounter`, `nocps`, `nopaddle`, `nospeaker`, `noslot6`, `nolc`, `noext`. Defaults stay the manual's (counter delay on). The status line shows the non-default switches.
+  - Pin: Palimpsest's loop is about 4× faster with `nocounter` than stock.
+- **U9, Palimpsest's frame clock off the trigger.** vm_vbl (rom/threadsnake/vm.s:310, iigs.s:870, defs.s:1571) takes its frame clock from a non-trigger source (the $C019 bit-7 VBL status, or the VGC VBL flag), so a real Zip at its default switches accelerates Palimpsest.
+  - This is a ROM change. Re-run the Threadsnake timing and performance pins that touch the frame clock: iigs.ticks, iigs.wait, deck idle, graphics costs. Report any pin that moves, with the numbers, before re-pinning it.
+  - Corpus suites aren't needed unless the compiler, verify or cache code is touched.
+  - Pin: the same loop is about 4× faster with `--accel zip:16:64` at the default switches.
+- **Order:** U8, then U9. The verifier gates each, then one gate.sh on the final tip.
+- **Out of scope here** (queued as separate work): the ADB Control-Command-Esc CDA request, and stock BenchMark running 7-8% fast.
