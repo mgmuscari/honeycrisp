@@ -644,34 +644,36 @@ function faultRows(list, current, label = (x) => x[1]) {
   });
 }
 
-/** Preferences > Accelerator: None or a model, its clock and cache, and
- * its DIP switches, all from the core's catalog. The card's own controls
- * are off while None is chosen. */
+/** Preferences > Accelerator: None or a model, its clock and cache, its
+ * DMA kit if it has one, and its DIP switches, all from the core's
+ * catalog. The card's own controls are off while None is chosen, and
+ * drawn again for a model with other choices. */
 function accelPrefs(draft) {
   const chosen = accel.parse(draft.accel, ACCEL);
-  const c = accel.controls(ACCEL, chosen);
-  const zip = chosen ?? accel.parse(c.models[0][0], ACCEL);
-  const save = () => { draft.accel = accel.format(zip); };
-  const inputs = [];
-  const own = (el) => { inputs.push(...el.querySelectorAll("input, button")); if (el.matches("button")) inputs.push(el); return el; };
-  const enable = (on) => { for (const i of inputs) i.disabled = !on; };
-  const box = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Accelerator")),
-    ui.radio("accel", "None", !chosen, () => { draft.accel = "none"; enable(false); }),
-    c.models.map(([name, label, about]) => {
-      const r = ui.radio("accel", label, chosen?.model === name, () => { zip.model = name; save(); enable(true); });
-      r.title = about;
-      return r;
-    }),
-    ui.el("div", { class: "row" },
-      own(ui.popup(c.mhz, zip.mhz, (v) => { zip.mhz = v; save(); }, "ZipGS clock")),
-      own(ui.popup(c.kb, zip.kb, (v) => { zip.kb = v; save(); }, "ZipGS cache"))),
-    c.switches.map((s) => {
-      const l = own(ui.check(s.label, s.on, (on) => { accel.setSwitch(zip, ACCEL, s.name, on); save(); }));
-      l.title = s.about;
-      return l;
-    }));
-  enable(!!chosen);
-  return box;
+  const zip = chosen ?? accel.parse(ACCEL.models[0].name, ACCEL);
+  const save = () => { draft.accel = accel.format(zip, ACCEL); };
+  const card = ui.el("div", {});
+  let on = !!chosen;
+  const fill = () => {
+    const c = accel.controls(ACCEL, zip);
+    const tip = (el, about) => { el.title = about; return el; };
+    card.replaceChildren(...[
+      ui.el("div", { class: "row" },
+        ui.popup(c.mhz, zip.mhz, (v) => { zip.mhz = v; save(); }, "ZipGS clock"),
+        ui.popup(c.kb, zip.kb, (v) => { zip.kb = v; save(); }, "ZipGS cache")),
+      c.kit ? tip(ui.check(c.kit, zip.dma, (v) => { zip.dma = v; save(); }), "A slot card that gives the ZipChip GS DMA ($C059 bit 1)") : [],
+      c.switches.map((s) => tip(ui.check(s.label, s.on, (v) => { accel.setSwitch(zip, ACCEL, s.name, v); save(); }), s.about)),
+    ].flat());
+    for (const i of card.querySelectorAll("input, button")) i.disabled = !on;
+  };
+  const models = accel.controls(ACCEL, zip).models.map(([name, label, about]) => {
+    const r = ui.radio("accel", label, chosen?.model === name, () => { on = true; accel.setModel(zip, ACCEL, name); save(); fill(); });
+    r.title = about;
+    return r;
+  });
+  fill();
+  return ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Accelerator")),
+    ui.radio("accel", "None", !chosen, () => { on = false; draft.accel = "none"; fill(); }), models, card);
 }
 
 async function preferences() {

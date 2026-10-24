@@ -207,7 +207,7 @@ impl Emulator {
         }
     }
 
-    /// Fit an accelerator card by spec (`none`, `zip[:MHZ[:CACHE_KB]]`):
+    /// Fit an accelerator card by spec (`none`, `MODEL[:MHZ[:CACHE_KB[:SWITCHES]]]`, `accel::from_spec`):
     /// the page calls it right after power on, like the RAM size. The card
     /// and the machine power up together (a reset).
     pub fn set_accel(&mut self, spec: &str) -> Result<(), String> {
@@ -216,7 +216,7 @@ impl Emulator {
         Ok(())
     }
 
-    /// The fitted card for the status line ("ZipGS 8 MHz 8K"), or "".
+    /// The fitted card for the status line ("ZipGSX 8 MHz 8K"), or "".
     pub fn accel_status(&self) -> String {
         self.m.accel_status().unwrap_or_default()
     }
@@ -791,12 +791,12 @@ mod tests {
         let mut e = palimpsest();
         assert_eq!(e.accel_status(), "");
         e.set_accel("zip:12:32").unwrap();
-        assert_eq!(e.accel_status(), "ZipGS 12 MHz 32K");
+        assert_eq!(e.accel_status(), "ZipGSX 12 MHz 32K");
         assert!(e.set_accel("zip:12:5").is_err());
-        assert_eq!(e.accel_status(), "ZipGS 12 MHz 32K", "a bad spec changes nothing");
+        assert_eq!(e.accel_status(), "ZipGSX 12 MHz 32K", "a bad spec changes nothing");
         e.run(120);
         e.set_accel("zip:16:64:nocounter").unwrap();
-        assert_eq!(e.accel_status(), "ZipGS 16 MHz 64K nocounter", "U8: switches");
+        assert_eq!(e.accel_status(), "ZipGSX 16 MHz 64K nocounter", "U8: switches");
         e.set_accel("none").unwrap();
         assert_eq!(e.accel_status(), "");
     }

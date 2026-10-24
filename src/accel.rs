@@ -73,34 +73,41 @@ pub enum Spend {
 }
 
 /// The card a spec names: `none` (or empty), or
-/// `zip[:MHZ[:CACHE_KB[:SWITCHES]]]` (default 8 MHz, 8K; MHz 1-20, cache 8,
-/// 16, 32 or 64; SWITCHES comma-separated DIP names, `zip::Dips::set`,
-/// default the manual's). The desktop's
-/// `--accel`, the launcher and the web's Preferences all speak it.
+/// `MODEL[:MHZ[:CACHE_KB[:SWITCHES]]]`, MODEL a `catalog::MODELS` name
+/// (`zipgs`, `zipplus`, `zipgsx`; `zip` is the ZipGSX). MHz 1-20, cache one
+/// of the model's sizes (defaults the model's); SWITCHES comma-separated
+/// DIP names (`zip::Dips::set`, default the manual's), and `dma` for a
+/// model with a DMA kit. The desktop's `--accel`, the launcher and the
+/// web's Preferences all speak it.
 pub fn from_spec(spec: &str) -> Result<Option<Box<dyn Accelerator>>, String> {
     let mut parts = spec.trim().split(':');
-    match parts.next().unwrap_or("") {
-        "" | "none" => Ok(None),
-        name @ "zip" => {
-            let model = catalog::model(name).expect("a catalog model");
-            let mut num = |what: &str, default: u32, ok: &dyn Fn(u32) -> bool| -> Result<u32, String> {
-                match parts.next() {
-                    None => Ok(default),
-                    Some(v) => v.parse().ok().filter(|n| ok(*n)).ok_or(format!("accelerator {spec}: bad {what} {v}")),
-                }
-            };
-            let mhz = num("MHz (1-20)", model.default_mhz, &|n| (1..=20).contains(&n))?;
-            let sizes = model.cache_kb.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-            let kb = num(&format!("cache size ({sizes} KB)"), model.default_kb, &|n| model.cache_kb.contains(&n))?;
-            let mut cfg = zip::ZipConfig::new(mhz as u64 * 1_000_000, kb);
-            for name in parts.next().unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                cfg.dips.set(name).map_err(|e| format!("accelerator {spec}: {e}"))?;
-            }
-            if parts.next().is_some() { return Err(format!("accelerator {spec}: zip[:MHZ[:CACHE_KB[:SWITCHES]]]")); }
-            Ok(Some(Box::new(zip::Zip::new(cfg))))
+    let name = parts.next().unwrap_or("");
+    if matches!(name, "" | "none") { return Ok(None); }
+    let names = catalog::MODELS.iter().map(|m| m.name).collect::<Vec<_>>().join(", ");
+    let model = catalog::model(name).ok_or(format!("unknown accelerator {name} (none, {names})"))?;
+    let mut num = |what: &str, default: u32, ok: &dyn Fn(u32) -> bool| -> Result<u32, String> {
+        match parts.next() {
+            None => Ok(default),
+            Some(v) => v.parse().ok().filter(|n| ok(*n)).ok_or(format!("accelerator {spec}: bad {what} {v}")),
         }
-        other => Err(format!("unknown accelerator {other} (none, zip[:MHZ[:CACHE_KB]])")),
+    };
+    let mhz = num("MHz (1-20)", model.default_mhz, &|n| (1..=20).contains(&n))?;
+    let sizes = model.cache_kb.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    let kb = num(&format!("cache size for the {} ({sizes} KB)", model.label), model.default_kb, &|n| model.cache_kb.contains(&n))?;
+    let mut cfg = zip::ZipConfig::new(mhz as u64 * 1_000_000, kb);
+    cfg.label = model.label;
+    cfg.dma = model.dma;
+    for sw in parts.next().unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if sw == "dma" {
+            model.dma_kit.ok_or(format!("accelerator {spec}: the {} has no DMA kit", model.label))?;
+            cfg.dma = true;
+            cfg.dma_kit = true;
+            continue;
+        }
+        cfg.dips.set(sw).map_err(|e| format!("accelerator {spec}: {e}"))?;
     }
+    if parts.next().is_some() { return Err(format!("accelerator {spec}: MODEL[:MHZ[:CACHE_KB[:SWITCHES]]]")); }
+    Ok(Some(Box::new(zip::Zip::new(cfg))))
 }
 
 /// A card's CPU clock, in 14M ticks. Card clocks (oscillator ÷ 4) don't
@@ -227,9 +234,9 @@ mod tests {
         assert!(from_spec("none").unwrap().is_none());
         assert!(from_spec("").unwrap().is_none());
         let d = |spec: &str| from_spec(spec).unwrap().unwrap().describe();
-        assert_eq!(d("zip"), "ZipGS 8 MHz 8K");
-        assert_eq!(d("zip:16"), "ZipGS 16 MHz 8K");
-        assert_eq!(d("zip:12:64"), "ZipGS 12 MHz 64K");
+        assert_eq!(d("zip"), "ZipGSX 8 MHz 8K");
+        assert_eq!(d("zip:16"), "ZipGSX 16 MHz 8K");
+        assert_eq!(d("zip:12:64"), "ZipGSX 12 MHz 64K");
         for bad in ["zip:16:12", "zip:0", "zip:x", "zip:8:8:1", "turbo", "zip:8:8:nocounter:x", "zip:8:8:noslot9"] {
             assert!(from_spec(bad).is_err(), "{bad}");
         }
@@ -250,8 +257,30 @@ mod tests {
         assert!(!d.counter && !d.cps_follow && !d.paddle && !d.speaker && d.lc_cache_disable && d.external);
         assert_eq!(d.slots, 1 << 2 | 1 << 5, "slot 6 off, slot 5 on, slot 2 as shipped");
         let s = from_spec("zip:16:64:nocps,nocounter").unwrap().unwrap().describe();
-        assert_eq!(s, "ZipGS 16 MHz 64K nocounter nocps", "canonical order");
-        assert_eq!(from_spec("zip:16:64:noext").unwrap().unwrap().describe(), "ZipGS 16 MHz 64K", "the default named");
+        assert_eq!(s, "ZipGSX 16 MHz 64K nocounter nocps", "canonical order");
+        assert_eq!(from_spec("zip:16:64:noext").unwrap().unwrap().describe(), "ZipGSX 16 MHz 64K", "the default named");
+    }
+
+    /// The three ZipGS models (research §2.1): each its own name, its
+    /// caches as shipped, and $C059 bit 1 (DMA hardware) as it came.
+    /// `zip` is the ZipGSX, the one model sold with all four caches.
+    #[test]
+    fn accel_specs_name_a_zip_model() {
+        use zip::Zip;
+        let d = |spec: &str| from_spec(spec).unwrap().unwrap().describe();
+        let dma = |spec: &str| {
+            let mut c = from_spec(spec).unwrap().unwrap();
+            c.as_any().downcast_mut::<Zip>().unwrap().config().dma
+        };
+        assert_eq!(d("zipgs"), "ZipChip GS 8 MHz 8K");
+        assert_eq!(d("zipplus:10"), "ZipChip GS Plus 10 MHz 16K");
+        assert_eq!(d("zipgsx:16:64"), "ZipGSX 16 MHz 64K");
+        assert_eq!(d("zip:16:64"), "ZipGSX 16 MHz 64K", "zip: the ZipGSX");
+        assert_eq!(d("zipgs:8:8:dma,nocounter"), "ZipChip GS 8 MHz 8K dma nocounter", "the 1501 kit");
+        assert!(!dma("zipgs") && dma("zipgs:8:8:dma") && dma("zipplus") && dma("zipgsx") && dma("zip"));
+        for bad in ["zipgs:8:16", "zipplus:8:8", "zipplus:8:16:dma", "zipgsx:8:8:dma", "zip:8:8:dma"] {
+            assert!(from_spec(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

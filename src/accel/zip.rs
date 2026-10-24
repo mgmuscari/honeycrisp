@@ -106,6 +106,10 @@ pub struct ZipConfig {
     pub cache_kb: u32,
     /// The DMA kit or a slot card is present ($C059 bit 1).
     pub dma: bool,
+    /// The 1500's 1501 DMA kit is fitted (the status line says `dma`).
+    pub dma_kit: bool,
+    /// The model, for the status line (`catalog::Model::label`).
+    pub label: &'static str,
     pub dips: Dips,
     /// [INF] posted-write buffer depth; 0 = every write waits for its FPI
     /// cycle. Default 0: FAQ Q18's period BenchMark times match synchronous
@@ -118,7 +122,7 @@ pub struct ZipConfig {
 impl ZipConfig {
     pub fn new(hz: u64, cache_kb: u32) -> Self {
         assert!(matches!(cache_kb, 8 | 16 | 32 | 64), "ZipGS caches are 8, 16, 32 or 64 KB");
-        ZipConfig { hz, cache_kb, dma: false, dips: Dips::default(), write_buffer: 0 }
+        ZipConfig { hz, cache_kb, dma: false, dma_kit: false, label: "ZipGS", dips: Dips::default(), write_buffer: 0 }
     }
 }
 
@@ -397,7 +401,8 @@ impl Accelerator for Zip {
     }
 
     fn describe(&self) -> String {
-        let mut s = format!("ZipGS {} MHz {}K", self.cfg.hz / 1_000_000, self.cfg.cache_kb);
+        let mut s = format!("{} {} MHz {}K", self.cfg.label, self.cfg.hz / 1_000_000, self.cfg.cache_kb);
+        if self.cfg.dma_kit { s.push_str(" dma"); }
         for n in self.cfg.dips.names() { s.push(' '); s.push_str(&n); }
         s
     }
@@ -933,7 +938,7 @@ mod tests {
         let mut m = crate::machine::Machine::new(vec![0; 0x2_0000], 2);
         assert_eq!(m.accel_status(), None);
         m.set_accel(crate::accel::from_spec("zip:16:32").unwrap());
-        assert_eq!(m.accel_status().as_deref(), Some("ZipGS 16 MHz 32K"));
+        assert_eq!(m.accel_status().as_deref(), Some("ZipGSX 16 MHz 32K"));
         unlock(&mut m.sys);
         assert_eq!(m.sys.read(0x00_C059) & 0x04, 0, "a power-on reset, not a warm one");
         assert_eq!(m.sys.read(0x00_C05B) & 0x03, 2, "32K");

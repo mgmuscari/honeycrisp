@@ -1,5 +1,6 @@
 // The accelerator preference (docs/design/accelerators.md U6), in headless
-// Chrome: Preferences > Accelerator > ZipGS 16 MHz 32K with the counter delay off is saved, the
+// Chrome: the three models offer their own caches (and the 1500 its DMA
+// kit); Preferences > Accelerator > ZipGSX 16 MHz 32K with the counter delay off is saved, the
 // status line shows it, it survives a reload, and at power on the machine
 // has the card (the status line then reads the running core's card).
 //
@@ -116,7 +117,30 @@ const cardControls = `() => [document.querySelector('button[aria-label="ZipGS cl
 const none = await page$(cardControls);
 check("with None, the clock, cache and switches are off", none.length > 2 && none.every((d) => d === true), JSON.stringify(none));
 console.log(`     ${await shot("accel-none")}`);
-await page$(`() => { const r = document.querySelectorAll('input[name="accel"]')[1]; r.checked = true; r.dispatchEvent(new Event("change")); return true; }`);
+/** Choose the radio labelled `label` in the Accelerator group. */
+const chooseModel = (label) => page$(`(label) => {
+  const r = [...document.querySelectorAll('input[name="accel"]')].find((i) => i.closest("label").querySelector(".t")?.dataset.text === label);
+  if (!r) return false;
+  r.checked = true; r.dispatchEvent(new Event("change"));
+  return true;
+}`, label);
+const menuItems = (aria) => page$(`async (aria) => {
+  document.querySelector('button[aria-label="' + aria + '"]').click();
+  await new Promise((r) => setTimeout(r, 50));
+  const items = [...document.querySelectorAll(".popup-list li .t")].map((t) => t.dataset.text);
+  document.querySelector(".popup-list")?.remove();
+  return items;
+}`, aria);
+const hasCheck = (text) => page$(`(text) => [...document.querySelectorAll("label.check .t")].some((t) => t.dataset.text === text)`, text);
+check("the three models", JSON.stringify(await page$(`() => [...document.querySelectorAll('input[name="accel"]')].map((i) => i.closest("label").querySelector(".t").dataset.text)`))
+  === JSON.stringify(["None", "ZipChip GS", "ZipChip GS Plus", "ZipGSX"]));
+// The ZipChip GS: 8K as shipped, and its DMA kit.
+check("ZipChip GS", await chooseModel("ZipChip GS"));
+check("its cache: 8K only", JSON.stringify(await menuItems("ZipGS cache")) === JSON.stringify(["8K cache"]), JSON.stringify(await menuItems("ZipGS cache")));
+check("its 1501 DMA kit is offered", await hasCheck("1501 DMA kit"));
+check("the Plus: 16K, no kit", await chooseModel("ZipChip GS Plus") && JSON.stringify(await menuItems("ZipGS cache")) === JSON.stringify(["16K cache"]) && !(await hasCheck("1501 DMA kit")));
+check("ZipGSX", await chooseModel("ZipGSX"));
+check("its caches: all four", JSON.stringify(await menuItems("ZipGS cache")) === JSON.stringify(["8K cache", "16K cache", "32K cache", "64K cache"]));
 const on = await page$(cardControls);
 check("with a card, they're on", on.every((d) => d === false), JSON.stringify(on));
 await page$(`() => { document.querySelector('button[aria-label="ZipGS clock"]').click(); return true; }`);
@@ -135,11 +159,11 @@ check("a switch: the counter delay off", await page$(`() => {
 console.log(`     ${await shot("accel-preferences")}`);
 check("Accept", await clickText("button.btn", "Accept"));
 await sleep(200);
-check("saved as the core's spec", (await saved()) === "zip:16:32:nocounter", String(await saved()));
-check("the status line shows the chosen card", (await status()) === "ZipGS 16 MHz 32K nocounter", await status());
+check("saved as the core's spec", (await saved()) === "zipgsx:16:32:nocounter", String(await saved()));
+check("the status line shows the chosen card", (await status()) === "ZipGSX 16 MHz 32K nocounter", await status());
 
 await load();
-check("it survives a reload", (await saved()) === "zip:16:32:nocounter" && (await status()) === "ZipGS 16 MHz 32K nocounter", `${await saved()} / ${await status()}`);
+check("it survives a reload", (await saved()) === "zipgsx:16:32:nocounter" && (await status()) === "ZipGSX 16 MHz 32K nocounter", `${await saved()} / ${await status()}`);
 
 // Power on: the running machine has the card.
 await page$(`() => { document.querySelector('li[data-act="power"]').click(); return true; }`);
@@ -148,7 +172,7 @@ await until("the machine running", `() => window.honeycrisp.running`).catch(asyn
   throw e;
 });
 await sleep(1000);
-check("the running core reports the card", (await status()) === "ZipGS 16 MHz 32K nocounter", await status());
+check("the running core reports the card", (await status()) === "ZipGSX 16 MHz 32K nocounter", await status());
 console.log(`     ${await shot("accel-running")}`);
 
 console.log(failed ? `${failed} FAILED` : "all passed");

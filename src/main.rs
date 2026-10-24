@@ -18,11 +18,14 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     checksums it; without one, self-test 09 fails)
   --disk FILE       800 KB 3.5\" (.po, .2mg) or 140 KB 5.25\" (.dsk/.do, .po) image
   --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
-  --accel SPEC      an accelerator card: zip[:MHZ[:CACHE_KB[:SWITCHES]]], a
-                    ZipGS (default 8 MHz, 8K; MHz 1-20, cache 8/16/32/64).
+  --accel SPEC      an accelerator card: MODEL[:MHZ[:CACHE_KB[:SWITCHES]]],
+                    MODEL zipgs (ZipChip GS 1500, 8K), zipplus (Plus 1525,
+                    16K) or zipgsx (ZipGSX 1600, 8/16/32/64K; zip = zipgsx).
+                    Default 8 MHz and the model's smallest cache; MHz 1-20.
                     SWITCHES, comma-separated, change its DIP switches from
                     the manual's: nocounter, nocps, nopaddle, nospeaker,
-                    nolc, ext, noslotN / slotN (e.g. zip:16:64:nocounter)
+                    nolc, ext, noslotN / slotN; dma fits the 1500's 1501
+                    DMA kit (e.g. zipgsx:16:64:nocounter, zipgs:10:8:dma)
   --frames N        run headless for N frames, then exit
   --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s, \\xHH = byte
   --type-delay N    frames to wait before typing (default 30)
@@ -1314,11 +1317,12 @@ mod tests {
         let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
         assert_eq!(build_machine(&p(&[]).unwrap()).unwrap().accel_status(), None);
         let m = build_machine(&p(&["--accel", "zip:8:8"]).unwrap()).unwrap();
-        assert_eq!(m.accel_status().as_deref(), Some("ZipGS 8 MHz 8K"));
-        assert_eq!(build_machine(&p(&["--accel", "zip"]).unwrap()).unwrap().accel_status().as_deref(), Some("ZipGS 8 MHz 8K"));
+        assert_eq!(m.accel_status().as_deref(), Some("ZipGSX 8 MHz 8K"));
+        assert_eq!(build_machine(&p(&["--accel", "zip"]).unwrap()).unwrap().accel_status().as_deref(), Some("ZipGSX 8 MHz 8K"));
+        assert_eq!(build_machine(&p(&["--accel", "zipplus:10"]).unwrap()).unwrap().accel_status().as_deref(), Some("ZipChip GS Plus 10 MHz 16K"));
         assert!(p(&["--accel", "zip:8:12"]).is_err(), "checked when parsed");
         let m = build_machine(&p(&["--accel", "zip:16:64:nocounter,nocps"]).unwrap()).unwrap();
-        assert_eq!(m.accel_status().as_deref(), Some("ZipGS 16 MHz 64K nocounter nocps"), "switches by name");
+        assert_eq!(m.accel_status().as_deref(), Some("ZipGSX 16 MHz 64K nocounter nocps"), "switches by name");
         assert!(p(&["--accel", "zip:16:64:turbo"]).is_err());
         assert!(p(&["--accel", "transwarp"]).is_err());
     }

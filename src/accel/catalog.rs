@@ -11,10 +11,14 @@ use serde::Serialize;
 /// choices it offers.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Model {
-    /// The spec's first field (`zip`).
+    /// The spec's first field (`zipgsx`).
     pub name: &'static str,
-    /// The status line's name for it ("ZipGS").
+    /// Older names a spec may still use (`zip`).
+    pub aliases: &'static [&'static str],
+    /// The status line's name for it ("ZipGSX").
     pub label: &'static str,
+    /// Zip's model number.
+    pub part: &'static str,
     /// One line for a menu's hover text.
     pub about: &'static str,
     /// The clocks a menu offers, in MHz (a spec may name any of 1-20).
@@ -23,6 +27,10 @@ pub struct Model {
     /// The cache sizes it came with, in KB: a spec may name only these.
     pub cache_kb: &'static [u32],
     pub default_kb: u32,
+    /// It has DMA hardware ($C059 bit 1) as it comes.
+    pub dma: bool,
+    /// The add-on that gives it DMA, if there is one: the spec's `dma`.
+    pub dma_kit: Option<&'static str>,
 }
 
 /// A DIP switch: the spec names it bare when it's on and the manual's
@@ -39,15 +47,28 @@ pub struct Switch {
 /// The clocks Zip sold and users ran (FAQ Q14, research §5).
 const CLOCKS: &[u32] = &[7, 8, 10, 12, 14, 16];
 
-pub const MODELS: &[Model] = &[Model {
-    name: "zip",
-    label: "ZipGS",
-    about: "A ZipGS accelerator: its own 65816 and a cache, in the CPU socket",
-    mhz: CLOCKS,
-    default_mhz: 8,
-    cache_kb: &[8, 16, 32, 64],
-    default_kb: 8,
-}];
+/// The three ZipGS models (research §2.1 [DOC] unless marked). The
+/// clocks are the same list for each [INF]: no source ties a clock to a
+/// model. Caches are as shipped; an owner's cache upgrade isn't offered.
+pub const MODELS: &[Model] = &[
+    Model {
+        name: "zipgs", aliases: &[], label: "ZipChip GS", part: "1500",
+        about: "ZipChip GS (1500): sits in the CPU socket only; 8K cache. DMA only with the 1501 kit, a slot card.",
+        mhz: CLOCKS, default_mhz: 8, cache_kb: &[8], default_kb: 8, dma: false, dma_kit: Some("1501 DMA kit"),
+    },
+    Model {
+        name: "zipplus", aliases: &[], label: "ZipChip GS Plus", part: "1525",
+        about: "ZipChip GS Plus (1525): the socket chip and a slot card for DMA; 16K cache.",
+        mhz: CLOCKS, default_mhz: 8, cache_kb: &[16], default_kb: 16, dma: true, dma_kit: None,
+    },
+    // [INF] DMA present: the GSX is a slot card, as the Plus's and the
+    // 1501's DMA are; no source says so of the GSX itself.
+    Model {
+        name: "zipgsx", aliases: &["zip"], label: "ZipGSX", part: "1600",
+        about: "ZipGSX (1600): a slot card (slots 1-4) cabled to the CPU socket; 8, 16, 32 or 64K cache; DIP switches on the card.",
+        mhz: CLOCKS, default_mhz: 8, cache_kb: &[8, 16, 32, 64], default_kb: 8, dma: true, dma_kit: None,
+    },
+];
 
 /// The DIP switches in the order the status line names them (`Dips::names`).
 pub const SWITCHES: &[Switch] = &[
@@ -67,8 +88,9 @@ pub const SWITCHES: &[Switch] = &[
              about: "1 MHz for 5 ms after a speaker click ($C030), so sounds keep their pitch (SW2-8).", default: true },
 ];
 
+/// A model by its name or an alias.
 pub fn model(name: &str) -> Option<&'static Model> {
-    MODELS.iter().find(|m| m.name == name)
+    MODELS.iter().find(|m| m.name == name || m.aliases.contains(&name))
 }
 
 /// The catalog as JSON: `{"models": [Model], "switches": [Switch]}`.
@@ -113,15 +135,32 @@ mod tests {
             } }
             let d = from_spec(m.name).unwrap().unwrap().describe();
             assert_eq!(d, format!("{} {} MHz {}K", m.label, m.default_mhz, m.default_kb), "a bare name is the defaults");
+            for a in m.aliases { assert_eq!(from_spec(a).unwrap().unwrap().describe(), d, "{a}"); }
         }
+    }
+
+    #[test]
+    fn accel_catalog_models_are_the_three_zips() {
+        let names: Vec<&str> = MODELS.iter().map(|m| m.name).collect();
+        assert_eq!(names, ["zipgs", "zipplus", "zipgsx"]);
+        let gs = model("zipgs").unwrap();
+        assert_eq!((gs.part, gs.cache_kb, gs.dma, gs.dma_kit.is_some()), ("1500", &[8u32][..], false, true));
+        let plus = model("zipplus").unwrap();
+        assert_eq!((plus.part, plus.cache_kb, plus.dma, plus.dma_kit), ("1525", &[16u32][..], true, None));
+        let gsx = model("zipgsx").unwrap();
+        assert_eq!((gsx.part, gsx.cache_kb, gsx.dma, gsx.dma_kit), ("1600", &[8u32, 16, 32, 64][..], true, None));
+        assert_eq!(model("zip"), Some(gsx), "the old name");
+        assert_eq!(model("zip9"), None);
     }
 
     #[test]
     fn accel_catalog_json_is_the_lists() {
         let v: serde_json::Value = serde_json::from_str(&json()).unwrap();
         assert_eq!(v["models"].as_array().unwrap().len(), MODELS.len());
-        assert_eq!(v["models"][0]["name"], "zip");
-        assert_eq!(v["models"][0]["cache_kb"], serde_json::json!([8, 16, 32, 64]));
+        assert_eq!(v["models"][2]["name"], "zipgsx");
+        assert_eq!(v["models"][2]["aliases"], serde_json::json!(["zip"]));
+        assert_eq!(v["models"][2]["cache_kb"], serde_json::json!([8, 16, 32, 64]));
+        assert_eq!(v["models"][0]["dma_kit"], "1501 DMA kit");
         assert_eq!(v["switches"].as_array().unwrap().len(), SWITCHES.len());
         assert_eq!(v["switches"][3]["name"], "counter");
         assert_eq!(v["switches"][3]["default"], true);
