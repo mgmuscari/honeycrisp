@@ -1,5 +1,5 @@
 // The accelerator preference (docs/design/accelerators.md U6), in headless
-// Chrome: Preferences > Accelerator > ZipGS 16 MHz 32K is saved, the
+// Chrome: Preferences > Accelerator > ZipGS 16 MHz 32K with the counter delay off is saved, the
 // status line shows it, it survives a reload, and at power on the machine
 // has the card (the status line then reads the running core's card).
 //
@@ -114,14 +114,21 @@ await page$(`() => { document.querySelector('button[aria-label="ZipGS clock"]').
 check("the clock menu offers 16 MHz", await clickText(".popup-list li", "16 MHz"));
 await page$(`() => { document.querySelector('button[aria-label="ZipGS cache"]').click(); return true; }`);
 check("the cache menu offers 32K", await clickText(".popup-list li", "32K cache"));
+// U8: a DIP switch, the counter delay, off.
+check("a switch: the counter delay off", await page$(`() => {
+  const l = [...document.querySelectorAll("label.check")].find((e) => e.querySelector(".t")?.dataset.text?.startsWith("Counter delay off"));
+  if (!l) return false;
+  const i = l.querySelector("input"); i.checked = true; i.dispatchEvent(new Event("change"));
+  return true;
+}`));
 console.log(`     ${await shot("accel-preferences")}`);
 check("Accept", await clickText("button.btn", "Accept"));
 await sleep(200);
-check("saved as the core's spec", (await saved()) === "zip:16:32", String(await saved()));
-check("the status line shows the chosen card", (await status()) === "ZipGS 16 MHz 32K", await status());
+check("saved as the core's spec", (await saved()) === "zip:16:32:nocounter", String(await saved()));
+check("the status line shows the chosen card", (await status()) === "ZipGS 16 MHz 32K nocounter", await status());
 
 await load();
-check("it survives a reload", (await saved()) === "zip:16:32" && (await status()) === "ZipGS 16 MHz 32K", `${await saved()} / ${await status()}`);
+check("it survives a reload", (await saved()) === "zip:16:32:nocounter" && (await status()) === "ZipGS 16 MHz 32K nocounter", `${await saved()} / ${await status()}`);
 
 // Power on: the running machine has the card.
 await page$(`() => { document.querySelector('li[data-act="power"]').click(); return true; }`);
@@ -130,7 +137,7 @@ await until("the machine running", `() => window.honeycrisp.running`).catch(asyn
   throw e;
 });
 await sleep(1000);
-check("the running core reports the card", (await status()) === "ZipGS 16 MHz 32K", await status());
+check("the running core reports the card", (await status()) === "ZipGS 16 MHz 32K nocounter", await status());
 console.log(`     ${await shot("accel-running")}`);
 
 console.log(failed ? `${failed} FAILED` : "all passed");

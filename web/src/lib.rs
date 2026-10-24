@@ -793,6 +793,8 @@ mod tests {
         assert!(e.set_accel("zip:12:5").is_err());
         assert_eq!(e.accel_status(), "ZipGS 12 MHz 32K", "a bad spec changes nothing");
         e.run(120);
+        e.set_accel("zip:16:64:nocounter").unwrap();
+        assert_eq!(e.accel_status(), "ZipGS 16 MHz 64K nocounter", "U8: switches");
         e.set_accel("none").unwrap();
         assert_eq!(e.accel_status(), "");
     }

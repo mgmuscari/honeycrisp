@@ -18,8 +18,11 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     checksums it; without one, self-test 09 fails)
   --disk FILE       800 KB 3.5\" (.po, .2mg) or 140 KB 5.25\" (.dsk/.do, .po) image
   --ram KB          fast RAM incl. the 128 KB on board (default 1152 = 1 MB card)
-  --accel SPEC      an accelerator card: zip[:MHZ[:CACHE_KB]], a ZipGS
-                    (default 8 MHz, 8K; MHz 1-20, cache 8/16/32/64)
+  --accel SPEC      an accelerator card: zip[:MHZ[:CACHE_KB[:SWITCHES]]], a
+                    ZipGS (default 8 MHz, 8K; MHz 1-20, cache 8/16/32/64).
+                    SWITCHES, comma-separated, change its DIP switches from
+                    the manual's: nocounter, nocps, nopaddle, nospeaker,
+                    nolc, ext, noslotN / slotN (e.g. zip:16:64:nocounter)
   --frames N        run headless for N frames, then exit
   --type TEXT       keystrokes to inject (headless or windowed); \\n = Return, \\w = wait 10 s, \\xHH = byte
   --type-delay N    frames to wait before typing (default 30)
@@ -1314,6 +1317,9 @@ mod tests {
         assert_eq!(m.accel_status().as_deref(), Some("ZipGS 8 MHz 8K"));
         assert_eq!(build_machine(&p(&["--accel", "zip"]).unwrap()).unwrap().accel_status().as_deref(), Some("ZipGS 8 MHz 8K"));
         assert!(p(&["--accel", "zip:8:12"]).is_err(), "checked when parsed");
+        let m = build_machine(&p(&["--accel", "zip:16:64:nocounter,nocps"]).unwrap()).unwrap();
+        assert_eq!(m.accel_status().as_deref(), Some("ZipGS 16 MHz 64K nocounter nocps"), "switches by name");
+        assert!(p(&["--accel", "zip:16:64:turbo"]).is_err());
         assert!(p(&["--accel", "transwarp"]).is_err());
     }
 

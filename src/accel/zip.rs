@@ -37,6 +37,45 @@ impl Default for Dips {
     }
 }
 
+impl Dips {
+    /// One switch by name (#36, U8): `nolc`, `nopaddle`, `ext`/`noext`,
+    /// `nocounter`, `nocps`, `slotN`/`noslotN` (N 1-7), `nospeaker`, and
+    /// each one's opposite (`lc`, `paddle`, `counter`, `cps`, `speaker`).
+    pub fn set(&mut self, name: &str) -> Result<(), String> {
+        let (on, bare) = match name.strip_prefix("no") { Some(b) => (false, b), None => (true, name) };
+        match bare {
+            "lc" => self.lc_cache_disable = !on,
+            "paddle" => self.paddle = on,
+            "ext" => self.external = on,
+            "counter" => self.counter = on,
+            "cps" => self.cps_follow = on,
+            "speaker" => self.speaker = on,
+            _ => {
+                let n: u8 = bare.strip_prefix("slot").and_then(|n| n.parse().ok()).filter(|n| (1..=7).contains(n))
+                    .ok_or(format!("unknown ZipGS switch {name} (nolc nopaddle ext nocounter nocps noslotN slotN nospeaker)"))?;
+                if on { self.slots |= 1 << n } else { self.slots &= !(1 << n) }
+            }
+        }
+        Ok(())
+    }
+
+    /// The switches set differently from the manual's defaults, by name, in
+    /// $C059/$C05C bit order: for the status line.
+    pub fn names(&self) -> Vec<String> {
+        let d = Dips::default();
+        let mut out = Vec::new();
+        let mut flag = |cur: bool, def: bool, name: &str| if cur != def { out.push(if cur { name.to_string() } else { format!("no{name}") }) };
+        flag(!self.lc_cache_disable, !d.lc_cache_disable, "lc");
+        flag(self.paddle, d.paddle, "paddle");
+        flag(self.external, d.external, "ext");
+        flag(self.counter, d.counter, "counter");
+        flag(self.cps_follow, d.cps_follow, "cps");
+        for n in 1..=7 { flag(self.slots & 1 << n != 0, d.slots & 1 << n != 0, &format!("slot{n}")); }
+        flag(self.speaker, d.speaker, "speaker");
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZipConfig {
     /// CPU clock (oscillator / 4) [DOC, FAQ Q14].
@@ -336,7 +375,9 @@ impl Accelerator for Zip {
     }
 
     fn describe(&self) -> String {
-        format!("ZipGS {} MHz {}K", self.cfg.hz / 1_000_000, self.cfg.cache_kb)
+        let mut s = format!("ZipGS {} MHz {}K", self.cfg.hz / 1_000_000, self.cfg.cache_kb);
+        for n in self.cfg.dips.names() { s.push(' '); s.push_str(&n); }
+        s
     }
 
     fn as_any(&mut self) -> &mut dyn std::any::Any { self }

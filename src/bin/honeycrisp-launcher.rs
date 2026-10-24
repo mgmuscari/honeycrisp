@@ -259,11 +259,27 @@ struct Config {
 }
 
 /// A ZipGS (docs/design/accelerators.md): its clock and cache size.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct ZipSettings {
     mhz: u32,
     cache_kb: u32,
+    /// DIP switches set differently from the manual's, by name
+    /// (`accel::zip::Dips::set`). Empty: as shipped.
+    #[serde(default)]
+    switches: Vec<String>,
 }
+
+/// The switches the launcher offers, each a change from the manual's
+/// defaults (U8, #36).
+const ZIP_SWITCHES: [(&str, &str); 7] = [
+    ("nocounter", "Counter delay off (Threadsnake runs fast)"),
+    ("nocps", "CPS follow off"),
+    ("nopaddle", "Paddle delay off"),
+    ("nospeaker", "Speaker delay off"),
+    ("noslot6", "Slot 6 delay off"),
+    ("nolc", "C/D cache off"),
+    ("ext", "AppleTalk delay on"),
+];
 
 /// The menus' choices: the clocks Zip sold and users ran (FAQ Q14,
 /// research §5), and the four cache sizes.
@@ -540,7 +556,8 @@ fn log_path(cfg: &Config) -> PathBuf {
 /// The modem: off unless switched on; a deny list rides along.
 fn accel_args(cfg: &Config) -> Vec<String> {
     match cfg.accel {
-        Some(z) => vec!["--accel".into(), format!("zip:{}:{}", z.mhz, z.cache_kb)],
+        Some(ref z) if z.switches.is_empty() => vec!["--accel".into(), format!("zip:{}:{}", z.mhz, z.cache_kb)],
+        Some(ref z) => vec!["--accel".into(), format!("zip:{}:{}:{}", z.mhz, z.cache_kb, z.switches.join(","))],
         None => Vec::new(),
     }
 }
@@ -945,7 +962,7 @@ impl App {
                     .show_ui(ui, |ui| {
                         if ui.selectable_label(!on, "None").clicked() && on { cfg.accel = None; changed = true; }
                         if ui.selectable_label(on, "ZipGS").on_hover_text("A ZipGS accelerator: its own 65816 and cache, in the CPU socket").clicked() && !on {
-                            cfg.accel = Some(ZipSettings { mhz: 8, cache_kb: 8 });
+                            cfg.accel = Some(ZipSettings { mhz: 8, cache_kb: 8, switches: Vec::new() });
                             changed = true;
                         }
                     });
@@ -958,6 +975,17 @@ impl App {
                     egui::ComboBox::from_id_salt("accel-cache").selected_text(format!("{}K cache", z.cache_kb)).show_ui(ui, |ui| {
                         for kb in ZIP_CACHE_KB {
                             if ui.selectable_value(&mut z.cache_kb, kb, format!("{kb}K cache")).changed() { changed = true; }
+                        }
+                    });
+                    let n = z.switches.len();
+                    ui.menu_button(if n == 0 { "Switches: as shipped".to_string() } else { format!("Switches: {n} changed") }, |ui| {
+                        for (name, label) in ZIP_SWITCHES {
+                            let mut on = z.switches.iter().any(|s| s == name);
+                            if ui.checkbox(&mut on, label).changed() {
+                                z.switches.retain(|s| s != name);
+                                if on { z.switches.push(name.to_string()); }
+                                changed = true;
+                            }
                         }
                     });
                 }
@@ -1367,15 +1395,23 @@ mod tests {
         let c = &saved.configs[0];
         assert!(c.accel.is_none() && accel_args(c).is_empty(), "old settings: no card");
         assert!(accel_args(&Config::new("x")).is_empty(), "new machines: no card");
-        let zip = Config { accel: Some(ZipSettings { mhz: 16, cache_kb: 64 }), ..c.clone() };
+        let zip = Config { accel: Some(ZipSettings { mhz: 16, cache_kb: 64, switches: Vec::new() }), ..c.clone() };
         assert_eq!(accel_args(&zip), ["--accel", "zip:16:64"]);
+        // U8: the switches that differ from the manual's, by name.
+        let off = Config { accel: Some(ZipSettings { mhz: 16, cache_kb: 64, switches: vec!["nocounter".into(), "nocps".into()] }), ..c.clone() };
+        assert_eq!(accel_args(&off), ["--accel", "zip:16:64:nocounter,nocps"]);
+        assert!(honeycrisp::accel::from_spec(&accel_args(&off)[1]).unwrap().is_some());
+        for (name, _) in ZIP_SWITCHES { assert!(honeycrisp::accel::zip::Dips::default().set(name).is_ok(), "{name}"); }
+        // Saved before U8: no switches field.
+        let older: ZipSettings = serde_json::from_str(r#"{"mhz":8,"cache_kb":8}"#).unwrap();
+        assert!(older.switches.is_empty());
         // The emulator accepts every spec the launcher's menus can make.
         for mhz in ZIP_MHZ { for kb in ZIP_CACHE_KB {
-            let c = Config { accel: Some(ZipSettings { mhz, cache_kb: kb }), ..c.clone() };
+            let c = Config { accel: Some(ZipSettings { mhz, cache_kb: kb, switches: Vec::new() }), ..c.clone() };
             assert!(honeycrisp::accel::from_spec(&accel_args(&c)[1]).unwrap().is_some());
         } }
         let back: Saved = serde_json::from_str(&serde_json::to_string(&Saved { configs: vec![zip], selected: 0 }).unwrap()).unwrap();
-        assert_eq!(back.configs[0].accel, Some(ZipSettings { mhz: 16, cache_kb: 64 }), "saved and read back");
+        assert_eq!(back.configs[0].accel, Some(ZipSettings { mhz: 16, cache_kb: 64, switches: Vec::new() }), "saved and read back");
     }
 
     #[test]

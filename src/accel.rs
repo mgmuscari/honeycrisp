@@ -71,8 +71,10 @@ pub enum Spend {
     Transparent,
 }
 
-/// The card a spec names: `none` (or empty), or `zip[:MHZ[:CACHE_KB]]`
-/// (default 8 MHz, 8K; MHz 1-20, cache 8, 16, 32 or 64). The desktop's
+/// The card a spec names: `none` (or empty), or
+/// `zip[:MHZ[:CACHE_KB[:SWITCHES]]]` (default 8 MHz, 8K; MHz 1-20, cache 8,
+/// 16, 32 or 64; SWITCHES comma-separated DIP names, `zip::Dips::set`,
+/// default the manual's). The desktop's
 /// `--accel`, the launcher and the web's Preferences all speak it.
 pub fn from_spec(spec: &str) -> Result<Option<Box<dyn Accelerator>>, String> {
     let mut parts = spec.trim().split(':');
@@ -87,8 +89,12 @@ pub fn from_spec(spec: &str) -> Result<Option<Box<dyn Accelerator>>, String> {
             };
             let mhz = num("MHz (1-20)", 8, &|n| (1..=20).contains(&n))?;
             let kb = num("cache size (8, 16, 32 or 64 KB)", 8, &|n| matches!(n, 8 | 16 | 32 | 64))?;
-            if parts.next().is_some() { return Err(format!("accelerator {spec}: zip[:MHZ[:CACHE_KB]]")); }
-            Ok(Some(Box::new(zip::Zip::new(zip::ZipConfig::new(mhz as u64 * 1_000_000, kb)))))
+            let mut cfg = zip::ZipConfig::new(mhz as u64 * 1_000_000, kb);
+            for name in parts.next().unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                cfg.dips.set(name).map_err(|e| format!("accelerator {spec}: {e}"))?;
+            }
+            if parts.next().is_some() { return Err(format!("accelerator {spec}: zip[:MHZ[:CACHE_KB[:SWITCHES]]]")); }
+            Ok(Some(Box::new(zip::Zip::new(cfg))))
         }
         other => Err(format!("unknown accelerator {other} (none, zip[:MHZ[:CACHE_KB]])")),
     }
@@ -221,9 +227,28 @@ mod tests {
         assert_eq!(d("zip"), "ZipGS 8 MHz 8K");
         assert_eq!(d("zip:16"), "ZipGS 16 MHz 8K");
         assert_eq!(d("zip:12:64"), "ZipGS 12 MHz 64K");
-        for bad in ["zip:16:12", "zip:0", "zip:x", "zip:8:8:1", "turbo"] {
+        for bad in ["zip:16:12", "zip:0", "zip:x", "zip:8:8:1", "turbo", "zip:8:8:nocounter:x", "zip:8:8:noslot9"] {
             assert!(from_spec(bad).is_err(), "{bad}");
         }
+    }
+
+    /// U8 (#36): the DIP switches by name, after the cache size. The
+    /// status line names the switches that differ from the manual's.
+    #[test]
+    fn accel_specs_set_the_zips_switches() {
+        use zip::{Dips, Zip};
+        let dips = |spec: &str| {
+            let mut c = from_spec(spec).unwrap().unwrap();
+            c.as_any().downcast_mut::<Zip>().unwrap().config().dips
+        };
+        assert_eq!(dips("zip:8:8"), Dips::default());
+        assert_eq!(dips("zip:8:8:"), Dips::default());
+        let d = dips("zip:16:64:nocounter,nocps,nopaddle,nospeaker,noslot6,nolc,ext,slot5");
+        assert!(!d.counter && !d.cps_follow && !d.paddle && !d.speaker && d.lc_cache_disable && d.external);
+        assert_eq!(d.slots, 1 << 2 | 1 << 5, "slot 6 off, slot 5 on, slot 2 as shipped");
+        let s = from_spec("zip:16:64:nocps,nocounter").unwrap().unwrap().describe();
+        assert_eq!(s, "ZipGS 16 MHz 64K nocounter nocps", "canonical order");
+        assert_eq!(from_spec("zip:16:64:noext").unwrap().unwrap().describe(), "ZipGS 16 MHz 64K", "the default named");
     }
 
     #[test]

@@ -244,8 +244,15 @@ fetch from the program bank).
   `web/www/main.js`, saved in `S.accel` and applied at power on, like RAM.
 - **Status line:** shows "ZipGS 8 MHz 8K" beside the RAM (web info bar
   and summary; the desktop's window title, which has no RAM field).
+- **The DIP switches (U8, #36):** `zip:MHZ:CACHE_KB:SWITCHES`, the
+  switches comma-separated by name, each a change from the manual's
+  defaults: `nocounter`, `nocps`, `nopaddle`, `nospeaker`, `nolc`, `ext`,
+  `noslotN`/`slotN` (and each one's opposite). The status line names the
+  changed ones ("ZipGS 16 MHz 64K nocounter"). The launcher has a
+  Switches menu, the web Preference checkboxes. Owners set them, and
+  Palimpsest's frame clock needs `nocounter` until U9 (#35).
 - **One spec everywhere:** `accel::from_spec` reads `none` or
-  `zip[:MHZ[:CACHE_KB]]` (MHz 1–20, cache 8/16/32/64) for `--accel`, the
+  `zip[:MHZ[:CACHE_KB[:SWITCHES]]]` (MHz 1–20, cache 8/16/32/64) for `--accel`, the
   launcher's `--accel zip:M:K` and the web's `S.accel`.
   `Machine::set_accel` fits the card and resets (the card's power-on).
   The launcher's menus offer 7/8/10/12/14/16 MHz and the four sizes.
