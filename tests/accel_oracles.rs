@@ -100,3 +100,134 @@ fn benchmark_zip_64k_16mhz_matches_the_faq() {
 fn benchmark_zip_64k_14mhz_matches_the_faq() {
     ratios_hold(14, FAQ_ZIP14);
 }
+
+// ---- The Zip's own utility (ZIPGS.SYS16) ------------------------------------
+
+const ZIP_DISK: &str = "roms/accel/Zip GS Utility and Install Disk.po";
+const BLK: usize = 512;
+
+fn w16(img: &[u8], b: usize, o: usize) -> usize { img[b * BLK + o] as usize | (img[b * BLK + o + 1] as usize) << 8 }
+
+/// Where the 39-byte directory entry `name` sits in the directory at `key`.
+fn entry_at(img: &[u8], mut key: usize, name: &str) -> Option<usize> {
+    loop {
+        for i in 0..13 {
+            let o = key * BLK + 4 + i * 39;
+            let len = (img[o] & 0x0F) as usize;
+            if img[o] >> 4 != 0 && img[o] >> 4 < 0xE && &img[o + 1..o + 1 + len] == name.as_bytes() { return Some(o); }
+        }
+        key = w16(img, key, 2);
+        if key == 0 { return None; }
+    }
+}
+
+/// A free block, taken from the volume bitmap.
+fn alloc(img: &mut [u8]) -> usize {
+    let (bm, total) = (w16(img, 2, 4 + 0x23), w16(img, 2, 4 + 0x25));
+    let n = (0..total).find(|n| img[bm * BLK + n / 8] & (0x80 >> (n % 8)) != 0).expect("a free block");
+    img[bm * BLK + n / 8] &= !(0x80 >> (n % 8));
+    n
+}
+
+/// Copy a fork's block tree (storage 1 seedling, 2 sapling, 3 tree): its
+/// new key block and the blocks it uses.
+fn copy_tree(src: &[u8], dst: &mut [u8], storage: u8, key: usize) -> (usize, usize) {
+    let nb = alloc(dst);
+    let blk = src[key * BLK..key * BLK + BLK].to_vec();
+    if storage == 1 { dst[nb * BLK..nb * BLK + BLK].copy_from_slice(&blk); return (nb, 1); }
+    let (mut idx, mut used) = ([0u8; BLK], 1);
+    for i in 0..256 {
+        let k = blk[i] as usize | (blk[256 + i] as usize) << 8;
+        if k == 0 { continue; }
+        let (n, u) = copy_tree(src, dst, storage - 1, k);
+        (idx[i], idx[256 + i]) = (n as u8, (n >> 8) as u8);
+        used += u;
+    }
+    dst[nb * BLK..nb * BLK + BLK].copy_from_slice(&idx);
+    (nb, used)
+}
+
+/// The BenchMark disk's GS/OS 6.0.1 with the Zip disk's ZIPGS.SYS16 (an
+/// extended file: both forks) as its SYSTEM/START, so it boots into the
+/// utility. (The CDA would need Control-Command-Esc, which the ADB model
+/// doesn't deliver as a desk-accessory request.) The old START's blocks
+/// stay allocated; nothing reads them.
+fn utility_disk() -> Option<Vec<u8>> {
+    let (Ok(zip), Ok(f)) = (std::fs::read(ZIP_DISK), std::fs::read(BENCH)) else {
+        honeycrisp::machine::gate_missing(&format!("{ZIP_DISK} and {BENCH}"));
+        return None;
+    };
+    let (r, _) = honeycrisp::machine::two_img_data(&f).unwrap().unwrap();
+    let mut img = f[r].to_vec();
+    let skey = honeycrisp::prodos::Volume::new(&zip).lookup("ZIP.UTILS").unwrap().key;
+    let dkey = honeycrisp::prodos::Volume::new(&img).lookup("SYSTEM").unwrap().key;
+    let so = entry_at(&zip, skey, "ZIPGS.SYS16").unwrap();
+    let mut raw: [u8; 39] = zip[so..so + 39].try_into().unwrap();
+    assert_eq!(raw[0] >> 4, 5, "an extended file");
+    let ext = raw[0x11] as usize | (raw[0x12] as usize) << 8;
+    let mut eb = zip[ext * BLK..ext * BLK + BLK].to_vec();
+    let mut used = 1;
+    for off in [0usize, 256] {
+        let (st, k) = (eb[off], eb[off + 1] as usize | (eb[off + 2] as usize) << 8);
+        if st == 0 || k == 0 { continue; }
+        let (nk, u) = copy_tree(&zip, &mut img, st, k);
+        (eb[off + 1], eb[off + 2], eb[off + 3], eb[off + 4]) = (nk as u8, (nk >> 8) as u8, u as u8, (u >> 8) as u8);
+        used += u;
+    }
+    let ne = alloc(&mut img);
+    img[ne * BLK..ne * BLK + BLK].copy_from_slice(&eb);
+    (raw[0x11], raw[0x12], raw[0x13], raw[0x14]) = (ne as u8, (ne >> 8) as u8, used as u8, (used >> 8) as u8);
+    (raw[0x25], raw[0x26]) = (dkey as u8, (dkey >> 8) as u8);
+    raw[0] = 0x55;
+    raw[1..16].fill(0);
+    raw[1..6].copy_from_slice(b"START");
+    let o = entry_at(&img, dkey, "START").unwrap();
+    img[o..o + 39].copy_from_slice(&raw);
+    let report = honeycrisp::prodos::check(&img);
+    assert!(report.ok(), "{:?}", report.errors);
+    Some(img)
+}
+
+/// The text after `label` in guest RAM (the utility's drawn strings).
+fn after(m: &Machine, label: &str) -> Option<String> {
+    let f = &m.sys.mem.fast;
+    let all: Vec<String> = f.windows(label.len()).enumerate().filter(|(_, w)| *w == label.as_bytes())
+        .map(|(i, _)| String::from_utf8_lossy(&f[i + label.len()..i + label.len() + 12]).split(|c: char| !c.is_ascii_graphic() && c != ' ').next().unwrap_or("").trim().to_string()).collect();
+    all.into_iter().next()
+}
+
+/// Boot into ZIPGS.SYS16 with `card`; what it says: (speed, cache, the
+/// no-card alert).
+fn utility(card: Option<Box<dyn Accelerator>>) -> Option<(Option<String>, Option<String>, bool)> {
+    let img = utility_disk()?;
+    let mut m = machine(BENCH, card)?;
+    m.insert_disk(0, &img, "utility.po").unwrap();
+    m.reset();
+    run(&mut m, 120);
+    // "There is no ZipGS installed in this system!": an alert with a red
+    // stop sign where, with a card, the info window's text is.
+    let none = (62..84).flat_map(|y| (228..274).map(move |x| (x, y)))
+        .filter(|&(x, y)| { let p = m.sys.fb[y * honeycrisp::video::FB_W + x]; p >> 16 & 0xFF > 0xC0 && p >> 8 & 0xFF < 0x40 }).count() > 100;
+    Some((after(&m, "Zip Speed:"), after(&m, "Zip Cache:"), none))
+}
+
+fn mhz(s: &str) -> f64 { s.trim_end_matches("MHz").trim().parse().unwrap() }
+
+#[test]
+fn the_zip_utility_finds_no_card_on_a_stock_machine() {
+    let Some((speed, _, none)) = utility(None) else { return };
+    assert!(none, "the no-card alert");
+    assert_eq!(speed.as_deref(), Some("8.00 MHz"), "never measured: the window's template text");
+}
+
+#[test]
+fn the_zip_utility_reads_the_cards_speed_and_cache() {
+    for (mhz_want, kb) in [(8u64, 8u32), (16, 64)] {
+        let Some((speed, cache, none)) = utility(Some(Box::new(Zip::new(ZipConfig::new(mhz_want * 1_000_000, kb))))) else { return };
+        eprintln!("ZIPGS.SYS16 with a {mhz_want} MHz {kb}K Zip: speed {speed:?}, cache {cache:?}");
+        assert!(!none);
+        assert_eq!(cache.as_deref().and_then(|c| c.split_whitespace().next()), Some(kb.to_string().as_str()));
+        let got = mhz(&speed.unwrap());
+        assert!((got / mhz_want as f64 - 1.0).abs() < 0.05, "{got} MHz for {mhz_want}");
+    }
+}
