@@ -37,6 +37,10 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
   --hd FILE         a hard disk on the Apple II SCSI Card: a partitioned
                     image (.hda), a ProDOS volume (.hdv, .po, .2mg) or a
                     blank one; repeat for more, SCSI IDs 0-6 in order
+  --hd-id N FILE    a hard disk at SCSI ID N (0-6); --hd takes the lowest
+                    free ID
+  --writeback-hd    save hard-disk changes only (not the floppies')
+  --writeback-hd-id N   the same, for the hard disk at SCSI ID N only
   --scsi-slot N     the SCSI card's slot (default 7, the boot scan's first)
   --scsi-rom FILE   the card's ROM, 341-0437-A (default roms/341-0437-A.bin);
                     the card is fitted only when a hard disk is given
@@ -132,9 +136,11 @@ struct Args {
     type_delay: u32,
     screenshot: Option<String>,
     writeback: [bool; 2],
-    /// Hard disks for the SCSI card, at IDs 0, 1, ...
-    hd: Vec<String>,
+    /// Hard disks for the SCSI card: (SCSI ID, file).
+    hd: Vec<(u8, String)>,
     hd_writeback: bool,
+    /// Save these IDs' hard disks only (the launcher's per-disk choice).
+    hd_writeback_ids: Vec<u8>,
     scsi_slot: usize,
     scsi_rom: Option<String>,
     joystick: bool,
@@ -214,7 +220,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], hd: Vec::new(), hd_writeback: false, scsi_slot: 7, scsi_rom: None, joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
+    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], hd: Vec::new(), hd_writeback: false, hd_writeback_ids: Vec::new(), scsi_slot: 7, scsi_rom: None, joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -233,9 +239,20 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
             "--writeback" => { a.writeback = [true, true]; a.hd_writeback = true; }
             "--hd" => {
-                if a.hd.len() == 7 { return Err("--hd: at most 7 hard disks (SCSI IDs 0-6)".into()); }
-                a.hd.push(val()?);
+                let id = (0..7).find(|i| a.hd.iter().all(|(j, _)| j != i)).ok_or("--hd: at most 7 hard disks (SCSI IDs 0-6)")?;
+                a.hd.push((id, val()?));
             }
+            "--hd-id" => {
+                let id = match val()?.parse() { Ok(n @ 0..=6) => n, _ => return Err("--hd-id: a SCSI ID 0-6 (7 is the card's own)".into()) };
+                if a.hd.iter().any(|(j, _)| *j == id) { return Err(format!("--hd-id: SCSI ID {id} is taken")); }
+                let path = it.next().ok_or("--hd-id needs an ID and a file")?;
+                a.hd.push((id, path));
+            }
+            "--writeback-hd" => a.hd_writeback = true,
+            "--writeback-hd-id" => match val()?.parse() {
+                Ok(n @ 0..=6) => a.hd_writeback_ids.push(n),
+                _ => return Err("--writeback-hd-id: a SCSI ID 0-6".into()),
+            },
             "--scsi-slot" => a.scsi_slot = match val()?.parse() {
                 Ok(n @ 1..=7) => n,
                 _ => return Err("--scsi-slot: a slot 1-7".into()),
@@ -370,11 +387,11 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         let path = args.scsi_rom.clone().unwrap_or_else(|| "roms/341-0437-A.bin".into());
         let rom = std::fs::read(&path).map_err(|e| format!("the SCSI card's ROM {path}: {e} (--scsi-rom FILE names it)"))?;
         let mut disks = Vec::new();
-        for (id, p) in args.hd.iter().enumerate() {
-            disks.push((id as u8, std::fs::read(p).map_err(|e| format!("{p}: {e}"))?));
+        for (id, p) in &args.hd {
+            disks.push((*id, std::fs::read(p).map_err(|e| format!("{p}: {e}"))?));
         }
         m.fit_scsi(args.scsi_slot, rom, disks)?;
-        for (id, p) in args.hd.iter().enumerate() {
+        for (id, p) in &args.hd {
             eprintln!("hard disk {id}: {p}");
         }
     }
@@ -1328,12 +1345,13 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
 
 /// Write each inserted disk back to its file, if it changed.
 fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
-    if args.hd_writeback {
-        for (id, path) in args.hd.iter().enumerate() {
+    if args.hd_writeback || !args.hd_writeback_ids.is_empty() {
+        for (id, path) in &args.hd {
+            if !args.hd_writeback && !args.hd_writeback_ids.contains(id) { continue; }
             let Some(card) = m.scsi_mut() else { break };
-            if !card.dirty(id as u8) { continue; }
+            if !card.dirty(*id) { continue; }
             // In the form it came in: an .hdv stays an .hdv (scsi apm).
-            let bytes = card.save(id as u8).ok_or(format!("{path}: no disk at SCSI ID {id}"))??;
+            let bytes = card.save(*id).ok_or(format!("{path}: no disk at SCSI ID {id}"))??;
             std::fs::write(path, &bytes).map_err(|e| format!("{path}: {e}"))?;
             eprintln!("saved {path}");
         }
@@ -1359,7 +1377,7 @@ fn main() {
             Some(n) => run_headless(&mut m, &args, n),
             None => run_window(&mut m, &args),
         }?;
-        if args.writeback.contains(&true) || args.hd_writeback { write_back(&mut m, &args)?; }
+        if args.writeback.contains(&true) || args.hd_writeback || !args.hd_writeback_ids.is_empty() { write_back(&mut m, &args)?; }
         Ok(())
     });
     if let Err(e) = result {
@@ -1408,7 +1426,14 @@ mod tests {
     fn hard_disks_take_ids_in_order_and_a_slot() {
         let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
         let a = p(&["--hd", "a.hdv", "--hd", "b.hda", "--scsi-slot", "5", "--scsi-rom", "r.bin"]).unwrap();
-        assert_eq!((a.hd.clone(), a.scsi_slot, a.scsi_rom.clone()), (vec!["a.hdv".to_string(), "b.hda".to_string()], 5, Some("r.bin".to_string())));
+        assert_eq!((a.hd.clone(), a.scsi_slot, a.scsi_rom.clone()), (vec![(0, "a.hdv".to_string()), (1, "b.hda".to_string())], 5, Some("r.bin".to_string())));
+        // #4: a launcher's disks keep their IDs, gaps and all; --hd fills the lowest free.
+        let a = p(&["--hd-id", "2", "c.hda", "--hd", "a.hdv", "--hd", "b.hdv"]).unwrap();
+        assert_eq!(a.hd.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [2, 0, 1]);
+        assert!(p(&["--hd-id", "7", "x"]).is_err() && p(&["--hd-id", "1", "x", "--hd-id", "1", "y"]).is_err());
+        assert!(p(&["--writeback-hd"]).unwrap().hd_writeback && !p(&["--writeback-hd"]).unwrap().writeback.contains(&true));
+        assert_eq!(p(&["--writeback-hd-id", "3"]).unwrap().hd_writeback_ids, [3]);
+        assert!(p(&["--writeback-hd-id", "7"]).is_err());
         assert_eq!(p(&[]).unwrap().scsi_slot, 7, "slot 7 by default");
         assert!(p(&["--scsi-slot", "0"]).is_err() && p(&["--scsi-slot", "8"]).is_err());
         let eight: Vec<&str> = (0..8).flat_map(|_| ["--hd", "x"]).collect();

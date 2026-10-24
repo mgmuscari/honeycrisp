@@ -1762,6 +1762,7 @@ mod tests {
             fn reset(&mut self) {}
         }
         let (mut m, _) = mouse_machine(vec![]);
+        m.sys.remove_card(4);
         m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ends(None))))).unwrap();
         use_hardware_keyboard(&mut m);
         m.agent_keys.as_mut().unwrap().push_back((1, b'X'));

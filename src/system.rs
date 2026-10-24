@@ -153,6 +153,14 @@ impl System {
         Ok(())
     }
 
+    /// Take slot `n`'s card out (a swap is a remove, then an insert).
+    pub fn remove_card(&mut self, n: usize) -> Option<Card> {
+        let card = self.slots.get_mut(n)?.take()?;
+        self.mem.slot_cards &= !(1 << n);
+        if self.mem.c8_owner == Some(n as u8) { self.mem.c8_owner = None; }
+        Some(card)
+    }
+
     /// Slot n for a $C090-$C0FF address, if its card is selected.
     fn devsel_slot(&self, a: u16) -> Option<usize> {
         let n = ((a >> 4) & 0x7) as u8;

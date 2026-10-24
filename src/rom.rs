@@ -1603,6 +1603,7 @@ mod tests {
         let line = b"300:EA\r";
         for k in 0..1500u32 {
             m.sys.mem.fast[0x300] = 0;
+            m.sys.remove_card(4);
             m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default())))).unwrap();
             let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
             for (i, &c) in line.iter().enumerate() {

@@ -24,8 +24,18 @@ use super::disk::{Disk, BLOCK};
 /// A ProDOS volume's limit: the header's total is 16 bits.
 pub const MAX_PRODOS_BLOCKS: usize = 65535;
 
-/// The New Blank Hard Disk sizes, in MB (2048 blocks each).
-pub const PRESETS_MB: [u32; 4] = [20, 40, 80, 160];
+/// New Blank Hard Disk's sizes: (label, blocks). Apple's own where the
+/// research has them (docs/research/harddisk-drive.md: the HD40SC as Apple
+/// formatted it, 82,020 blocks; the HD80SC, 163,940); 20 and 160 MB are
+/// 2,048 blocks a MB [INF].
+pub const PRESETS: [(&str, u32); 4] = [
+    ("20 MB", 20 * 2048),
+    ("40 MB (Apple Hard Disk 40SC)", 82_020),
+    ("80 MB (Apple Hard Disk 80SC)", 163_940),
+    ("160 MB", 160 * 2048),
+];
+/// The 40SC: mailbox #20.
+pub const DEFAULT_PRESET: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -424,11 +434,12 @@ mod tests {
 
     #[test]
     fn apm_blank_presets_split_into_at_most_65535_block_partitions() {
-        for (mb, n) in PRESETS_MB.iter().zip([1, 2, 3, 5]) {
-            let l = blank_layout(mb * 2048);
-            assert_eq!(l.len(), n, "{mb} MB");
+        for ((label, blocks), n) in PRESETS.iter().zip([1, 2, 3, 5]) {
+            let l = blank_layout(*blocks);
+            assert_eq!(l.len(), n, "{label}");
             assert!(l.iter().all(|&(_, z)| z as usize <= MAX_PRODOS_BLOCKS));
         }
+        assert_eq!(PRESETS[DEFAULT_PRESET].1, 82_020, "#20: the 40SC as Apple formatted it");
         assert!(blank(20 * 2048, &["A", "B"], [0; 4]).is_err(), "one name per partition");
         assert!(blank(20 * 2048, &["not a name"], [0; 4]).is_err());
     }

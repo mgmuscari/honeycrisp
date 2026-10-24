@@ -237,6 +237,9 @@ mod tests {
         s.write(0x00_C02D, 0x10);
         assert_eq!(s.read(0x00_C0C0), 1, "the first card is still there (one reset)");
         assert!(s.insert_card(5, Box::new(Plain::default())).is_ok());
+        assert!(s.remove_card(4).is_some(), "a swap is a remove, then an insert");
+        assert!(s.insert_card(4, Box::new(Plain::default())).is_ok());
+        assert!(s.remove_card(6).is_none());
         assert!(s.insert_card(0, Box::new(Plain::default())).is_err(), "slots are 1-7");
     }
 
