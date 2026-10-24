@@ -1183,3 +1183,26 @@ fn deck_a_disk_import_costs_what_it_did_before_u9() {
     eprintln!("deck and Menu from the 140K disk: {n:.0} real frames (b058d1e: {BASE})");
     assert!(n <= BASE * 1.01, "{n:.0} real frames, b058d1e {BASE}");
 }
+
+/// Accelerators U11 (lead #41, #43): across a disk read the frame clock
+/// still counts frames (only the frame's work waits): at the read's yields
+/// and at each address field it searches for. Its seek and spin-up waits
+/// (cycle-counted, no sample) still lose theirs, so a program's own
+/// iigs.ticks() across `import deck` is about 39% of the machine's frames
+/// (746 of 1,913); b058d1e 10%, U9 19%, U10 2.8%. docs/threadsnake-
+/// deviations.md says so.
+#[test]
+fn deck_ticks_keep_time_across_a_disk_import() {
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    let mut out = String::new();
+    let img = honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap();
+    r.load_program("import iigs\nt = iigs.ticks()\nimport deck\nprint(iigs.ticks() - t)\n").unwrap();
+    let mut at = Vec::new();
+    let o = r.exec_hook("run()", 20_000, img.symbols["igb_ticks"], &mut |m| at.push(m.sys.ticks)).unwrap();
+    out.push_str(&o.text);
+    let guest: f64 = out.trim().parse().unwrap();
+    let host = (at[1] - at[0]) as f64 / TICKS_A_FRAME as f64;
+    eprintln!("across import deck: guest {guest} ticks, host {host:.0} frames ({:.1}%)", guest / host * 100.0);
+    assert!(guest >= host * 0.38 && guest <= host * 1.01, "guest {guest} ticks, host {host:.0} frames");
+}

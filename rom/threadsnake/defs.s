@@ -99,7 +99,7 @@ tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
 IGM_MOUSE  = $0001          ; ig_mon's bits: the mouse is read,
 IGM_MUSIC  = $0002          ; the voices are ticked
 fr_hold    = tn_vbl + 2     ; 1 while a disk read yields (vm.s vm_poll_io): the frame's
-                            ; work waits, the VBL latch kept (accelerators U10)
+                            ; work waits, its frames counted (accelerators U10, U11)
 ig_fc      = fr_hold + 2    ; and the frames counted (the voices' clock)
 ig_wload   = ig_fc + 2      ; 1: the built-in waves are in DOC RAM (ts_init: 0)
 ig_tk      = ig_wload + 2   ; ig_bres: steps until its next tick

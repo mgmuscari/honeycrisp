@@ -268,6 +268,15 @@ fetch from the program bank).
   2,526. A raise and a reset clear the hold. Palimpsest's emulation-mode
   IRQ handler also clears the latch; that's safe only because the VM runs
   with I set (commented there).
+- **Disk reads count their frames (U11, #41-#43):** U10 held the latch,
+  which collapsed a read's frames into one (ticks() saw 2.8% of them).
+  Now the yields count a pending VBL as everywhere else, `bridge.s
+  pd_vbl` counts one at each address field searched for (~12.5 ms
+  apart), only the frame's work waits, and ticks() advances by every
+  frame counted. Across `import deck`: 39% of the machine's frames,
+  import time unchanged. The seek and spin-up waits are cycle-counted
+  and still lose theirs; counting inside them cost 1.3% of the import, so
+  it isn't done (docs/threadsnake-deviations.md).
 - **One spec everywhere:** `accel::from_spec` reads `none` or
   `zip[:MHZ[:CACHE_KB[:SWITCHES]]]` (MHz 1–20, cache 8/16/32/64) for `--accel`, the
   launcher's `--accel zip:M:K` and the web's `S.accel`.

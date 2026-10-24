@@ -3499,16 +3499,21 @@ S = (100, 50, 4, 64)\n";
 
     /// ig_cost, with `setup` run once before the loop.
     fn ig_cost_after(setup: &str, body: &str) -> i64 {
-        const N: i64 = 2000;
+        ig_cost_n(setup, body, 2000)
+    }
+
+    /// ig_cost_after over `n` iterations: the frame quantum's share shrinks
+    /// as 1/n (at 2,000, ~40 cycles an iteration; at 10,000, ~8).
+    fn ig_cost_n(setup: &str, body: &str, n: i64) -> i64 {
         let run = |body: &str| -> i64 {
             let mut r = crate::threadsnake::Repl::boot().unwrap();
             assert_eq!(r.exec("import iigs; iigs.shr(320)", 600).unwrap().text, "");
-            r.load_program(&format!("import iigs\n{setup}\nfor i in range({N}):\n    {body}\n")).unwrap();
+            r.load_program(&format!("import iigs\n{setup}\nfor i in range({n}):\n    {body}\n")).unwrap();
             let c0 = r.m.cpu.cycles;
             assert_eq!(r.exec("run()", 100_000).unwrap().text, "", "{body}");
             (r.m.cpu.cycles - c0) as i64
         };
-        (run(body) - run("pass")) / N
+        (run(body) - run("pass")) / n
     }
 
     /// threadsnake-graphics U1: an `iigs.*` call's overhead is cut (Part 1's
@@ -3535,6 +3540,10 @@ S = (100, 50, 4, 64)\n";
         eprintln!("iigs.blit(40, 40, 16, 16, b, 0): {} cycles a call", ig_cost_after(&setup, "iigs.blit(40, 40, 16, 16, b, 0)"));
     }
 
+    /// Measured over 10,000 iterations since accelerators U11 (lead #43): at
+    /// 2,000 the frame quantum (~40 cycles an iteration) swamped rect's
+    /// 4-cycle margin (a run ending a frame later read 5,171; at 10,000,
+    /// 5,139 before and after U11). The same bounds: a better measure.
     #[test]
     fn iigs_calls_cost_what_part_1_targets() {
         for (body, most) in [
@@ -3543,7 +3552,7 @@ S = (100, 50, 4, 64)\n";
             ("iigs.line(8, 8, 15, 15, 3)", 4_600),  // C1
             ("iigs.rect(8, 8, 15, 15, 3)", 5_150),  // C1, C2
         ] {
-            let c = ig_cost(body);
+            let c = ig_cost_n("pass", body, 10_000);
             eprintln!("{body}: {c} cycles a call");
             assert!(c <= most, "{body}: {c} cycles a call, over {most}");
         }

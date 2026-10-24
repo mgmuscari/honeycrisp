@@ -196,12 +196,13 @@ vm_push:
         jmp vm_next
 
 ; vm_poll at a disk read's yield (track.s, prodos.s: between fields and
-; blocks, while the disk spins on): KILL and Ctrl-C as ever, but the
-; frame's work held (fr_hold): iigs.s ig_gcross leaves the VBL latch set,
-; so the frame is counted at the first sample after the read. With U9's
+; blocks, while the disk spins on): KILL and Ctrl-C as ever, and a pending
+; VBL counted (iigs.s fr_latch), but the frame's work held (fr_hold:
+; iigs.s ig_gcross) until the first sample after the read. With U9's
 ; clock counting nearly every frame, that work at these yields missed
 ; address fields and cost revolutions (deck's import 12% slower,
-; accelerators U10). A raise clears fr_hold (repl.s ts_raise_m).
+; accelerators U10); holding the latch instead lost the frames (U11). A
+; raise clears fr_hold (repl.s ts_raise_m).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 vm_poll_io:
         lda #$0001

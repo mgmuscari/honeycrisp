@@ -870,6 +870,22 @@ pd_off: lda pd_on
 
 ; Sector pd_want of track pd_tgt into (bufl): carry clear; carry set, A =
 ; the error, when it can't.
+; A VBL the Mega II latched, counted in the frame clock's fr_n (iigs.s
+; fr_latch's way, from emulation mode): a read's address fields come
+; about every 12.5 ms, under a frame, so none is missed (accelerators
+; U11). Emulation mode, A8. A clobbered.
+pd_vbl: lda f:$00C046
+        and #$08
+        beq @x
+        sta f:$00C047
+        lda f:fr_n
+        inc a
+        sta f:fr_n
+        bne @x
+        lda f:fr_n+1
+        inc a
+        sta f:fr_n+1
+@x:     rts
 pd_sector:
 @seek:  lda pd_ht               ; where the head is, if known
         cmp #$FF
@@ -903,7 +919,8 @@ pd_sector:
         beq @try
         jsr tf_spin
         bra @busy
-@try:   jsr pd_addr
+@try:   jsr pd_vbl          ; (a field's search: the frame clock counts, U11)
+        jsr pd_addr
         bcc @addr
         lda pd_hok              ; no address field: no disk, or a head
         cmp #PD_ON              ; left between tracks by a pd_ht not proven

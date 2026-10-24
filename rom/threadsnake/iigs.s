@@ -877,16 +877,29 @@ ig_gcross:
         lda f:fr_n
         cmp f:ig_gvl
         beq @x
+        lda f:fr_hold           ; a disk read's yield (vm_poll_io, U11): the
+        bne @x                  ; frames are counted, the work waits
+        lda f:fr_n              ; the frames since this clock's last, all
+        sec                     ; in ticks() (U11: during a read they come
+        sbc f:ig_gvl            ; several at a time); ig_fwork counts one
+        dec a
+        beq @one
+        clc
+        adc f:ig_fc
+        sta f:ig_fc
+        bcc @one
+        lda f:ig_fch
+        inc a
+        sta f:ig_fch
+@one:   lda f:fr_n
         sta f:ig_gvl
         jmp ig_gtickw
 @x:     rts
 
 ; The one frame latch: if the Mega II latched a VBL ($C046 bit 3), clear it
 ; ($C047) and count it in fr_n. Every frame clock (ig_gcross, vm.s vm_vbl)
-; reads fr_n after this, against its own last. While a disk read yields
-; (fr_hold, vm.s vm_poll_io, U10) the latch is left set, to be counted at
-; the first sample after the read: checked only with a VBL pending, so a
-; sample without one costs no more than before.
+; reads fr_n after this, against its own last. (A disk read's yields
+; count here too, U11: only the frame's work waits, ig_gcross.)
 ; Entry A16 I16; exit A16 I16. A clobbered.
 fr_latch:
         sep #$20
@@ -894,8 +907,6 @@ fr_latch:
         lda f:$00C046
         and #$08
         beq @x
-        lda f:fr_hold
-        bne @x
         sta f:$00C047           ; (any value clears it)
         rep #$20
         .a16
