@@ -600,3 +600,53 @@ fn hd_sc_partition_then_gsos_initializes_and_mounts_the_partitions() {
     let Some(again) = finder_from_floppy(Some(saved), 900) else { return };
     assert!(desk(&again) == desk(&m), "the reloaded disk mounts as it was left");
 }
+
+// ---- U6: the rate ----
+
+/// Verification 6 (mailbox #33): ProDOS 8 from the hard disk; a harness
+/// at $0300 calls the card's ProDOS block entry ($C75D) for blocks 0-1535
+/// of the volume into $8000. The derived cost of a byte in the ROM's IIgs
+/// PDMA loop is 158 ticks (154 + refresh and the line stretch); the
+/// measured median interval between DACK reads must be within 15% of it.
+/// The whole transfer's rate is reported.
+#[test]
+fn the_roms_pdma_loop_runs_at_the_derived_rate() {
+    use honeycrisp::cpu::Bus;
+    let Some(sys) = read(&[SYSTEM]) else { return };
+    let Some(mut m) = machine("roms/rom01.bin", vec![p8_disk(&sys[0])]) else { return };
+    boot_p8(&mut m);
+    let harness: [u8; 46] = [
+        0xA9, 0x00, 0x85, 0x06, 0x85, 0x07,             // block counter at $06/$07 = 0
+        0xA9, 0x01, 0x85, 0x42, 0xA9, 0x70, 0x85, 0x43, // READ, unit $70 (slot 7, drive 1)
+        0xA9, 0x00, 0x85, 0x44, 0xA9, 0x80, 0x85, 0x45, // buffer $8000
+        0xA5, 0x06, 0x85, 0x46, 0xA5, 0x07, 0x85, 0x47, // block
+        0x20, 0x5D, 0xC7,                               // jsr $C75D
+        0xE6, 0x06, 0xD0, 0x02, 0xE6, 0x07,             // block += 1
+        0xA5, 0x07, 0xC9, 0x06, 0xD0, 0xD9,             // until $0600
+        0x60,
+    ];
+    for (i, b) in harness.iter().enumerate() { m.sys.write(0x0300 + i as u32, *b); }
+    card(&mut m).log_dacks(true);
+    let f0 = m.sys.ticks;
+    type_keys(&mut m, "CALL 768\r");
+    let mut frames = 0;
+    while card(&mut m).dack_times().len() < 1536 * 512 {
+        m.run_frame();
+        frames += 1;
+        assert!(frames < 60 * 60, "{} bytes after a minute:\n{}", card(&mut m).dack_times().len(), text_screen(&m));
+    }
+    let t = card(&mut m).dack_times().to_vec();
+    let mut gaps: Vec<u64> = t.windows(2).map(|w| w[1] - w[0]).filter(|&g| g < 1000).collect();
+    gaps.sort();
+    let median = gaps[gaps.len() / 2];
+    let total = t[t.len() - 1] - t[0];
+    let kbs = (t.len() as f64 / 1024.0) / (total as f64 / honeycrisp::timing::TICKS_PER_SECOND as f64);
+    let per_block = total as f64 / 1536.0;
+    eprintln!("median {median} ticks/byte (derived 158): loop {:.1} KB/s; whole transfer {kbs:.1} KB/s; \
+               {:.2} ms a block, of which {:.2} ms is the loop; {} frames from CALL", 
+              honeycrisp::timing::TICKS_PER_SECOND as f64 / median as f64 / 1024.0,
+              per_block * 1000.0 / honeycrisp::timing::TICKS_PER_SECOND as f64,
+              512.0 * median as f64 * 1000.0 / honeycrisp::timing::TICKS_PER_SECOND as f64, frames);
+    let _ = f0;
+    assert!((median as f64 - 158.0).abs() <= 0.15 * 158.0, "median {median}");
+}

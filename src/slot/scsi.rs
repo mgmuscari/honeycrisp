@@ -47,6 +47,9 @@ pub struct ScsiCard {
     chip: Ncr5380,
     /// How each ID's disk goes back to its file.
     images: [Option<HdImage>; 7],
+    /// When each byte-moving `$C0n8` read happened, while asked (U6's
+    /// rate measurement). Not bus-visible.
+    dack_log: Option<Vec<u64>>,
 }
 
 impl ScsiCard {
@@ -55,7 +58,7 @@ impl ScsiCard {
         if rom.len() != ROM_SIZE {
             return Err(format!("the SCSI card ROM is {ROM_SIZE} bytes, not {}", rom.len()));
         }
-        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default() })
+        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None })
     }
 
     /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6).
@@ -114,6 +117,16 @@ impl ScsiCard {
         out
     }
 
+    /// Start (or stop) timestamping the `$C0n8` reads that move a byte.
+    pub fn log_dacks(&mut self, on: bool) {
+        self.dack_log = on.then(Vec::new);
+    }
+
+    /// The timestamps so far.
+    pub fn dack_times(&self) -> &[u64] {
+        self.dack_log.as_deref().unwrap_or(&[])
+    }
+
     pub fn chip(&mut self) -> &mut Ncr5380 {
         &mut self.chip
     }
@@ -126,7 +139,10 @@ impl SlotCard for ScsiCard {
             (0..=7, Some(v)) => { self.chip.write(reg, v); 0 }
             (0..=7, None) => self.chip.read(reg),
             (8, Some(v)) => { self.chip.dack_write(v, false); 0 }
-            (8, None) => self.chip.dack_read(false),
+            (8, None) => {
+                if let (true, Some(l)) = (self.chip.drq(), &mut self.dack_log) { l.push(now); }
+                self.chip.dack_read(false)
+            }
             (9, _) => 1 << HOST_ID,
             (0xA, Some(v)) => { self.bank = v; 0 }
             (0xB, _) => { self.chip.reset(); 0 }
