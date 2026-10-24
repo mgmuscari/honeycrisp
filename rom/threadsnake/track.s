@@ -84,7 +84,7 @@ tc_blk0:
         and #$00FF
         cmp #PD_BUSY
         bne @filled
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @fill
 @filled:
         cmp #$0000
@@ -335,7 +335,7 @@ tc_blk35:
         bcc @filled
         cmp #$0001
         bne @err
-        jsl vm_poll_l
+        jsl vm_poll_io_l
         bra @fill
 @filled:
         lda 1,s

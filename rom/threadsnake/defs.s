@@ -98,8 +98,9 @@ tn_vbl     = tn_left + 2    ; $C019 bit 7 as tone last saw it
 ; the frame routine and the voices (U6a, mailbox #37-#44): iigs.s ig_frame
 IGM_MOUSE  = $0001          ; ig_mon's bits: the mouse is read,
 IGM_MUSIC  = $0002          ; the voices are ticked
-ig_fvbl    = tn_vbl + 2     ; (free since accelerators U9: the counter clock's blank flag)
-ig_fc      = ig_fvbl + 2    ; and the frames counted (the voices' clock)
+fr_hold    = tn_vbl + 2     ; 1 while a disk read yields (vm.s vm_poll_io): the frame's
+                            ; work waits, the VBL latch kept (accelerators U10)
+ig_fc      = fr_hold + 2    ; and the frames counted (the voices' clock)
 ig_wload   = ig_fc + 2      ; 1: the built-in waves are in DOC RAM (ts_init: 0)
 ig_tk      = ig_wload + 2   ; ig_bres: steps until its next tick
 IG_VOICES  = 8              ; voices 0-7: oscillators 2-9 (#42)

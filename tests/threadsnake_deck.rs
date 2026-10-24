@@ -1167,3 +1167,19 @@ fn deck_the_drag_outline_doesnt_flicker() {
         assert!(gaps <= 3, "{w}x{h}: {gaps} of {frames} frames shown without the outline");
     }
 }
+
+/// Accelerators U10 (lead #38): a disk read's yields (track.s, prodos.s:
+/// vm_poll between fields and blocks) do no frame's work, so U9's clock,
+/// which counts nearly every frame, doesn't make reads miss address fields.
+/// `import deck` and its Menu from the 140K disk, in real frames: on
+/// b058d1e (before U9) 2,526; with U9 alone 2,830 (+12%).
+#[test]
+fn deck_a_disk_import_costs_what_it_did_before_u9() {
+    const BASE: f64 = 2_526.0;
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk(&deck_disk()).unwrap();
+    let at = real_at_ticks(&mut r, "import iigs\niigs.ticks()\nimport deck\nfrom deck.widgets import Menu\niigs.ticks()\n");
+    let n = (at[1] - at[0]) as f64 / TICKS_A_FRAME as f64;
+    eprintln!("deck and Menu from the 140K disk: {n:.0} real frames (b058d1e: {BASE})");
+    assert!(n <= BASE * 1.01, "{n:.0} real frames, b058d1e {BASE}");
+}

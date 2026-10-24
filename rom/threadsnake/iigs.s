@@ -883,7 +883,10 @@ ig_gcross:
 
 ; The one frame latch: if the Mega II latched a VBL ($C046 bit 3), clear it
 ; ($C047) and count it in fr_n. Every frame clock (ig_gcross, vm.s vm_vbl)
-; reads fr_n after this, against its own last.
+; reads fr_n after this, against its own last. While a disk read yields
+; (fr_hold, vm.s vm_poll_io, U10) the latch is left set, to be counted at
+; the first sample after the read: checked only with a VBL pending, so a
+; sample without one costs no more than before.
 ; Entry A16 I16; exit A16 I16. A clobbered.
 fr_latch:
         sep #$20
@@ -891,6 +894,8 @@ fr_latch:
         lda f:$00C046
         and #$08
         beq @x
+        lda f:fr_hold
+        bne @x
         sta f:$00C047           ; (any value clears it)
         rep #$20
         .a16
@@ -1387,6 +1392,7 @@ ig_vreset:
         sta f:ig_my
         sta f:ig_mb
         sta f:ig_mdx
+        sta f:fr_hold           ; (and no disk read holds the frame clock)
         jsl cl_reset_l          ; (and no clip: iigs.clip)
         rts
 

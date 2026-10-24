@@ -259,6 +259,15 @@ fetch from the program bank).
   compare with their own last. A blank between two samples still counts.
   NOT-FROM-SCHEMATIC: the latch with the VBL interrupt off is the
   emulator's Mega II model. show3200's raster still reads `$C02E`.
+- **Disk reads hold the frame's work (U10, #38):** with U9's clock counting
+  nearly every frame, the frame's work at a disk read's yields (track.s,
+  prodos.s) missed address fields and cost revolutions (deck's import from
+  the 140K disk 2,526 -> 2,830 real frames). Those yields call
+  `vm_poll_io`: KILL and Ctrl-C as ever, but `fr_hold` keeps the VBL latch
+  set, so the frame is counted at the first sample after the read. Back to
+  2,526. A raise and a reset clear the hold. Palimpsest's emulation-mode
+  IRQ handler also clears the latch; that's safe only because the VM runs
+  with I set (commented there).
 - **One spec everywhere:** `accel::from_spec` reads `none` or
   `zip[:MHZ[:CACHE_KB[:SWITCHES]]]` (MHz 1–20, cache 8/16/32/64) for `--accel`, the
   launcher's `--accel zip:M:K` and the web's `S.accel`.

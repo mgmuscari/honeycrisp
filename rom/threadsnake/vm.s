@@ -195,6 +195,22 @@ vm_push:
         sta vm_sp+2
         jmp vm_next
 
+; vm_poll at a disk read's yield (track.s, prodos.s: between fields and
+; blocks, while the disk spins on): KILL and Ctrl-C as ever, but the
+; frame's work held (fr_hold): iigs.s ig_gcross leaves the VBL latch set,
+; so the frame is counted at the first sample after the read. With U9's
+; clock counting nearly every frame, that work at these yields missed
+; address fields and cost revolutions (deck's import 12% slower,
+; accelerators U10). A raise clears fr_hold (repl.s ts_raise_m).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+vm_poll_io:
+        lda #$0001
+        sta f:fr_hold
+        jsr vm_poll
+        lda #$0000
+        sta f:fr_hold
+        rts
+
 ; Ctrl-C stops the program (KeyboardInterrupt): from the keyboard, or
 ; from the head of the type-ahead queue (how the Pythia agent stops a
 ; runaway program). Polled at every backward jump (where it lands) and

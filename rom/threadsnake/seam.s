@@ -146,6 +146,7 @@ ts_puts_fd:
         LONG ts_type_l, ts_type
         LONG umul32_l, umul32
         LONG vm_poll_l, vm_poll
+        LONG vm_poll_io_l, vm_poll_io   ; (a disk read's yield: track.s, prodos.s, U10)
 ; ---- into $FE, for iters_fc.s (bank $FC, T3-0) ---------------------------------
 
 ; Entry A16 I16; exit A16 I16; as the routine each calls (N and Z don't
