@@ -99,7 +99,6 @@ pub struct Zip {
     fresh: bool,
     /// A delay runs until this tick.
     delay_until: u64,
-    slot_until: u64,
     /// $C05E/$C05F: the last tag written; $C05B bit 6.
     last_tag: u8,
     tag_updated: bool,
@@ -118,7 +117,7 @@ pub struct Zip {
 impl Zip {
     pub fn new(cfg: ZipConfig) -> Self {
         let mut z = Zip { cfg, clock: Clock::new(cfg.hz), options: 0, slot_delays: 0, disabled: false, unlocked: false, unlock_count: 0,
-                          warm: false, force_cold: false, fresh: true, delay_until: 0, slot_until: 0, last_tag: 0, tag_updated: false, bank: 0,
+                          warm: false, force_cold: false, fresh: true, delay_until: 0, last_tag: 0, tag_updated: false, bank: 0,
                           trash_next: false, answered: false, tags: vec![0; cfg.cache_kb as usize * 1024 / 2] };
         z.power_up();
         z
@@ -145,7 +144,7 @@ impl Zip {
     }
 
     /// A delay is running at `now` ($C05B bit 3).
-    pub fn delaying(&self, now: u64) -> bool { now < self.delay_until || now < self.slot_until }
+    pub fn delaying(&self, now: u64) -> bool { now < self.delay_until }
 
     fn c059(&self) -> u8 {
         self.options | if self.warm { c059::WARM } else { 0 } | if self.cfg.dma { c059::DMA } else { 0 } | c059::GS
@@ -238,7 +237,7 @@ impl Zip {
                 && self.slot_delays & 1 << (lo >> 8 & 7) != 0 => SLOT_DELAY,
             _ => return,
         };
-        if len == SLOT_DELAY { self.slot_until = self.slot_until.max(now + len); } else { self.start_delay(now, len); }
+        self.start_delay(now, len);
     }
 }
 
@@ -248,10 +247,14 @@ impl Accelerator for Zip {
         if a.kind != Kind::Idle { self.bank = (a.addr >> 16) as u8; }
         self.watch(&a, now);
         let answered = std::mem::take(&mut self.answered);
-        // Off the clock: disabled, or following the system's slow speed
-        // (CPS follow, `!fast_mode`). The CPU runs on the motherboard's
-        // clock, so even a register the card answers is a stock cycle (#30).
-        if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) || now < self.slot_until {
+        // Off the clock: disabled, following the system's slow speed (CPS
+        // follow, `!fast_mode`), or in a delay ("board disabled": uncached,
+        // at bus speed [DOC, Whitesel; INF: the CPU runs on the
+        // motherboard's clock]; #32: the alternative, a delay that stops
+        // only cache reads, failed self-test 05 at 16 MHz). The CPU runs
+        // on the motherboard's clock, so even a register the card answers
+        // is a stock cycle (#30).
+        if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) || self.delaying(now) {
             return Spend::Transparent;
         }
         // [INF] Unlocked and on its clock, the Zip answers its own
@@ -259,17 +262,8 @@ impl Accelerator for Zip {
         // speed loop (ZIPGS.SYS16) reads 8.20 MHz for an 8 MHz card this
         // way, 5.41 with a 1 MHz cycle per access.
         if answered { return Spend::Card { until: self.clock.cycle(now) }; }
-        // [INF] A delay stops reads from the cache, not the card's clock
-        // (Whitesel: the Zip "ignore[s] that any data can be read from the
-        // cache"): reads go to the motherboard, internal cycles stay card
-        // cycles. Chosen over "every cycle at bus speed" by #26's test:
-        // with it, the XMAS demo's split part works with CPS follow and
-        // breaks without at the default DIPs (FAQ Q1), while self-test 05,
-        // the BenchMark and identity pins all still hold.
-        let delayed = self.delaying(now);
         match a.kind {
             Kind::Idle => Spend::Card { until: self.clock.cycle(now) },
-            Kind::Read | Kind::Vector if delayed => Spend::Motherboard { slow: a.slow },
             Kind::Read | Kind::Vector => match self.key(&a) {
                 Some(k) if self.hit(k) => Spend::Card { until: self.clock.cycle(now) },
                 Some(k) => { self.fill(k, false); Spend::Motherboard { slow: a.slow } }
@@ -313,7 +307,6 @@ impl Accelerator for Zip {
         let Target::Io(a @ 0xC058..=0xC05F) = *t else { return false };
         // [DOC] Any write to $C058-$C05F, locked or not, ends a delay.
         self.delay_until = 0;
-        self.slot_until = 0;
         let was_unlocked = self.unlocked;
         if a == 0xC05A { self.c05a_write(v); }
         if !was_unlocked { return false; }
@@ -340,7 +333,6 @@ impl Accelerator for Zip {
         self.unlocked = false;
         self.unlock_count = 0;
         self.delay_until = 0;
-        self.slot_until = 0;
     }
 
     fn describe(&self) -> String {
@@ -795,16 +787,15 @@ mod tests {
     }
 
     #[test]
-    fn zip_a_delay_stops_cache_reads_not_the_clock() {
-        // #26 hypothesis (c), Whitesel: a delay makes the Zip "ignore that
-        // any data can be read from the cache". Its clock runs on: an
-        // internal cycle stays a card cycle, a cached byte is read from
-        // the motherboard.
+    fn zip_a_delay_runs_every_cycle_at_bus_speed() {
+        // #32: (c) is refuted (self-test 05 fails at 16 MHz with it). A
+        // delay is "board disabled" in full: every cycle the motherboard's,
+        // an internal one too.
         let mut s = zip();
         s.read(0x00_0300);
         s.read(0x00_C070); // paddle delay, on by default
         let c = cost(&mut s, |s| s.idle(0));
-        assert!(c <= 2, "an internal cycle at card speed: {c}");
+        assert_eq!(c, crate::system::TICKS_FAST, "an internal cycle at FPI speed");
         let c = cost(&mut s, |s| { s.read(0x00_0300); });
         assert!(c >= crate::system::TICKS_FAST, "a cached byte from the motherboard: {c}");
     }

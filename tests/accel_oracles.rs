@@ -263,8 +263,9 @@ fn run_frames(m: &mut Machine, n: u32) {
 /// The demo's "The Split Demo" part ("...supposed to show some border
 /// effects..."): through its synchronized loader (~4 min at stock), the
 /// menu (a click), the part's entry (the mouse down to it, a click), its
-/// own load, a click; then the border every 5 s for 2 min.
-fn split_border(card: Option<Box<dyn Accelerator>>) -> Option<Vec<usize>> {
+/// own load, a click; then every 5 s for 2 min, (border pixels lit,
+/// picture pixels lit).
+fn split_border(card: Option<Box<dyn Accelerator>>) -> Option<Vec<(usize, usize)>> {
     let mut m = machine(XMAS, card)?;
     run(&mut m, 300);
     click(&mut m);
@@ -273,39 +274,57 @@ fn split_border(card: Option<Box<dyn Accelerator>>) -> Option<Vec<usize>> {
     click(&mut m);
     run(&mut m, 300);
     click(&mut m);
-    Some((0..24).map(|_| { run(&mut m, 5); border_lit(&m) }).collect())
+    Some((0..24).map(|_| { run(&mut m, 5); (border_lit(&m), picture_lit(&m)) }).collect())
 }
 
+/// Non-black pixels inside the 640x200 picture.
+fn picture_lit(m: &Machine) -> usize {
+    use honeycrisp::video::{ACTIVE_H, ACTIVE_W, BORDER_X, BORDER_Y, FB_W};
+    (BORDER_Y..BORDER_Y + ACTIVE_H).flat_map(|y| (BORDER_X..BORDER_X + ACTIVE_W).map(move |x| (x, y)))
+        .filter(|&(x, y)| m.sys.fb[y * FB_W + x] & 0xFF_FFFF != 0).count()
+}
+
+/// #32 (a): the counter delay off. At the default DIPs the demo's $C02E
+/// polling (~80,000 a second) keeps the Zip in a counter delay, so CPS
+/// follow makes no difference in our model.
 fn zip_dips(cps_follow: bool) -> Option<Box<dyn Accelerator>> {
-    let dips = honeycrisp::accel::zip::Dips { cps_follow, ..Default::default() };
+    let dips = honeycrisp::accel::zip::Dips { cps_follow, counter: false, ..Default::default() };
     Some(Box::new(Zip::new(ZipConfig { dips, ..ZipConfig::new(8_000_000, 8) })))
 }
 
 /// The raster bars run through the border: some frames light most of a
 /// border band (stock lights 9,800-11,300 pixels at the effect's peaks).
-fn bars_in_the_border(series: &[usize]) -> bool {
-    series.iter().filter(|&&n| n > 9_000).count() >= 3
+fn bars_in_the_border(series: &[(usize, usize)]) -> bool {
+    series.iter().filter(|&&(b, _)| b > 9_000).count() >= 3
 }
 
-// FAQ Q1: "border text demos (like the FTA XMAS demo) won't work"
-// without CPS follow. At the Zip's default DIPs (counter delay on), the
-// split part works on stock and with CPS follow; without it the demo goes
-// black from its menu on (no border, no picture). Today, every 5 s:
-//   stock      0 x8, 1344, 1344, 11200, 9792, 11264, 11264, 1344, ...
-//   CPS follow 0 x8, 1344, 11392, 11392, 10496, 11264, 11392, 2752, ...
-//   no CPS     0 x24
+/// The part is on screen (its logo, scroller and bars) through its first
+/// effect, 40-70 s in (samples 8-13): not a dark screen.
+fn the_part_runs(series: &[(usize, usize)]) -> bool {
+    series[8..14].iter().all(|&(_, p)| p > 20_000)
+}
+
+// FAQ Q1: "border text demos (like the FTA XMAS demo) won't work" without
+// CPS follow. Reproduced ONLY WITH THE COUNTER DELAY OFF (#32): at the
+// default DIPs the demo's $C02E polling keeps the Zip in a counter delay
+// (every cycle at bus speed), so CPS follow makes no difference in our
+// model; on the real card this is unresolved. With the counter delay off,
+// CPS follow on matches stock; off, the Split Demo runs but its bars stop
+// at the border's edge (4,200-4,900 border pixels at the effect's peaks,
+// stock 9,800-11,400), and from 70 s the whole screen goes black.
 
 #[test]
 fn xmas_border_effects_on_stock() {
     let Some(stock) = split_border(None) else { return };
     eprintln!("stock: {stock:?}");
-    assert!(bars_in_the_border(&stock), "the control: stock shows the effect");
+    assert!(the_part_runs(&stock) && bars_in_the_border(&stock), "the control");
 }
 
 #[test]
 fn xmas_border_effects_work_with_cps_follow() {
     let Some(cps) = split_border(zip_dips(true)) else { return };
     eprintln!("CPS follow: {cps:?}");
+    assert!(the_part_runs(&cps));
     assert!(bars_in_the_border(&cps));
 }
 
@@ -313,5 +332,6 @@ fn xmas_border_effects_work_with_cps_follow() {
 fn xmas_border_effects_break_without_cps_follow() {
     let Some(nocps) = split_border(zip_dips(false)) else { return };
     eprintln!("no CPS follow: {nocps:?}");
-    assert!(!bars_in_the_border(&nocps));
+    assert!(the_part_runs(&nocps), "the Split Demo itself runs");
+    assert!(!bars_in_the_border(&nocps), "but its border effects break");
 }

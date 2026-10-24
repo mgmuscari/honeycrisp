@@ -68,7 +68,7 @@ pub trait Accelerator {
     fn reset(&mut self, cold: bool) {}
     fn describe(&self) -> String;
 }
-pub enum Spend { Card { until: u64 }, Motherboard { slow: bool }, Transparent }
+pub enum Spend { Card { until: u64 }, Motherboard { slow: bool }, Transparent, Posted { slow: bool, until: u64 } }
 ```
 
 **What `System` holds:** `accel: Option<Box<dyn Accelerator>>`.
@@ -79,18 +79,26 @@ pub enum Spend { Card { until: u64 }, Motherboard { slow: bool }, Transparent }
   timing is unchanged.
 - **`Some`:** the card decides:
   - **`Card { until }`:** a cycle on the card's own clock, ending at
-    `until`. The motherboard bus isn't used and FPI refresh doesn't move.
-    The CPU has left the 1 MHz phase, so `synced` clears (the next Mega II
-    cycle pays its setup again). Lines still end: one function
-    (`catch_up_lines`) runs `end_line` for both kinds of cycle (#4).
+    `until`. The motherboard bus isn't used. **[INF]** The FPI keeps
+    refreshing on its own meanwhile: the next motherboard cycle after bus
+    idle time (`bus_start`) skips the refreshes that fell due in the gap
+    and pays the 1 MHz setup again (the CPU left the phase). Lines still
+    end: one function (`catch_up_lines`) runs `end_line` for every kind
+    of cycle (#4).
   - **`Motherboard { slow }`:** the CPU stalls for a real FPI cycle, which is
-    today's `charge(slow)`, then resyncs to its own clock.
+    today's `charge(slow)` (after any posted write drains), then resyncs to
+    its own clock: the floor of its next exact edge, which is never
+    before the motherboard cycle ends (pinned).
+  - **`Posted { slow, until }`:** a write the card posts (only with
+    `write_buffer` > 0; RAM targets only): see the cache below.
   - **`Transparent`:** the card is off the clock (disabled, or CPS follow
     with the FPI slow): exactly `charge(slow)` with no resync, so cycle
     counts are stock's. (A resync after every 1 MHz cycle would push each
     one past its Mega II boundary.)
-- **DMA** keeps its own `charge(true)` (it is the FPI's cycle, not the
-  CPU's) and only calls `dma_write` for the snoop (#6).
+- **DMA** is the FPI's cycle, not the CPU's: stock `charge(true)`; with a
+  card, the same cycle on the card's bus model (`motherboard(true)`: it
+  waits for a posted write and marks the bus busy, #18). Then
+  `dma_write(addr, &Target, val)` for the snoop (#6, #15).
 
 **Time on the card's clock.** Card clocks (osc ÷ 4) don't divide 14M, so
 the card keeps a rational remainder: each card cycle adds
@@ -177,8 +185,10 @@ constant gets a [DOC] or [INF] tag naming its source.
     primary source, and is tagged so; `ZipConfig` keeps the depth as a
     parameter.
 - **I/O and slot accesses** always go to the motherboard, except the
-  Zip's own registers while unlocked: **[INF]** answered inside the card
-  on its clock (#26). The Zip's utility (ZIPGS.SYS16) times its speed loop
+  Zip's own registers while unlocked **and the card is on the clock**:
+  **[INF]** answered inside the card on its clock. Off the clock
+  (disabled, CPS following a slow system, a delay) they're stock cycles
+  (#30). The Zip's utility (ZIPGS.SYS16) times its speed loop
   on them: on the card clock it reads 8.20 / 16.40 MHz for 8 / 16 MHz
   cards; with a 1 MHz cycle each it read 5.41 / 8.51.
 - **DMA writes** go through `dma_write` (snoop; with tags only, the line
@@ -189,18 +199,14 @@ constant gets a [DOC] or [INF] tag naming its source.
   bit 7 clear, or the motor-detect slowdown, i.e. today's `!fast_mode()`),
   the Zip is transparent and every cycle is today's `charge`.
 - **Delays** last 5 ms (slots 53 ms, the middle of the sheet's "52-54
-  ms"). **[INF] (#26 hypothesis (c)):** a delay stops reads *from the
-  cache* (Whitesel: "ignore that any data can be read from the cache");
-  reads go to the motherboard, but the card's clock runs on, so internal
-  cycles stay card cycles. U4 first had every cycle at bus speed, and that
-  made a delayed Zip identical to stock: the XMAS demo's border part then
-  couldn't tell CPS follow on from off at the default DIPs. With (c), CPS
-  off breaks it (FAQ Q1), and self-test 05, BenchMark and the identity
-  pins all still hold. **[INF] (d): slot delays are the exception**:
-  they run every cycle at bus speed (Transparent). Under (c) alone,
-  GS/OS's 3.5" writes through slot 6 ran their cycle-counted loops with
-  card-speed internal cycles and only worked by luck (a half-tick change
-  in the clock's rounding lost BenchMark's RESULT.DAT write). Triggers:
+  ms") of "board disabled": uncached, at bus speed (the cycles are
+  `Transparent`). A delay that stops only cache reads and keeps the
+  card's clock running (#26 hypothesis (c)) was tried and refuted (#32):
+  it made self-test 05 fail at 16 MHz with the counter delay on.
+  **FAQ Q1 (the XMAS demo needs CPS follow) is reproduced only with the
+  counter delay off. At the default DIPs, the demo's $C02E polling keeps
+  the Zip in a counter delay, so CPS makes no difference in our model. On
+  the real card this is unresolved.** Triggers:
   - paddle: `$C070` and `$C020` [DOC, register sheet];
   - counter: `$C02E`, `$C07E`;
   - speaker: `$C030`, enabled by `$C05C` bit 0;
@@ -313,7 +319,8 @@ fetch from the program bank).
      `$C05B` bit 3 tracks it.
 5. **U5, oracles from the real ROM** (`tests/accel_zip.rs`; needs
    `roms/rom01.bin`; skips, as `tests/self_test.rs` does, without it):
-   - the self-test halts at its first failure (#8), so: with the counter
+   - at 7/16K, 8/8K, 10/32K and 16/64K (#32), since the self-test
+     halts at its first failure (#8): with the counter
      delay off it halts on 05xxxxxx; with it on it gets past 05 and halts
      on 0B ("at times", manual p. 2) or 0C, never anything else and never
      System Good (Instruction Manual pp. 2, 4).
