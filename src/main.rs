@@ -103,7 +103,8 @@ F6 = with a session running: type into it (the agent reads it at its next look; 
      bring Pythia to an open pause, or send the agent a follow-up.
 F7 = ROM self-test, F8 = full screen, F9 = tube condition, F10 = monitor look.
 F11 = joystick mode: arrows move the stick, Open-Apple/Option are buttons 0/1.
-Control+Command = capture/release the mouse (raw relative movement).";
+Control+Command, pressed and released alone = capture/release the mouse (raw relative movement);
+     with another key (Control-Command-Escape = desk accessories) it goes to the IIgs instead.";
 
 struct Args {
     rom: Option<String>,
@@ -390,6 +391,40 @@ fn keypad_char(key: Key) -> Option<u8> {
     })
 }
 
+/// Control+Command alone toggles mouse capture, on the release: both
+/// pressed, no other key while either is held, then both let go (in either
+/// order). A chord with them (Control-Command-Escape for the desk
+/// accessories, Control-Command-Reset, ...) belongs to the guest and never
+/// toggles.
+#[derive(Default)]
+struct CaptureChord {
+    /// Both were down together since the last time neither was.
+    armed: bool,
+    /// Another key went down while one of the pair was held.
+    spoiled: bool,
+}
+
+impl CaptureChord {
+    /// One frame's look at the keys; true = toggle capture now. `other` is
+    /// any key down besides Control and Command (Caps Lock excepted: it
+    /// latches).
+    fn step(&mut self, focused: bool, ctrl: bool, cmd: bool, other: bool) -> bool {
+        if !focused {
+            // Key-ups are lost while unfocused: drop the chord.
+            *self = CaptureChord::default();
+            return false;
+        }
+        if ctrl || cmd {
+            self.armed |= ctrl && cmd;
+            self.spoiled |= other;
+            return false;
+        }
+        let toggle = self.armed && !self.spoiled;
+        *self = CaptureChord::default();
+        toggle
+    }
+}
+
 /// Whether the window has focus, from minifb's `is_active()`. On macOS,
 /// minifb 0.29 inverts it (`mfb_is_active(..) == 0`), so a focused window
 /// reads as inactive and every modifier was dropped.
@@ -649,7 +684,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
     let mut want_fullscreen = args.fullscreen;
     let mut self_test = SelfTest::new(args.self_test);
     let mut capture = capture::Capture::default();
-    let mut chord_was_down = false;
+    let mut capture_chord = CaptureChord::default();
     let mut title = String::new();
     // Agent demo: boot ROM 01 to Applesoft, plug in the Http-backed card,
     // grant input (code-equivalent), and let the agent pursue the goal.
@@ -764,13 +799,12 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         use honeycrisp::adb::modkey::*;
         m.sys.adb.modifiers = (shift as u8) * SHIFT | (ctrl as u8) * CONTROL | (caps as u8) * CAPS
             | (cmd as u8) * COMMAND | (opt as u8) * OPTION | (keypad as u8) * KEYPAD;
-        // Control+Command (no letter, so nothing reaches the guest)
-        // toggles mouse capture.
-        let chord = ctrl && cmd;
-        if chord && !chord_was_down && !capture.toggle() {
+        // Control+Command pressed and released alone toggles mouse capture.
+        let other = window.get_keys().iter().any(|k| !matches!(k,
+            Key::LeftCtrl | Key::RightCtrl | Key::LeftSuper | Key::RightSuper | Key::CapsLock));
+        if capture_chord.step(focused, ctrl, cmd, other) && !capture.toggle() {
             eprintln!("mouse capture is only available on macOS");
         }
-        chord_was_down = chord;
         self_test.tick(m);
         let arrows = [Key::Left, Key::Right, Key::Up, Key::Down];
         // Emulator keys act once per press, never on key repeat: a lost
@@ -968,7 +1002,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         };
         let new_title = format!("Honeycrisp{agent}{}{}",
             if joystick { "  [joystick: arrows, F11 off]" } else { "" },
-            if capture.active() { "  [mouse captured: Ctrl+Cmd releases]" } else { "" });
+            if capture.active() { "  [mouse captured: Ctrl+Cmd alone releases]" } else { "" });
         if new_title != title {
             window.set_title(&new_title);
             title = new_title;
@@ -1337,6 +1371,38 @@ mod tests {
         assert_eq!(log_dir(None, Some("  ")), None, "an empty setting is no log");
         let home = std::env::var("HOME").unwrap();
         assert_eq!(log_dir(Some("~/runs"), None), Some(std::path::Path::new(&home).join("runs")));
+    }
+
+    #[test]
+    fn mouse_capture_toggles_on_a_bare_control_command_release() {
+        // (control, command, another key down) per frame; true = toggle.
+        let run = |frames: &[(bool, bool, bool)]| {
+            let mut c = CaptureChord::default();
+            frames.iter().map(|&(ctrl, cmd, other)| c.step(true, ctrl, cmd, other)).collect::<Vec<_>>()
+        };
+        let toggles = |frames: &[(bool, bool, bool)]| run(frames).iter().filter(|&&t| t).count();
+        let (n, b) = (false, true);
+        // The bare chord: toggles once, on the release, not the press.
+        assert_eq!(run(&[(b, n, n), (b, b, n), (b, b, n), (n, n, n)]), [false, false, false, true]);
+        // Either release order.
+        assert_eq!(toggles(&[(b, b, n), (n, b, n), (n, n, n)]), 1, "Control first");
+        assert_eq!(toggles(&[(b, b, n), (b, n, n), (n, n, n)]), 1, "Command first");
+        // Twice is two toggles.
+        assert_eq!(toggles(&[(b, b, n), (n, n, n), (b, b, n), (n, n, n)]), 2);
+        // Chords never toggle: Escape (the CDA menu), Reset (F12), any key,
+        // even one pressed while only one of the pair is still held.
+        assert_eq!(toggles(&[(b, b, n), (b, b, b), (b, b, n), (n, n, n)]), 0, "Control-Command-Escape");
+        assert_eq!(toggles(&[(b, b, b), (n, n, n)]), 0, "key with the chord from the start");
+        assert_eq!(toggles(&[(b, b, n), (b, n, n), (b, n, b), (n, n, n)]), 0, "key during the release");
+        // ...and a spoiled chord doesn't leak into the next one.
+        assert_eq!(toggles(&[(b, b, b), (n, n, n), (b, b, n), (n, n, n)]), 1);
+        // Only one of the pair, with or without keys: never.
+        assert_eq!(toggles(&[(b, n, n), (n, n, n), (n, b, n), (n, n, n), (b, n, b), (n, n, n)]), 0);
+        // Losing focus while held (Cmd-Tab away) drops the chord: no toggle.
+        let mut c = CaptureChord::default();
+        assert!(!c.step(true, b, b, n));
+        assert!(!c.step(false, n, n, n), "unfocused: modifiers read as up");
+        assert!(!c.step(true, n, n, n));
     }
 
     #[test]
