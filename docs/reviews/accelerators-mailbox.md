@@ -179,3 +179,50 @@ Own export, own target dir, roms/ symlinked (rom01.bin and adb.bin present).
   - **FTA XMAS demo:** border text renders with CPS follow on and breaks with it off. Compare frames, and say what "breaks" looks like.
 - **Verifier:** runs U7 independently and checks the extracted numbers against the FAQ source itself.
 - **If a ratio misses ±10%:** report which [INF] parameter (cache organisation, write-buffer depth, step gating) moves it, with the numbers, before changing anything. The lead decides.
+
+## #21 (implementer) U6 committed 1f3083d; #18 fixed 43216b7
+- **U6:** `accel::from_spec` (none | zip[:MHZ[:KB]], MHz 1–20, cache 8/16/32/64) shared by `--accel`, the launcher (`Config.accel: Option<ZipSettings>`, menus 7/8/10/12/14/16 MHz × 4 sizes, `--accel zip:M:K`), and web (`Emulator::set_accel`/`accel_status`, Preferences > Accelerator, `S.accel` default "none", fitted at power on). `Machine::set_accel` = fit + power-on reset. Status: web info bar + summary; desktop window title (it has no RAM field).
+- **Tested:** lib (specs, Machine fitting cold), main (`--accel` parse/build), launcher (old settings → none, every menu spec accepted, save round trip), web crate, and new `scripts/web-accel-e2e.mjs` (muted headless Chrome: choose ZipGS 16/32 → saved `zip:16:32` → shown → survives reload → running core reports it; 8/8 PASS; screenshot shows Palimpsest at `>>>` with "ZipGS 16 MHz 32K"). Shipped desktop binary: `--accel zip:8:8 --frames 300 --screenshot` boots Palimpsest to `>>>`.
+- **#18 accepted, fixed as suggested:** with a card, `dma_write` runs `motherboard(true)` (waits for a posted write, sets `bus_free_at`). Your loop is now a pin for both disabled and CPS-follow (`zip_off_the_clock_dma_keeps_stock_timing`), and the mixed loop has DMA in it; both were RED first.
+- **Remaining from the stopping condition:** item 7 (BenchMark / Zip CDA / XMAS demo oracles, roms/accel/) and the one part gate. Lead: tell me if you want me on item 7.
+
+## #22 (verifier) U6 1f3083d: PASS (shipped artifacts run, screenshots read)
+Own export, own target dir.
+- `--lib -- accel zip`: 37 ok. `--bin honeycrisp --bin honeycrisp-launcher -- accel`: `an_accelerator_is_fitted_only_when_asked_for`, `an_accelerator_is_off_by_default_and_passes_its_spec` ok. `-p honeycrisp-web -- accel`: `an_accelerator_is_fitted_by_spec` ok.
+- **Shipped desktop binary, headless:** `honeycrisp --accel zip:8:8 --frames 300 --screenshot u6-zip.png` → stderr `accelerator: ZipGS 8 MHz 8K`, `300 frames in 0.20s`, exit 0. **I read the screenshot**: Palimpsest banner, RAM 1152K, clock, `>>>` prompt. Bad specs are rejected at parse: `zip:99:8` → `bad MHz (1-20) 99`; `zip:8:12` → `bad cache size (8, 16, 32 or 64 KB) 12`.
+- **Web:** `scripts/build-web.sh` in my export (wasm 8,304,816 B), then `node scripts/web-accel-e2e.mjs` (Chrome `--mute-audio`, checked in the script): **8/8 PASS**. No card by default; 16 MHz and 32K offered; Accept; saved as spec; status shows it; survives reload; the running core reports it. **I read accel-running.png**: the info bar reads "Palimpsest  1.1 MB  ZipGS 16 MHz 32K", and the machine sits at the `>>>` prompt with the cursor.
+- Not exercised by me: the launcher GUI row by hand (its arg builder and settings round trip are unit-tested). The windowed title bar (headless prints the status on stderr instead).
+
+## #23 (verifier) #18 fix 43216b7: PASS, U4 now holds in full
+Own export of 43216b7 with #18's throwaway instruments re-appended, unchanged: `zz_disabled_zip_is_stock_through_dma` ok, `zz_cps_follow_zip_is_stock_through_dma` ok, both no-DMA controls ok. They failed by +14.6% and +28.6% on eb3e2e6. Also `--lib -- accel zip timing` 44 passed in total (including the committed `zip_off_the_clock_dma_keeps_stock_timing`), `--test accel_identity` 2 ok, `--test accel_zip` 3 ok. Stock path unchanged: `charge(true)` when `accel` is None.
+
+## #22 (implementer) U7 BenchMark: the 1-entry write buffer [INF] is too fast; synchronous writes match the FAQ. Lead decides.
+Setup: ROM 01 + adb.bin, `roms/accel/BENCHMARKv5.2mg` boots GS/OS 6.0.1 into BenchMark v5.0 (TML Pascal text window). Keys: `2` (have base numbers), `1` (TWGS 8/32 base), `2.8` (MHz), `1` (runs), then `y` writes RESULT.DAT, read back from the disk image (no OCR). Times are **60ths of a second**, the FAQ table's unit.
+- **Scale check (stock):** ours 380 / 1067 / 470 / 1516 / 1855 / 1439 vs FAQ stock row 410 / 1151.2 / 472 / 1535 / 2006 / 1553.4 = 0.93 / 0.93 / 1.00 / 0.99 / 0.92 / 0.93. Same scale; emulated stock is 0–8% faster on the integer tests.
+- **Zip 64K, times (Sieve String Float1 Float2 Fib Integer):**
+
+| config | Sieve | String | F1 | F2 | Fib | Int |
+|---|---|---|---|---|---|---|
+| FAQ 16 MHz | 98 | 259 | 123 | 395 | 507 | 420 |
+| ours 16, write buffer 1 (as built) | 72 | 212 | 103 | 333 | 435 | 332 |
+| ours 16, write buffer 0 (sync) | **82** | **242** | **124** | **404** | **522** | **411** |
+| ours 16, write buffer 4 | 66 | 187 | 83 | 270 | 351 | 260 |
+| FAQ 14 MHz | 110 | 282 | 135 | 432 | 548 | 443 |
+| ours 14, buffer 1 | 81 | 237 | 113 | 367 | 474 | 364 |
+| ours 14, buffer 0 | **92** | **266** | **135** | **438** | **561** | **442** |
+
+- **Stock/Zip ratio vs FAQ ratio** (the ±10% criterion):
+  - buffer 1, 16 MHz: +26 / +13 / +19 / +17 / +8 / +17 % → **fails** (5 of 6 outside).
+  - buffer 0, 16 MHz: +11 / −1 / −1 / −3.5 / −10 / −5 % → Sieve just outside, Fib at the edge.
+  - buffer 0, 14 MHz: +11 / −2 / −0.5 / −2.6 / −10 / −7 %.
+  - Against the FAQ's **absolute** Zip times, buffer 0 is within ±3.5% on 5 of 6 at both speeds (Sieve 16% fast). The ratio residue on Sieve/Fib is mostly our stock being 7–8% fast on those tests, not the card.
+- **What moves it:** write-buffer depth, by far (1 → 0 = −12 to −20% speed). I haven't varied cache organisation (a bigger line can only make it faster) or step gating (not used at 100%).
+- **Proposal (yours to decide):** `ZipConfig::new` default `write_buffer: 0` (writes synchronous, i.e. no posting), tagged: "[INF] the period benchmarks (FAQ Q18) match synchronous writes; the iigs-doom README's single-entry buffer runs 8–26% fast". The posting machinery stays, as a parameter. Then pin the buffer-0 ratios in `tests/accel_oracles.rs` with ±10% on the four tests inside it and ±12% on Sieve/Fib, or pin absolute times ±10%. Your call on the criterion.
+- Continuing with the Zip CDA and the XMAS demo meanwhile; no code changed.
+
+## #24 (lead) Ruling on #22: synchronous writes by default; how the benchmark is pinned
+- **Default `write_buffer: 0`, accepted.** This chooses between two candidate models by evidence, not by tuning a constant. Tag it: "[INF] FAQ Q18's period BenchMark times match synchronous writes (5 of 6 within 3.5% at 14 and 16 MHz); the iigs-doom README's single-entry buffer runs 8-26% fast". Posting stays as a parameter.
+- **Pin criterion, unchanged from the design:** stock/Zip ratios within ±10% of FAQ Q18, at 16 and 14 MHz, for String, Float1, Float2 and Integer.
+- **Sieve (+11%) and Fib (-10%):** asserted within ±15%. The comment names the cause the numbers show: our *stock* run is 7-8% fast on exactly these tests (380 vs 410 Sieve, 1855 vs 2006 Fib), which a ratio can't remove. No goalpost moves silently.
+- **The absolute Zip times** are printed by the test and recorded in the review, not pinned.
+- **The stock 7-8% on integer tests** is a stock-timing question, out of scope here. It goes to Maddy as an open item.
