@@ -251,15 +251,22 @@ impl Accelerator for Zip {
         // loop (ZIPGS.SYS16) reads 8.20 MHz for an 8 MHz card this way,
         // 5.41 with a 1 MHz cycle per access (mailbox #26).
         if std::mem::take(&mut self.answered) { return Spend::Card { until: self.clock.cycle(now) }; }
-        // Off the clock: disabled, following the system's slow speed
-        // (CPS follow, `!fast_mode`), or in a delay ("board disabled":
-        // uncached, at bus speed [DOC, Whitesel; INF: the CPU runs on
-        // the motherboard's clock]).
-        if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) || self.delaying(now) {
+        // Off the clock: disabled, or following the system's slow speed
+        // (CPS follow, `!fast_mode`).
+        if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) {
             return Spend::Transparent;
         }
+        // [INF] A delay stops reads from the cache, not the card's clock
+        // (Whitesel: the Zip "ignore[s] that any data can be read from the
+        // cache"): reads go to the motherboard, internal cycles stay card
+        // cycles. Chosen over "every cycle at bus speed" by #26's test:
+        // with it, the XMAS demo's split part works with CPS follow and
+        // breaks without at the default DIPs (FAQ Q1), while self-test 05,
+        // the BenchMark and identity pins all still hold.
+        let delayed = self.delaying(now);
         match a.kind {
             Kind::Idle => Spend::Card { until: self.clock.cycle(now) },
+            Kind::Read | Kind::Vector if delayed => Spend::Motherboard { slow: a.slow },
             Kind::Read | Kind::Vector => match self.key(&a) {
                 Some(k) if self.hit(k) => Spend::Card { until: self.clock.cycle(now) },
                 Some(k) => { self.fill(k, false); Spend::Motherboard { slow: a.slow } }
@@ -729,6 +736,21 @@ mod tests {
         unlock(&mut s);
         s.write(0x00_C059, 0x7B); // + external delay
         delays(s, |s| { s.read_vector(0x00_FFFE); }, MS5, "IRQ");
+    }
+
+    #[test]
+    fn zip_a_delay_stops_cache_reads_not_the_clock() {
+        // #26 hypothesis (c), Whitesel: a delay makes the Zip "ignore that
+        // any data can be read from the cache". Its clock runs on: an
+        // internal cycle stays a card cycle, a cached byte is read from
+        // the motherboard.
+        let mut s = zip();
+        s.read(0x00_0300);
+        s.read(0x00_C070); // paddle delay, on by default
+        let c = cost(&mut s, |s| s.idle(0));
+        assert!(c <= 2, "an internal cycle at card speed: {c}");
+        let c = cost(&mut s, |s| { s.read(0x00_0300); });
+        assert!(c >= crate::system::TICKS_FAST, "a cached byte from the motherboard: {c}");
     }
 
     #[test]

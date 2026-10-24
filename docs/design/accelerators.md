@@ -189,8 +189,14 @@ constant gets a [DOC] or [INF] tag naming its source.
   bit 7 clear, or the motor-detect slowdown, i.e. today's `!fast_mode()`),
   the Zip is transparent and every cycle is today's `charge`.
 - **Delays** last 5 ms (slots 53 ms, the middle of the sheet's "52-54
-  ms") of "board disabled": uncached, at bus speed (the cycles are
-  `Transparent`). Triggers:
+  ms"). **[INF] (#26 hypothesis (c)):** a delay stops reads *from the
+  cache* (Whitesel: "ignore that any data can be read from the cache");
+  reads go to the motherboard, but the card's clock runs on, so internal
+  cycles stay card cycles. U4 first had every cycle at bus speed, and that
+  made a delayed Zip identical to stock: the XMAS demo's border part then
+  couldn't tell CPS follow on from off at the default DIPs. With (c), CPS
+  off breaks it (FAQ Q1), and self-test 05, BenchMark and the identity
+  pins all still hold. Triggers:
   - paddle: `$C070` and `$C020` [DOC, register sheet];
   - counter: `$C02E`, `$C07E`;
   - speaker: `$C030`, enabled by `$C05C` bit 0;
