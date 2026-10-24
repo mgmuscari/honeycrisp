@@ -1826,7 +1826,7 @@ mod tests {
         // arm value was $00, so "revoke with zero" armed instead, once a boot
         // in 256. Seed $2C9 gave that challenge; c6's sequence on it:
         let mut s = System::new(vec![0xEA; 0x2_0000], 2);
-        s.insert_card(4, Box::new(Pythia::new(4).with_seed(0x2C9).with_dma_switch(true)));
+        s.insert_card(4, Box::new(Pythia::new(4).with_seed(0x2C9).with_dma_switch(true))).unwrap();
         s.write(0x00_C02D, 0x10);
         let card = s.slots[4].as_mut().unwrap();
         card.set_dma_switch(false);
@@ -1850,7 +1850,7 @@ mod tests {
     fn sys() -> System {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::new(4)));
+        s.insert_card(4, Box::new(Pythia::new(4))).unwrap();
         s.write(0x00_C02D, 0x10);
         s
     }
@@ -2015,7 +2015,7 @@ mod tests {
         s.reset();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let rec = Recorder { out: [Event::Propose(Action::KeyInject(b'A'))].into(), seen: seen.clone() };
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec)))).unwrap();
         s.slots[4].as_mut().unwrap().tick(0); // no CAP_INPUT granted
         let got = seen.lock().unwrap().clone();
         assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
@@ -2027,7 +2027,7 @@ mod tests {
         s.reset();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let rec = Recorder { out: [Event::Propose(Action::ReadMem { addr: 0x67, len: 4 })].into(), seen: seen.clone() };
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec)))).unwrap();
         s.write(0x00_C02D, 0x10);
         s.slots[4].as_mut().unwrap().tick(0);
         assert_eq!(page1(&mut s)[2], op::PROPOSE);
@@ -2043,7 +2043,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)))).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
@@ -2076,7 +2076,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"print(1)".to_vec() })]);
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)))).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
@@ -2116,7 +2116,7 @@ mod tests {
         let echo = Echo::scripted([Event::Propose(Action::Eval { frame: GLOBALS, source: src.clone() })]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
-        s.insert_card(4, Box::new(card));
+        s.insert_card(4, Box::new(card)).unwrap();
         s.write(0x00_C02D, 0x10);
         s.slots[4].as_mut().unwrap().tick(0);
         // posted, and no RESULT yet: already in the log, with its hash
@@ -2144,7 +2144,7 @@ mod tests {
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
             s.reset();
             let echo = Echo::scripted([Event::Propose(Action::Exec { frame: GLOBALS, source: b"while True: poke(0xC010, 0)".to_vec() })]);
-            s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+            s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)))).unwrap();
             s.write(0x00_C02D, 0x10);
             s.slots[4].as_mut().unwrap().tick(0);
             assert_eq!(page1(&mut s)[2], op::PROPOSE);
@@ -2183,7 +2183,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let echo = Echo::scripted([Event::Error(backend::CANCELLED.to_vec()), Event::Error(b"oops".to_vec())]);
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)))).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
@@ -2204,7 +2204,7 @@ mod tests {
             Event::Propose(Action::Eval { frame: GLOBALS, source: b"1".to_vec() }), Event::Propose(Action::State)]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
-        s.insert_card(4, Box::new(card));
+        s.insert_card(4, Box::new(card)).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C9, KILL_KEY);
         s.slots[4].as_mut().unwrap().tick(0);
@@ -2281,7 +2281,7 @@ mod tests {
         ]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
-        s.insert_card(4, Box::new(card));
+        s.insert_card(4, Box::new(card)).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         // DECLARE $0300-$030F protected, before any proposal: accepted.
@@ -2371,7 +2371,7 @@ mod tests {
         let spy = CtxSpy { out: events.into(), ctx: ctx.clone() };
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(spy))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(spy)))).unwrap();
         s.write(0x00_C02D, 0x10);
         (s, ctx)
     }
@@ -2486,7 +2486,7 @@ mod tests {
         let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
-        s.insert_card(4, Box::new(card));
+        s.insert_card(4, Box::new(card)).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         // Before any proposal the trust window is open: KEEP is honoured.
@@ -2515,7 +2515,7 @@ mod tests {
         ]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
-        s.insert_card(4, Box::new(card));
+        s.insert_card(4, Box::new(card)).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         // Grant works before any proposal.
@@ -2536,7 +2536,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         // Constructed with the switch already on: not an arm.
-        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true))).unwrap();
         s.write(0x00_C02D, 0x10);
         assert_eq!(grant(&mut s), CAP_DMA);
         assert_eq!(s.read(0x00_C0C0) & status::DMA_LIVE, 0, "on across /RST is not armed");
@@ -2557,7 +2557,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let echo = Echo::scripted([Event::Propose(Action::SoftSwitch { addr: 0xC051, write: None })]);
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true)));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true))).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
@@ -2577,7 +2577,7 @@ mod tests {
     fn control_soft_reset_revokes_grants_and_leaves_irq_disabled() {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+        s.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true))).unwrap();
         s.write(0x00_C02D, 0x10);
         assert_eq!(grant(&mut s), CAP_DMA);
         s.write(0x00_C0C1, control::IRQ_ENABLE | control::SOFT_RESET);
@@ -2591,7 +2591,7 @@ mod tests {
         // OS randomness unless a seed is given: two cards, 4 boots each.
         let seq = || {
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
-            s.insert_card(4, Box::new(Pythia::new(4)));
+            s.insert_card(4, Box::new(Pythia::new(4))).unwrap();
             s.write(0x00_C02D, 0x10);
             (0..4).map(|_| { let c = s.read(0x00_C0C7); s.reset(); c }).collect::<Vec<_>>()
         };
@@ -2602,7 +2602,7 @@ mod tests {
     fn challenge_sequence_is_reproducible_from_the_seed() {
         let seq = |seed| {
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
-            s.insert_card(4, Box::new(Pythia::new(4).with_seed(seed)));
+            s.insert_card(4, Box::new(Pythia::new(4).with_seed(seed))).unwrap();
             s.write(0x00_C02D, 0x10);
             let mut v = vec![];
             for _ in 0..4 { v.push(s.read(0x00_C0C7)); s.reset(); }
@@ -2637,7 +2637,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let echo = Echo::scripted([Event::Error(b"no JSON action".to_vec())]);
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(echo)))).unwrap();
         s.write(0x00_C02D, 0x10);
         s.write(0x00_C0C4, 0xFF);
         s.slots[4].as_mut().unwrap().tick(0);
@@ -2714,7 +2714,7 @@ mod tests {
         let echo = Echo::scripted([Event::Propose(Action::Frames), Event::Propose(steer.clone()), Event::Propose(catch.clone())]);
         let card = Pythia::with_backend(4, Box::new(echo));
         let audit = card.audit();
-        s.insert_card(4, Box::new(card));
+        s.insert_card(4, Box::new(card)).unwrap();
         s.write(0x00_C02D, 0x10);
         s.slots[4].as_mut().unwrap().tick(0);
         assert!(pythia(&s).code_posted(), "FRAMES is a full-control kind: a KILL resets");
@@ -2748,7 +2748,7 @@ mod tests {
         let heard = Arc::new(Mutex::new(vec![]));
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(heard.clone())))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(heard.clone()))))).unwrap();
         s.write(0x00_C02D, 0x10);
         assert_eq!(pythia(&s).pause(), None);
         let p = Pause { trigger: trigger::UNCAUGHT, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
@@ -2802,12 +2802,12 @@ mod tests {
     fn the_debugger_switch_is_the_hosts_and_reads_zero_when_off_or_killed() {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::new(4)));
+        s.insert_card(4, Box::new(Pythia::new(4))).unwrap();
         s.write(0x00_C02D, 0x10);
         assert_eq!(s.read(0x00_C0CB), 0, "off by default");
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::new(4).with_debugger(true)));
+        s.insert_card(4, Box::new(Pythia::new(4).with_debugger(true))).unwrap();
         s.write(0x00_C02D, 0x10);
         assert_eq!(s.read(0x00_C0CB), 1);
         s.write(0x00_C0CB, 0);
@@ -2833,7 +2833,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(vec![]));
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(seen.clone())))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(seen.clone()))))).unwrap();
         s.write(0x00_C02D, 0x10);
         let p = Pause { trigger: trigger::AGENT, frames: 2, line: 3, class: b"ZeroDivisionError".to_vec(),
             message: b"division by zero".to_vec(), function: b"f".to_vec() };
@@ -2897,7 +2897,7 @@ mod tests {
             let events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
             let mut s = System::new(vec![0xEE; 0x2_0000], 2);
             s.reset();
-            s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Later(events.clone())))));
+            s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Later(events.clone()))))).unwrap();
             s.write(0x00_C02D, 0x10);
             request(&mut s, start, &[], crc16(&[]));
             assert_eq!(s.read(0x00_C0C0) & status::BUSY, status::BUSY, "a session runs");
@@ -2922,7 +2922,7 @@ mod tests {
         let heard = Arc::new(Mutex::new(vec![]));
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(heard.clone())))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ear(heard.clone()))))).unwrap();
         s.write(0x00_C02D, 0x10);
         request(&mut s, op::AGENT, &[], crc16(&[]));
         heard.lock().unwrap().clear();
@@ -2948,7 +2948,7 @@ mod tests {
         s.reset();
         let card = Pythia::with_backend(4, Box::new(Ear(heard.clone())));
         let audit = card.audit();
-        s.insert_card(4, Box::new(card));
+        s.insert_card(4, Box::new(card)).unwrap();
         s.write(0x00_C02D, 0x10);
         request(&mut s, op::AGENT, &[], crc16(&[]));
         heard.lock().unwrap().clear();
@@ -2986,7 +2986,7 @@ mod tests {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
         let one = One(Some(Event::Propose(Action::Exec { frame: GLOBALS, source: b"poke(0xC0C1, 64)".to_vec() })));
-        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(one))));
+        s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(one)))).unwrap();
         s.write(0x00_C02D, 0x10);
         request(&mut s, op::AGENT, &[], crc16(&[]));
         s.slots[4].as_mut().unwrap().tick(0);

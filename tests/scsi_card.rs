@@ -35,7 +35,7 @@ fn machine(rom: &str, disks: Vec<Vec<u8>>) -> Option<Machine> {
         card.attach(id as u8, d).unwrap();
     }
     let mut m = Machine::new(normalize_rom(f[0].clone()), 18);
-    m.sys.insert_card(DEFAULT_SLOT, Box::new(card));
+    m.sys.insert_card(DEFAULT_SLOT, Box::new(card)).unwrap();
     Some(m)
 }
 
@@ -394,7 +394,7 @@ fn with_utility(disk: &str, rom: Option<Vec<u8>>, blocks: usize) -> Option<Machi
     let mut card = ScsiCard::new(rom.unwrap_or_else(|| f[1].clone())).unwrap();
     card.attach(0, vec![0; blocks * 512]).unwrap();
     let mut m = Machine::new(normalize_rom(f[2].clone()), 18);
-    m.sys.insert_card(DEFAULT_SLOT, Box::new(card));
+    m.sys.insert_card(DEFAULT_SLOT, Box::new(card)).unwrap();
     m.insert_disk(0, &f[0], disk).unwrap();
     for _ in 0..1500 { m.run_frame(); }
     Some(m)
@@ -649,4 +649,38 @@ fn the_roms_pdma_loop_runs_at_the_derived_rate() {
               512.0 * median as f64 * 1000.0 / honeycrisp::timing::TICKS_PER_SECOND as f64, frames);
     let _ = f0;
     assert!((median as f64 - 158.0).abs() <= 0.15 * 158.0, "median {median}");
+}
+
+// ---- U7: the front ends ----
+
+/// The CLI end to end: the real binary, headless, ProDOS 8 from `--hd
+/// FILE.hdv`; BASIC saves a file; `--writeback` puts the disk back in its
+/// file as the same .hdv, now holding the file. Without --writeback the
+/// file is untouched.
+#[test]
+fn the_cli_boots_a_hard_disk_and_writes_it_back_as_an_hdv() {
+    let Some(sys) = read(&[SYSTEM, "roms/rom01.bin", CARD_ROM]) else { return };
+    let hdv = p8_disk(&sys[0]);
+    let dir = std::env::temp_dir().join(format!("honeycrisp-scsi-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |path: &std::path::Path, writeback: bool| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_honeycrisp"));
+        c.args(["--rom", "roms/rom01.bin", "--hd"]).arg(path)
+            .args(["--frames", "2400", "--type-delay", "1200", "--type", "NEW\\n10 PRINT 1\\nSAVE /SYSTEM.DISK/CLITEST\\n"]);
+        if writeback { c.arg("--writeback"); }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let path = dir.join("p8.hdv");
+    std::fs::write(&path, &hdv).unwrap();
+    run(&path, false);
+    assert!(std::fs::read(&path).unwrap() == hdv, "no --writeback: the file is untouched");
+    let log = run(&path, true);
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(log.contains("saved"), "{log}");
+    assert_eq!(after.len(), hdv.len(), "an .hdv in is an .hdv out");
+    let v = honeycrisp::prodos::Volume::new(&after);
+    assert!(v.entries(2).iter().any(|e| e.name == "CLITEST"), "{log}");
 }

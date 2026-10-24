@@ -11,7 +11,7 @@ fn main() {
     let mut m = Machine::new(normalize_rom(std::fs::read("roms/rom01.bin").unwrap()), 18);
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new("http://localhost:1234/v1", "qwen3.6-35b-a3b-ud-mlx").with_vision().with_applesoft_listing().with_max_tokens(4000).with_max_steps(60);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, goal.as_bytes());

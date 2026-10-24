@@ -1071,7 +1071,7 @@ mod tests {
             events.push(Event::Propose(Action::KeyInject(*k)));
         }
         boot_rom01_to_applesoft(&mut m); // card absent during boot
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events))))).unwrap();
         assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"compute 2+2");
@@ -1100,7 +1100,7 @@ mod tests {
         let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.6-35b-a3b-ud-mlx".into());
         let mt = std::env::var("PYTHIA_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16000);
         let backend = Http::new(&url, &model).with_vision().with_applesoft_listing().with_max_tokens(mt).with_max_steps(40);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend)))).unwrap();
         grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT,
@@ -1130,7 +1130,7 @@ mod tests {
         let prog = b"10 PRINT \"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\r20 PRINT \"THE QUICK BROWN FOX JUMPS OVER\"\rLIST\r";
         let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events))))).unwrap();
         grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type fast");
@@ -1156,7 +1156,7 @@ mod tests {
         let mut m = rom01()?;
         let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events))))).unwrap();
         grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"scripted");
@@ -1279,7 +1279,7 @@ mod tests {
         boot_rom01_to_applesoft(&mut m);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let out = [Event::Propose(Action::ReadMem { addr: 0x67, len: 4 })].into();
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone())))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone()))))).unwrap();
         m.sys.write(0xC02D, m.sys.mem.slotromsel | 0x10);
         for _ in 0..10 {
             m.run_frame();
@@ -1381,7 +1381,7 @@ mod tests {
         release_input(&mut m);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let out = [Event::Propose(Action::KeyInject(b'X'))].into();
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone())))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(out, seen.clone()))))).unwrap();
         grant_input(&mut m, 4).unwrap();
         use_hardware_keyboard(&mut m);
         for _ in 0..(KEY_HOLD + 60) {
@@ -1432,7 +1432,7 @@ mod tests {
         let keys: Vec<u8> = line.iter().copied().cycle().take(310).collect();
         let events: Vec<Event> = keys.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events))))).unwrap();
         grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type a lot");
@@ -1462,7 +1462,7 @@ mod tests {
         let prog = b"10 FOR I = 1 TO 3\r20 PRINT \"LINE \";I\r30 NEXT I\r40 PRINT \"THE END OF A RATHER LONG LINE OF TEXT\"\r50 REM PADDING PADDING PADDING PADDING\rLIST\r";
         let events: Vec<Event> = prog.iter().map(|k| Event::Propose(Action::KeyInject(*k))).collect();
         boot_rom01_to_applesoft(&mut m);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events))))).unwrap();
         grant_input(&mut m, 4).unwrap();
         declare_driver_memory(&mut m, 4);
         request(&mut m, 4, op::PROMPT, b"type a program");
@@ -1565,7 +1565,7 @@ mod tests {
         m.sys.video.newvideo |= 0x80;
         m.sys.mem.slow[0x1_9D00..0x1_9D00 + 200].fill(0x80); // every line 640 mode
         let got = Arc::new(Mutex::new(Vec::new()));
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(events.into(), got.clone())))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(events.into(), got.clone()))))).unwrap();
         assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
         (m, got)
     }
@@ -1762,7 +1762,7 @@ mod tests {
             fn reset(&mut self) {}
         }
         let (mut m, _) = mouse_machine(vec![]);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ends(None)))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Ends(None))))).unwrap();
         use_hardware_keyboard(&mut m);
         m.agent_keys.as_mut().unwrap().push_back((1, b'X'));
         m.agent_mouse.push_back((2, 100, 100, true));
@@ -1955,7 +1955,7 @@ mod tests {
         rom[0x1_FFFD] = 0xE0;
         let mut m = Machine::new(rom, 2);
         let got = Arc::new(Mutex::new(Vec::new()));
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(got.clone()))).with_debugger(true)));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Recorder(got.clone()))).with_debugger(true))).unwrap();
         (m, got)
     }
 

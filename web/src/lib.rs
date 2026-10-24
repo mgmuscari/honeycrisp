@@ -485,7 +485,7 @@ impl Emulator {
     /// guest finds a card at boot, not later (mailbox #6).
     pub fn insert_pythia(&mut self) {
         let (backend, driver) = link(Settings::default());
-        self.m.sys.insert_card(PYTHIA_SLOT as usize, Box::new(honeycrisp::slot::pythia::Pythia::with_backend(PYTHIA_SLOT, Box::new(backend))));
+        self.m.sys.insert_card(PYTHIA_SLOT as usize, Box::new(honeycrisp::slot::pythia::Pythia::with_backend(PYTHIA_SLOT, Box::new(backend)))).unwrap();
         self.pythia = Some(driver);
         self.m.reset();
     }

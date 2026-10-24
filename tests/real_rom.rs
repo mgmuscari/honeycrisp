@@ -14,7 +14,7 @@ fn load(rom: &str, disk: &str) -> Option<Machine> {
         return None;
     };
     let mut m = Machine::new(normalize_rom(r), 18);
-    m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));
+    m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4))).unwrap();
     m.insert_disk(0, &d, disk).unwrap();
     Some(m)
 }

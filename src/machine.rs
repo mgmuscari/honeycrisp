@@ -169,6 +169,24 @@ impl Machine {
 
     /// Current contents of the disk in `drive` (3.5" drives first, then
     /// 5.25"), decoded back to an image file's byte layout.
+    /// Fit the Apple II SCSI Card in slot `slot` with `rom` and the hard
+    /// disks `disks` at their SCSI IDs. With no disk, nothing is fitted:
+    /// the card's empty-bus scan costs about 12 s every boot (mailbox
+    /// #24.2), and a card with nothing on it does nothing for anyone.
+    pub fn fit_scsi(&mut self, slot: usize, rom: Vec<u8>, disks: Vec<(u8, Vec<u8>)>) -> Result<(), String> {
+        if disks.is_empty() { return Ok(()); }
+        let mut card = crate::slot::scsi::ScsiCard::new(rom)?;
+        for (id, d) in disks {
+            card.attach(id, d).map_err(|e| format!("hard disk {id}: {e}"))?;
+        }
+        self.sys.insert_card(slot, Box::new(card)).map_err(|e| format!("the SCSI card: {e}"))
+    }
+
+    /// The SCSI card, in whichever slot it's in.
+    pub fn scsi_mut(&mut self) -> Option<&mut crate::slot::scsi::ScsiCard> {
+        self.sys.slots.iter_mut().flatten().find_map(|c| c.as_any_mut()?.downcast_mut::<crate::slot::scsi::ScsiCard>())
+    }
+
     pub fn disk_image(&mut self, drive: usize) -> Option<Vec<u8>> {
         if let Some(d) = self.sys.iwm.drives35[drive].disk.as_mut() {
             return Some(d.to_image());
@@ -239,6 +257,22 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_scsi_card_is_fitted_only_with_a_disk() {
+        let rom = vec![0; crate::slot::scsi::ROM_SIZE];
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        m.fit_scsi(7, rom.clone(), vec![]).unwrap();
+        assert!(m.scsi_mut().is_none() && m.sys.slots[7].is_none(), "#24.2: a ROM alone fits nothing");
+        let vol = crate::prodos::build(&[], "ONE", 280).unwrap();
+        m.fit_scsi(7, rom.clone(), vec![(0, vol.clone()), (2, vol.clone())]).unwrap();
+        assert_eq!(m.scsi_mut().unwrap().ids(), [0, 2]);
+        let e = m.fit_scsi(7, rom.clone(), vec![(1, vol.clone())]).unwrap_err();
+        assert!(e.contains("slot 7"), "{e}");
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        assert!(m.fit_scsi(5, rom.clone(), vec![(7, vol.clone())]).unwrap_err().contains("hard disk 7"));
+        assert!(m.fit_scsi(5, vec![0; 100], vec![(0, vol)]).is_err(), "a bad ROM");
+    }
+
     use super::*;
 
     /// ROM image whose reset vector points at `code` placed at $FF:E000.

@@ -152,7 +152,7 @@ mod tests {
     fn sys() -> System {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Plain::default()));
+        s.insert_card(4, Box::new(Plain::default())).unwrap();
         s
     }
 
@@ -226,6 +226,18 @@ mod tests {
         s.read(0x00_C400);
         s.write(0x00_C006 + 1, 0);
         assert_eq!(s.read(0x00_C800), 0xEE, "INTCXROM still wins");
+    }
+
+    #[test]
+    fn a_taken_slot_is_refused_not_replaced() {
+        // Mailbox #5: one seam refuses a conflict for every front end.
+        let mut s = sys();
+        let e = s.insert_card(4, Box::new(Plain::default())).unwrap_err();
+        assert!(e.contains("slot 4"), "{e}");
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C0C0), 1, "the first card is still there (one reset)");
+        assert!(s.insert_card(5, Box::new(Plain::default())).is_ok());
+        assert!(s.insert_card(0, Box::new(Plain::default())).is_err(), "slots are 1-7");
     }
 
     #[test]
