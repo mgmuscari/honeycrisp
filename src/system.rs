@@ -186,7 +186,13 @@ impl System {
     }
 
     pub(crate) fn dma_write(&mut self, addr: u32, val: u8) {
-        self.charge(true);
+        if self.accel.is_some() {
+            // The FPI's cycle on the card's bus model too: it waits for a
+            // posted write, and the bus is busy until it ends (#18).
+            self.motherboard(true);
+        } else {
+            self.charge(true);
+        }
         self.dma_cycles += 1;
         let t = self.mem.decode(addr, true);
         self.mem.cx_touch(addr);

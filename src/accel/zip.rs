@@ -584,6 +584,8 @@ mod tests {
             if i % 11 == 0 { s.write(0x00_0400, i as u8); }
             if i % 13 == 0 { s.idle(0); }
             if i % 17 == 0 { s.read(0x00_C000); }
+            // A slot DMA cycle (Pythia's): the FPI's, back to back (#18).
+            if i % 5 == 0 { s.dma_write(0x00_2000 + (i & 0xFF), i as u8); }
         }
     }
 
@@ -607,6 +609,32 @@ mod tests {
         let mut z = sys_with(ZipConfig { dips: Dips { disabled: true, ..Dips::default() }, ..ZipConfig::new(8_000_000, 8) });
         for s in [&mut stock, &mut z] { mixed(s); }
         assert_eq!(z.ticks, stock.ticks);
+        assert_eq!(z.mega2_cycles(), stock.mega2_cycles());
+    }
+
+    /// #18's loop: DMA cycles between slow and fast reads.
+    #[test]
+    fn zip_off_the_clock_dma_keeps_stock_timing() {
+        let run = |s: &mut System| for i in 0..2000u32 {
+            s.read(0xE0_2000);
+            s.dma_write(0x00_2000 + (i & 0xFF), 1);
+            s.read(0xE0_2001);
+            s.read(0x00_0300);
+            s.dma_write(0x00_2100, 2);
+            s.read(0x00_0301);
+            s.idle(0);
+        };
+        for (what, cps) in [("disabled", false), ("CPS follow, system slow", true)] {
+            let mut stock = System::new(vec![0; 0x2_0000], 2);
+            stock.reset();
+            let dips = if cps { Dips::default() } else { Dips { disabled: true, ..Dips::default() } };
+            let mut z = sys_with(ZipConfig { dips, ..ZipConfig::new(8_000_000, 8) });
+            if cps { stock.cyareg = 0; z.cyareg = 0; }
+            run(&mut stock);
+            run(&mut z);
+            assert_eq!(z.ticks, stock.ticks, "{what}");
+            assert_eq!(z.mega2_cycles(), stock.mega2_cycles(), "{what}");
+        }
     }
 
     #[test]
