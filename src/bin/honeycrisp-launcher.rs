@@ -1028,6 +1028,7 @@ impl App {
                     let n = z.switches.len();
                     ui.menu_button(if n == 0 { "Switches: as shipped".to_string() } else { format!("Switches: {n} changed") }, |ui| {
                         for s in catalog::SWITCHES {
+                            if s.name == "slot1" { ui.separator(); }
                             let mut on = z.switch(s.name);
                             if ui.checkbox(&mut on, s.label).on_hover_text(s.about).changed() {
                                 z.set_switch(s.name, on);

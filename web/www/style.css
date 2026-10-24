@@ -171,6 +171,8 @@ input[type=text] { font: 14px monospace; border: var(--u) solid #000; padding: v
 .check input:focus-visible + .box, .radio input:focus-visible + .box { outline: var(--u) dotted #000; outline-offset: var(--u); }
 /* A control that does not apply right now (an accelerator's, with None chosen): greyed. */
 .check:has(input:disabled), .radio:has(input:disabled), .popup:disabled { opacity: .35; }
+/* The accelerator's DIP switches: the delays and options, then the slots beside them. */
+.switches { display: flex; flex-wrap: wrap; column-gap: calc(10 * var(--u)); }
 input[type=range] { width: calc(46 * var(--u)); accent-color: #000; }
 
 .list { border: var(--u) solid #000; min-height: calc(36 * var(--u)); max-height: calc(60 * var(--u)); overflow: auto; margin-bottom: calc(3 * var(--u)); }

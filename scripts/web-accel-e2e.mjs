@@ -140,6 +140,9 @@ check("its cache: 8K only", JSON.stringify(await menuItems("ZipGS cache")) === J
 check("its 1501 DMA kit is offered", await hasCheck("1501 DMA kit"));
 check("the Plus: 16K, no kit", await chooseModel("ZipChip GS Plus") && JSON.stringify(await menuItems("ZipGS cache")) === JSON.stringify(["16K cache"]) && !(await hasCheck("1501 DMA kit")));
 check("ZipGSX", await chooseModel("ZipGSX"));
+check("all seven slot delays, slots 2 and 6 on as shipped", JSON.stringify(await page$(`() => [...document.querySelectorAll("label.check")]
+  .filter((l) => /^Slot \\d delay$/.test(l.querySelector(".t")?.dataset.text ?? "")).map((l) => [l.querySelector(".t").dataset.text, l.querySelector("input").checked])`))
+  === JSON.stringify([1, 2, 3, 4, 5, 6, 7].map((n) => [`Slot ${n} delay`, n === 2 || n === 6])));
 check("its caches: all four", JSON.stringify(await menuItems("ZipGS cache")) === JSON.stringify(["8K cache", "16K cache", "32K cache", "64K cache"]));
 const on = await page$(cardControls);
 check("with a card, they're on", on.every((d) => d === false), JSON.stringify(on));

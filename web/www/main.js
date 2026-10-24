@@ -662,7 +662,9 @@ function accelPrefs(draft) {
         ui.popup(c.mhz, zip.mhz, (v) => { zip.mhz = v; save(); }, "ZipGS clock"),
         ui.popup(c.kb, zip.kb, (v) => { zip.kb = v; save(); }, "ZipGS cache")),
       c.kit ? tip(ui.check(c.kit, zip.dma, (v) => { zip.dma = v; save(); }), "A slot card that gives the ZipChip GS DMA ($C059 bit 1)") : [],
-      c.switches.map((s) => tip(ui.check(s.label, s.on, (v) => { accel.setSwitch(zip, ACCEL, s.name, v); save(); }), s.about)),
+      ui.el("div", { class: "switches" }, [false, true].map((slots) => ui.el("div", {},
+        c.switches.filter((s) => /^slot\d$/.test(s.name) === slots)
+          .map((s) => tip(ui.check(s.label, s.on, (v) => { accel.setSwitch(zip, ACCEL, s.name, v); save(); }), s.about))))),
     ].flat());
     for (const i of card.querySelectorAll("input, button")) i.disabled = !on;
   };

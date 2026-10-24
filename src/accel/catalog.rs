@@ -82,8 +82,20 @@ pub const SWITCHES: &[Switch] = &[
              about: "1 MHz for 5 ms after a beam-counter read ($C02E, $C07E), so raster timing and self-test 05 pass (SW1-4).", default: true },
     Switch { name: "cps", label: "CPS follow",
              about: "Runs at the motherboard's speed whenever the IIgs is slow (Control Panel Normal, a 5.25\" drive on). Disk IIs and border demos need it (SW1-5).", default: true },
+    Switch { name: "slot1", label: "Slot 1 delay",
+             about: "1 MHz for about 53 ms after slot 1 is accessed ($C090-$C09F, $C100), for a card's own timing loops (SW2-7).", default: false },
+    Switch { name: "slot2", label: "Slot 2 delay",
+             about: "1 MHz for about 53 ms after slot 2 is accessed ($C0A0-$C0AF, $C200), for a card's own timing loops (SW2-6).", default: true },
+    Switch { name: "slot3", label: "Slot 3 delay",
+             about: "1 MHz for about 53 ms after slot 3 is accessed ($C0B0-$C0BF, $C300), for a card's own timing loops (SW2-5).", default: false },
+    Switch { name: "slot4", label: "Slot 4 delay",
+             about: "1 MHz for about 53 ms after slot 4 is accessed ($C0C0-$C0CF, $C400), for a card's own timing loops (SW2-4).", default: false },
+    Switch { name: "slot5", label: "Slot 5 delay",
+             about: "1 MHz for about 53 ms after slot 5 is accessed ($C0D0-$C0DF, $C500), for a card's own timing loops (SW2-3).", default: false },
     Switch { name: "slot6", label: "Slot 6 delay",
-             about: "1 MHz for about 53 ms after slot 6 is accessed, for a card's own timing loops (SW2-2).", default: true },
+             about: "1 MHz for about 53 ms after slot 6 is accessed ($C0E0-$C0EF, $C600), for a card's own timing loops (SW2-2).", default: true },
+    Switch { name: "slot7", label: "Slot 7 delay",
+             about: "1 MHz for about 53 ms after slot 7 is accessed ($C0F0-$C0FF, $C700), for a card's own timing loops (SW2-1).", default: false },
     Switch { name: "speaker", label: "Speaker delay",
              about: "1 MHz for 5 ms after a speaker click ($C030), so sounds keep their pitch (SW2-8).", default: true },
 ];
@@ -122,6 +134,19 @@ mod tests {
         let want: Vec<&str> = SWITCHES.iter().map(|s| s.name).collect();
         assert_eq!(names, want);
         assert_eq!(d.get("turbo"), None);
+    }
+
+    /// Every slot's delay is a switch ($C05C bits 7-1, SW2-1..7), on as
+    /// shipped for slots 2 and 6 only.
+    #[test]
+    fn accel_catalog_has_all_seven_slot_delays() {
+        let slots: Vec<(&str, bool)> = SWITCHES.iter().filter(|s| s.name.starts_with("slot")).map(|s| (s.name, s.default)).collect();
+        assert_eq!(slots, [("slot1", false), ("slot2", true), ("slot3", false), ("slot4", false), ("slot5", false), ("slot6", true), ("slot7", false)]);
+        for n in 1..=7 {
+            let s = SWITCHES.iter().find(|s| s.name == format!("slot{n}")).unwrap();
+            assert_eq!(s.label, format!("Slot {n} delay"));
+            assert!(s.about.contains(&format!("SW2-{}", 8 - n)), "{}", s.about);
+        }
     }
 
     #[test]
