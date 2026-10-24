@@ -36,8 +36,9 @@ pub fn parity_report() -> Result<String, String> {
 
 /// What the page offers, by the core's own names (as the CLI takes them)
 /// and labels, as JSON: monitors, ages, crt_faults, audio_faults (each a
-/// list of [name, label]), the audio rate and prefill in samples, and this version (the disk
-/// library checks a disk's `needs` against it).
+/// list of [name, label]), the audio rate and prefill in samples, this version (the disk
+/// library checks a disk's `needs` against it), and `accel`, the
+/// accelerator catalog (`accel::catalog::json`) the Preferences build from.
 #[wasm_bindgen]
 pub fn catalog() -> String {
     let list = |items: Vec<(&str, &str)>| {
@@ -45,7 +46,7 @@ pub fn catalog() -> String {
         format!("[{}]", v.join(","))
     };
     format!(
-        "{{\"monitors\":{},\"ages\":{},\"crt_faults\":{},\"audio_faults\":{},\"rate\":{},\"prefill\":{},\"version\":\"{}\"}}",
+        "{{\"monitors\":{},\"ages\":{},\"crt_faults\":{},\"audio_faults\":{},\"rate\":{},\"prefill\":{},\"version\":\"{}\",\"accel\":{}}}",
         list(Monitor::ALL.iter().map(|m| (m.name(), m.label())).collect()),
         list(Age::ALL.iter().map(|a| (a.name(), a.label())).collect()),
         list(honeycrisp::crt::Fault::ALL.iter().map(|f| (f.name(), f.label())).collect()),
@@ -53,6 +54,7 @@ pub fn catalog() -> String {
         honeycrisp::sound::OUT_RATE,
         honeycrisp::frontend::PREFILL,
         env!("CARGO_PKG_VERSION"),
+        honeycrisp::accel::catalog::json(),
     )
 }
 
@@ -1268,6 +1270,14 @@ mod tests {
         assert_eq!(c["audio_faults"][5][0], "distort");
         assert_eq!(c["prefill"], honeycrisp::frontend::PREFILL);
         assert_eq!(c["rate"], honeycrisp::sound::OUT_RATE);
+    }
+
+    /// The Preferences' accelerator controls come from the core's catalog.
+    #[test]
+    fn the_catalog_carries_the_accelerator_catalog() {
+        let c: serde_json::Value = serde_json::from_str(&catalog()).unwrap();
+        let core: serde_json::Value = serde_json::from_str(&honeycrisp::accel::catalog::json()).unwrap();
+        assert_eq!(c["accel"], core);
     }
 
     /// The page's ticks, with the guest reading every mouse report between

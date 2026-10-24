@@ -43,6 +43,25 @@ impl Dips {
     /// each one's opposite (`lc`, `paddle`, `counter`, `cps`, `speaker`).
     pub fn set(&mut self, name: &str) -> Result<(), String> {
         let (on, bare) = match name.strip_prefix("no") { Some(b) => (false, b), None => (true, name) };
+        self.put(bare, on).map_err(|_| format!("unknown ZipGS switch {name} (nolc nopaddle ext nocounter nocps noslotN slotN nospeaker)"))
+    }
+
+    /// A switch by its bare name (`catalog::SWITCHES`): on or off, None if
+    /// there's no such switch.
+    pub fn get(&self, bare: &str) -> Option<bool> {
+        Some(match bare {
+            "lc" => !self.lc_cache_disable,
+            "paddle" => self.paddle,
+            "ext" => self.external,
+            "counter" => self.counter,
+            "cps" => self.cps_follow,
+            "speaker" => self.speaker,
+            _ => return Self::slot(bare).map(|n| self.slots & 1 << n != 0),
+        })
+    }
+
+    /// Set a switch by its bare name; Err(()) if there's no such switch.
+    pub fn put(&mut self, bare: &str, on: bool) -> Result<(), ()> {
         match bare {
             "lc" => self.lc_cache_disable = !on,
             "paddle" => self.paddle = on,
@@ -51,12 +70,15 @@ impl Dips {
             "cps" => self.cps_follow = on,
             "speaker" => self.speaker = on,
             _ => {
-                let n: u8 = bare.strip_prefix("slot").and_then(|n| n.parse().ok()).filter(|n| (1..=7).contains(n))
-                    .ok_or(format!("unknown ZipGS switch {name} (nolc nopaddle ext nocounter nocps noslotN slotN nospeaker)"))?;
+                let n = Self::slot(bare).ok_or(())?;
                 if on { self.slots |= 1 << n } else { self.slots &= !(1 << n) }
             }
         }
         Ok(())
+    }
+
+    fn slot(bare: &str) -> Option<u8> {
+        bare.strip_prefix("slot").and_then(|n| n.parse().ok()).filter(|n| (1..=7).contains(n))
     }
 
     /// The switches set differently from the manual's defaults, by name, in

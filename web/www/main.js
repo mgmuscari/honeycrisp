@@ -12,6 +12,7 @@ import * as frame from "./frame.js";
 import * as blank from "./blank.js";
 import * as library from "./library.js";
 import * as coach from "./coach.js";
+import * as accel from "./accel.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -26,27 +27,12 @@ const monitorLabel = ([name, label]) => NEUTRAL[name] ?? label;
 const DEFAULT_LEVEL = { psu: 0.4, buzz: 0.5 };
 const RAM = [[256, "256K"], [1152, "1.1 MB (1 MB card)"], [4224, "4.1 MB"], [8320, "8.1 MB"]];
 const ramLabel = (kb) => kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb}K`;
-// An accelerator card (docs/design/accelerators.md), saved as the spec the
-// core reads: "none" or "zip:MHZ:CACHE_KB".
-const ZIP_MHZ = [7, 8, 10, 12, 14, 16], ZIP_KB = [8, 16, 32, 64];
-// Its DIP switches, each a change from the manual's defaults (U8), in the
-// order the core names them.
-const ZIP_SWITCHES = [["nolc", "C/D cache off"], ["nopaddle", "Paddle delay off"], ["ext", "AppleTalk delay on"],
-  ["nocounter", "Counter delay off (Threadsnake runs fast)"], ["nocps", "CPS follow off"], ["noslot6", "Slot 6 delay off"],
-  ["nospeaker", "Speaker delay off"]];
-function zipOf(spec) {
-  const [kind, mhz, kb, sw] = String(spec ?? "none").split(":");
-  return kind === "zip" ? { mhz: Number(mhz || 8), kb: Number(kb || 8), switches: sw ? sw.split(",").filter(Boolean) : [] } : null;
-}
-const zipSpec = (z) => `zip:${z.mhz}:${z.kb}` + (z.switches.length ? `:${z.switches.join(",")}` : "");
+// An accelerator card (docs/design/accelerators.md, accel.js), from the
+// core's catalog; saved as the spec the core reads.
+const ACCEL = CAT.accel;
 /** The status line's name for the card: the running machine's, else the chosen one's. */
 function accelLabel() {
-  if (emu) return emu.accel_status();
-  const z = zipOf(S.accel);
-  if (!z) return "";
-  const order = ZIP_SWITCHES.map(([n]) => n);
-  const sw = [...z.switches].sort((a, b) => order.indexOf(a) - order.indexOf(b));
-  return [`ZipGS ${z.mhz} MHz ${z.kb}K`, ...sw].join(" ");
+  return emu ? emu.accel_status() : accel.label(accel.parse(S.accel, ACCEL), ACCEL);
 }
 
 // ADB modifier bits ($C025).
@@ -336,7 +322,7 @@ async function powerOn() {
     emu = new Emulator(files.rom?.bytes, S.ram, Date.now() / 1000);
     appleRom = !!files.rom;
     // The card powers up with the machine, before anything else goes in.
-    if (zipOf(S.accel)) try { emu.set_accel(S.accel); } catch (e) { note(String(e)); }
+    if (accel.parse(S.accel, ACCEL)) try { emu.set_accel(S.accel); } catch (e) { note(String(e)); }
     // Pythia's card goes in at power on, so the guest sees it at boot.
     card = pythiaSetUp();
     if (card) emu.insert_pythia();
@@ -658,23 +644,37 @@ function faultRows(list, current, label = (x) => x[1]) {
   });
 }
 
+/** Preferences > Accelerator: None or a model, its clock and cache, and
+ * its DIP switches, all from the core's catalog. */
+function accelPrefs(draft) {
+  const chosen = accel.parse(draft.accel, ACCEL);
+  const c = accel.controls(ACCEL, chosen);
+  const zip = chosen ?? accel.parse(c.models[0][0], ACCEL);
+  const save = () => { draft.accel = accel.format(zip); };
+  const box = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Accelerator")),
+    ui.radio("accel", "None", !chosen, () => { draft.accel = "none"; }),
+    c.models.map(([name, label, about]) => {
+      const r = ui.radio("accel", label, chosen?.model === name, () => { zip.model = name; save(); });
+      r.title = about;
+      return r;
+    }),
+    ui.el("div", { class: "row" },
+      ui.popup(c.mhz, zip.mhz, (v) => { zip.mhz = v; if (accel.parse(draft.accel, ACCEL)) save(); }, "ZipGS clock"),
+      ui.popup(c.kb, zip.kb, (v) => { zip.kb = v; if (accel.parse(draft.accel, ACCEL)) save(); }, "ZipGS cache")),
+    c.switches.map((s) => {
+      const l = ui.check(s.label, s.on, (on) => { accel.setSwitch(zip, ACCEL, s.name, on); if (accel.parse(draft.accel, ACCEL)) save(); });
+      l.title = s.about;
+      return l;
+    }));
+  return box;
+}
+
 async function preferences() {
   const draft = structuredClone(S);
   const applied = await ui.dialog((inner, done) => {
     const memory = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Memory")),
       RAM.map(([kb, label]) => ui.radio("ram", label, draft.ram === kb, () => { draft.ram = kb; })));
-    const zip = zipOf(draft.accel) ?? { mhz: 8, kb: 8, switches: [] };
-    const setZip = () => { draft.accel = zipSpec(zip); };
-    const accel = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Accelerator")),
-      ui.radio("accel", "None", !zipOf(draft.accel), () => { draft.accel = "none"; }),
-      ui.radio("accel", "ZipGS", !!zipOf(draft.accel), setZip),
-      ui.el("div", { class: "row" },
-        ui.popup(ZIP_MHZ.map((m) => [m, `${m} MHz`]), zip.mhz, (v) => { zip.mhz = v; if (zipOf(draft.accel)) setZip(); }, "ZipGS clock"),
-        ui.popup(ZIP_KB.map((k) => [k, `${k}K cache`]), zip.kb, (v) => { zip.kb = v; if (zipOf(draft.accel)) setZip(); }, "ZipGS cache")),
-      ZIP_SWITCHES.map(([name, label]) => ui.check(label, zip.switches.includes(name), (on) => {
-        zip.switches = zip.switches.filter((s) => s !== name).concat(on ? [name] : []);
-        if (zipOf(draft.accel)) setZip();
-      })));
+    const accelBox = accelPrefs(draft);
     const monitor = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Monitor")),
       CAT.monitors.map((m) => ui.radio("monitor", monitorLabel(m), draft.monitor === m[0], () => { draft.monitor = m[0]; })));
     const tube = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Tube")),
@@ -686,7 +686,7 @@ async function preferences() {
       ui.el("div", { class: "row" }, ui.button("Forget Them Now", () => forget())));
     inner.append(
       ui.el("h2", {}, ui.t("Honeycrisp Preferences", "b")),
-      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, accel, monitor, tube), ui.el("div", {}, crt, snd, files, setupsBox(draft, () => done(null)))),
+      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, accelBox, monitor, tube), ui.el("div", {}, crt, snd, files, setupsBox(draft, () => done(null)))),
       ui.el("p", { class: "note" }, ui.t(emu ? "Memory and accelerator changes take effect at the next power on." : "")),
       ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Accept", () => done(draft), "default")),
     );

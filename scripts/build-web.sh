@@ -40,6 +40,7 @@ stamp dist/web/main.js "s|\"\./frame.js\"|\"./frame.js?v=$V\"|g" "frame.js"
 stamp dist/web/main.js "s|\"\./blank.js\"|\"./blank.js?v=$V\"|g" "blank.js"
 stamp dist/web/main.js "s|\"\./library.js\"|\"./library.js?v=$V\"|g" "library.js"
 stamp dist/web/main.js "s|\"\./coach.js\"|\"./coach.js?v=$V\"|g" "coach.js"
+stamp dist/web/main.js "s|\"\./accel.js\"|\"./accel.js?v=$V\"|g" "accel.js"
 stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
 stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
 # No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file.

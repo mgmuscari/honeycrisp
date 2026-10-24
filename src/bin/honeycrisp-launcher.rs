@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use eframe::egui;
+use honeycrisp::accel::catalog;
 use honeycrisp::amp::AudioFault;
 use honeycrisp::board::{Channel, Contact, Fault as BoardFault, Profile, Site};
 use honeycrisp::crt::{Age, Fault, Monitor};
@@ -269,22 +270,23 @@ struct ZipSettings {
     switches: Vec<String>,
 }
 
-/// The switches the launcher offers, each a change from the manual's
-/// defaults (U8, #36).
-const ZIP_SWITCHES: [(&str, &str); 7] = [
-    ("nocounter", "Counter delay off (Threadsnake runs fast)"),
-    ("nocps", "CPS follow off"),
-    ("nopaddle", "Paddle delay off"),
-    ("nospeaker", "Speaker delay off"),
-    ("noslot6", "Slot 6 delay off"),
-    ("nolc", "C/D cache off"),
-    ("ext", "AppleTalk delay on"),
-];
+impl ZipSettings {
+    /// The DIP switches as set: the manual's, with `switches` applied.
+    fn dips(&self) -> honeycrisp::accel::zip::Dips {
+        let mut d = honeycrisp::accel::zip::Dips::default();
+        for s in &self.switches { let _ = d.set(s); }
+        d
+    }
 
-/// The menus' choices: the clocks Zip sold and users ran (FAQ Q14,
-/// research §5), and the four cache sizes.
-const ZIP_MHZ: [u32; 6] = [7, 8, 10, 12, 14, 16];
-const ZIP_CACHE_KB: [u32; 4] = [8, 16, 32, 64];
+    /// A catalog switch (`catalog::SWITCHES`), on or off.
+    fn switch(&self, name: &str) -> bool { self.dips().get(name).unwrap_or(false) }
+
+    /// Set one; `switches` keeps only the ones that differ from the manual.
+    fn set_switch(&mut self, name: &str, on: bool) {
+        let mut d = self.dips();
+        if d.put(name, on).is_ok() { self.switches = d.names(); }
+    }
+}
 
 impl Config {
     fn new(name: &str) -> Self {
@@ -958,32 +960,34 @@ impl App {
             ui.horizontal(|ui| {
                 let on = cfg.accel.is_some();
                 egui::ComboBox::from_id_salt("accel")
-                    .selected_text(if on { "ZipGS" } else { "None" })
+                    .selected_text(if on { catalog::MODELS[0].label } else { "None" })
                     .show_ui(ui, |ui| {
                         if ui.selectable_label(!on, "None").clicked() && on { cfg.accel = None; changed = true; }
-                        if ui.selectable_label(on, "ZipGS").on_hover_text("A ZipGS accelerator: its own 65816 and cache, in the CPU socket").clicked() && !on {
-                            cfg.accel = Some(ZipSettings { mhz: 8, cache_kb: 8, switches: Vec::new() });
-                            changed = true;
+                        for m in catalog::MODELS {
+                            if ui.selectable_label(on, m.label).on_hover_text(m.about).clicked() && !on {
+                                cfg.accel = Some(ZipSettings { mhz: m.default_mhz, cache_kb: m.default_kb, switches: Vec::new() });
+                                changed = true;
+                            }
                         }
                     });
                 if let Some(z) = &mut cfg.accel {
+                    let m = &catalog::MODELS[0];
                     egui::ComboBox::from_id_salt("accel-mhz").selected_text(format!("{} MHz", z.mhz)).show_ui(ui, |ui| {
-                        for mhz in ZIP_MHZ {
+                        for &mhz in m.mhz {
                             if ui.selectable_value(&mut z.mhz, mhz, format!("{mhz} MHz")).changed() { changed = true; }
                         }
                     });
                     egui::ComboBox::from_id_salt("accel-cache").selected_text(format!("{}K cache", z.cache_kb)).show_ui(ui, |ui| {
-                        for kb in ZIP_CACHE_KB {
+                        for &kb in m.cache_kb {
                             if ui.selectable_value(&mut z.cache_kb, kb, format!("{kb}K cache")).changed() { changed = true; }
                         }
                     });
                     let n = z.switches.len();
                     ui.menu_button(if n == 0 { "Switches: as shipped".to_string() } else { format!("Switches: {n} changed") }, |ui| {
-                        for (name, label) in ZIP_SWITCHES {
-                            let mut on = z.switches.iter().any(|s| s == name);
-                            if ui.checkbox(&mut on, label).changed() {
-                                z.switches.retain(|s| s != name);
-                                if on { z.switches.push(name.to_string()); }
+                        for s in catalog::SWITCHES {
+                            let mut on = z.switch(s.name);
+                            if ui.checkbox(&mut on, s.label).on_hover_text(s.about).changed() {
+                                z.set_switch(s.name, on);
                                 changed = true;
                             }
                         }
@@ -1401,17 +1405,36 @@ mod tests {
         let off = Config { accel: Some(ZipSettings { mhz: 16, cache_kb: 64, switches: vec!["nocounter".into(), "nocps".into()] }), ..c.clone() };
         assert_eq!(accel_args(&off), ["--accel", "zip:16:64:nocounter,nocps"]);
         assert!(honeycrisp::accel::from_spec(&accel_args(&off)[1]).unwrap().is_some());
-        for (name, _) in ZIP_SWITCHES { assert!(honeycrisp::accel::zip::Dips::default().set(name).is_ok(), "{name}"); }
         // Saved before U8: no switches field.
         let older: ZipSettings = serde_json::from_str(r#"{"mhz":8,"cache_kb":8}"#).unwrap();
         assert!(older.switches.is_empty());
-        // The emulator accepts every spec the launcher's menus can make.
-        for mhz in ZIP_MHZ { for kb in ZIP_CACHE_KB {
+        // The emulator accepts every spec the launcher's menus can make:
+        // they're the core's catalog.
+        for m in catalog::MODELS { for &mhz in m.mhz { for &kb in m.cache_kb {
             let c = Config { accel: Some(ZipSettings { mhz, cache_kb: kb, switches: Vec::new() }), ..c.clone() };
             assert!(honeycrisp::accel::from_spec(&accel_args(&c)[1]).unwrap().is_some());
-        } }
+        } } }
         let back: Saved = serde_json::from_str(&serde_json::to_string(&Saved { configs: vec![zip], selected: 0 }).unwrap()).unwrap();
         assert_eq!(back.configs[0].accel, Some(ZipSettings { mhz: 16, cache_kb: 64, switches: Vec::new() }), "saved and read back");
+    }
+
+    /// The Switches menu's checkboxes are the catalog's, each showing the
+    /// switch's state; the spec keeps only what differs from the manual.
+    #[test]
+    fn the_switches_menu_is_the_catalogs_and_keeps_only_changes() {
+        let mut z = ZipSettings { mhz: 16, cache_kb: 64, switches: vec!["nocounter".into()] };
+        let shown: Vec<(&str, bool)> = catalog::SWITCHES.iter().map(|s| (s.name, z.switch(s.name))).collect();
+        let want: Vec<(&str, bool)> = catalog::SWITCHES.iter().map(|s| (s.name, s.default && s.name != "counter")).collect();
+        assert_eq!(shown, want);
+        z.set_switch("counter", true);
+        assert!(z.switches.is_empty(), "back to the manual's: nothing to name");
+        for s in catalog::SWITCHES {
+            let mut z = ZipSettings { mhz: 8, cache_kb: 8, switches: Vec::new() };
+            z.set_switch(s.name, !s.default);
+            let c = Config { accel: Some(z), ..Config::new("x") };
+            let label = honeycrisp::accel::from_spec(&accel_args(&c)[1]).unwrap().unwrap().describe();
+            assert!(label.ends_with(s.name), "{label}");
+        }
     }
 
     #[test]

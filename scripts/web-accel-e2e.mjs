@@ -116,9 +116,11 @@ await page$(`() => { document.querySelector('button[aria-label="ZipGS cache"]').
 check("the cache menu offers 32K", await clickText(".popup-list li", "32K cache"));
 // U8: a DIP switch, the counter delay, off.
 check("a switch: the counter delay off", await page$(`() => {
-  const l = [...document.querySelectorAll("label.check")].find((e) => e.querySelector(".t")?.dataset.text?.startsWith("Counter delay off"));
+  const l = [...document.querySelectorAll("label.check")].find((e) => e.querySelector(".t")?.dataset.text === "Counter delay");
   if (!l) return false;
-  const i = l.querySelector("input"); i.checked = true; i.dispatchEvent(new Event("change"));
+  const i = l.querySelector("input");
+  if (!i.checked) return false; // on, as shipped
+  i.checked = false; i.dispatchEvent(new Event("change"));
   return true;
 }`));
 console.log(`     ${await shot("accel-preferences")}`);

@@ -8,6 +8,7 @@
 
 use crate::mem::Target;
 
+pub mod catalog;
 pub mod zip;
 
 /// What kind of cycle the CPU is running.
@@ -80,15 +81,17 @@ pub fn from_spec(spec: &str) -> Result<Option<Box<dyn Accelerator>>, String> {
     let mut parts = spec.trim().split(':');
     match parts.next().unwrap_or("") {
         "" | "none" => Ok(None),
-        "zip" => {
+        name @ "zip" => {
+            let model = catalog::model(name).expect("a catalog model");
             let mut num = |what: &str, default: u32, ok: &dyn Fn(u32) -> bool| -> Result<u32, String> {
                 match parts.next() {
                     None => Ok(default),
                     Some(v) => v.parse().ok().filter(|n| ok(*n)).ok_or(format!("accelerator {spec}: bad {what} {v}")),
                 }
             };
-            let mhz = num("MHz (1-20)", 8, &|n| (1..=20).contains(&n))?;
-            let kb = num("cache size (8, 16, 32 or 64 KB)", 8, &|n| matches!(n, 8 | 16 | 32 | 64))?;
+            let mhz = num("MHz (1-20)", model.default_mhz, &|n| (1..=20).contains(&n))?;
+            let sizes = model.cache_kb.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+            let kb = num(&format!("cache size ({sizes} KB)"), model.default_kb, &|n| model.cache_kb.contains(&n))?;
             let mut cfg = zip::ZipConfig::new(mhz as u64 * 1_000_000, kb);
             for name in parts.next().unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty()) {
                 cfg.dips.set(name).map_err(|e| format!("accelerator {spec}: {e}"))?;
