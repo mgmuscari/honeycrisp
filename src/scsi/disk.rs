@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 
+use super::mech::Mech;
 use super::{Device, Reply, CHECK_CONDITION, GOOD};
 
 pub const BLOCK: usize = 512;
@@ -14,6 +15,7 @@ pub const BLOCK: usize = 512;
 /// [SCSI] §7.2.14 sense keys.
 pub mod key {
     pub const NO_SENSE: u8 = 0x0;
+    pub const NOT_READY: u8 = 0x2;
     pub const ILLEGAL_REQUEST: u8 = 0x5;
     pub const DATA_PROTECT: u8 = 0x7;
     pub const MISCOMPARE: u8 = 0xE;
@@ -21,6 +23,7 @@ pub mod key {
 
 /// CCS additional sense codes.
 pub mod asc {
+    pub const NOT_READY: u8 = 0x04;
     pub const INVALID_OPCODE: u8 = 0x20;
     pub const LBA_OUT_OF_RANGE: u8 = 0x21;
     pub const INVALID_FIELD: u8 = 0x24;
@@ -33,6 +36,7 @@ pub mod asc {
 struct Sense {
     key: u8,
     asc: u8,
+    ascq: u8,
     /// The information field (an LBA), when valid.
     info: Option<u32>,
 }
@@ -48,6 +52,11 @@ pub struct Disk {
     protect: Range<u32>,
     /// The LUN an IDENTIFY message named, for this command.
     identify_lun: Option<u8>,
+    /// The mechanism, when the disk is timed (the card's always are).
+    mech: Option<Mech>,
+    /// The current command: when each DATA IN block, and the STATUS, may go.
+    avail: Vec<u64>,
+    status_at: u64,
 }
 
 impl Disk {
@@ -56,7 +65,7 @@ impl Disk {
         if data.is_empty() || data.len() % BLOCK != 0 {
             return Err(format!("a hard disk image is whole 512-byte blocks, not {} bytes", data.len()));
         }
-        Ok(Disk { data, sense: Sense::default(), dirty: false, write_protect: false, protect: 0..0, identify_lun: None })
+        Ok(Disk { data, sense: Sense::default(), dirty: false, write_protect: false, protect: 0..0, identify_lun: None, mech: None, avail: Vec::new(), status_at: 0 })
     }
 
     pub fn blocks(&self) -> u32 {
@@ -85,8 +94,17 @@ impl Disk {
         self.protect = r;
     }
 
+    /// Time this disk by a mechanism (scsi::mech).
+    pub fn set_mech(&mut self, m: Mech) {
+        self.mech = Some(m);
+    }
+
+    pub fn mech_mut(&mut self) -> Option<&mut Mech> {
+        self.mech.as_mut()
+    }
+
     fn check(&mut self, key: u8, asc: u8, info: Option<u32>) -> u8 {
-        self.sense = Sense { key, asc, info };
+        self.sense = Sense { key, asc, ascq: 0, info };
         CHECK_CONDITION
     }
 
@@ -146,6 +164,7 @@ impl Disk {
             v[3..7].copy_from_slice(&s.info.unwrap_or(0).to_be_bytes());
             v[7] = 10;
             v[12] = s.asc;
+            v[13] = s.ascq;
             v.truncate(alloc as usize);
             v
         };
@@ -232,7 +251,16 @@ impl Disk {
 }
 
 impl Device for Disk {
-    fn command(&mut self, cdb: &[u8]) -> Reply {
+    fn command(&mut self, cdb: &[u8], now: u64) -> Reply {
+        self.avail.clear();
+        self.status_at = self.mech.as_ref().map_or(0, |m| m.idle_command(now));
+        // [QPM] PDF p.15: not ready until spun up. [SCSI] NOT READY, "logical
+        // unit is in process of becoming ready" (ASC 4, ASCQ 1); REQUEST
+        // SENSE and INQUIRY still answer.
+        if self.mech.as_ref().is_some_and(|m| !m.ready(now)) && cdb[0] != 0x03 && cdb[0] != 0x12 {
+            self.sense = Sense { key: key::NOT_READY, asc: asc::NOT_READY, ascq: 1, info: None };
+            return Reply::Status(CHECK_CONDITION);
+        }
         let lun = self.identify_lun.take().unwrap_or(cdb.get(1).map_or(0, |b| b >> 5));
         let op = cdb[0];
         // [SCSI] §8.2.14 REQUEST SENSE and INQUIRY answer for any LUN;
@@ -248,7 +276,7 @@ impl Device for Disk {
             0x00 | 0x01 | 0x1B | 0x16 | 0x17 | 0x1D => Reply::Status(self.ok()),
             0x03 => {
                 if lun != 0 {
-                    self.sense = Sense { key: key::ILLEGAL_REQUEST, asc: asc::LUN_NOT_SUPPORTED, info: None };
+                    self.sense = Sense { key: key::ILLEGAL_REQUEST, asc: asc::LUN_NOT_SUPPORTED, ascq: 0, info: None };
                 }
                 Reply::DataIn(self.request_sense(cdb[4]), GOOD)
             }
@@ -265,6 +293,10 @@ impl Device for Disk {
                 let (lba, n) = Self::extent(cdb);
                 if let Err(r) = self.in_range(lba, n) { return r; }
                 if n == 0 { return Reply::Status(self.ok()); }
+                if let Some(m) = &mut self.mech {
+                    self.avail = m.read(now, lba, n);
+                    self.status_at = *self.avail.last().unwrap();
+                }
                 let a = lba as usize * BLOCK;
                 let v = self.data[a..a + n as usize * BLOCK].to_vec();
                 let s = self.ok();
@@ -309,10 +341,13 @@ impl Device for Disk {
         }
     }
 
-    fn data_out(&mut self, cdb: &[u8], data: &[u8]) -> u8 {
+    fn data_out(&mut self, cdb: &[u8], data: &[u8], now: u64) -> u8 {
         match cdb[0] {
             0x0A | 0x2A | 0x2E => {
-                let (lba, _) = Self::extent(cdb);
+                let (lba, n) = Self::extent(cdb);
+                if let Some(m) = &mut self.mech {
+                    self.status_at = m.write(now, lba, n);
+                }
                 let a = lba as usize * BLOCK;
                 if self.data[a..a + data.len()] != *data {
                     self.data[a..a + data.len()].copy_from_slice(data);
@@ -333,6 +368,14 @@ impl Device for Disk {
             }
             _ => self.ok(),
         }
+    }
+
+    fn data_ready(&self, off: usize) -> u64 {
+        self.avail.get(off / BLOCK).copied().unwrap_or(0)
+    }
+
+    fn status_ready(&self) -> u64 {
+        self.status_at
     }
 
     fn message(&mut self, m: u8) {
@@ -377,7 +420,7 @@ mod tests {
     }
 
     fn sense(d: &mut Disk) -> (u8, u8, Vec<u8>) {
-        let (v, s) = data_in(d.command(&[0x03, 0, 0, 0, 18, 0]));
+        let (v, s) = data_in(d.command(&[0x03, 0, 0, 0, 18, 0], 0));
         assert_eq!(s, GOOD);
         (v[2] & 0x0F, v[12], v)
     }
@@ -391,23 +434,23 @@ mod tests {
     #[test]
     fn scsi_disk_inquiry_says_direct_access() {
         let mut d = disk(8);
-        let (v, s) = data_in(d.command(&[0x12, 0, 0, 0, 36, 0]));
+        let (v, s) = data_in(d.command(&[0x12, 0, 0, 0, 36, 0], 0));
         assert_eq!(s, GOOD);
         assert_eq!(v.len(), 36);
         assert_eq!(v[0], 0x00, "peripheral device type 0: direct access");
         assert_eq!(v[1] & 0x80, 0, "not removable");
         assert_eq!(v[4], 31, "additional length");
         assert_eq!(&v[8..16], b"HONEYCRS");
-        let (v, _) = data_in(d.command(&[0x12, 0, 0, 0, 5, 0]));
+        let (v, _) = data_in(d.command(&[0x12, 0, 0, 0, 5, 0], 0));
         assert_eq!(v.len(), 5, "allocation length caps it");
-        let (v, _) = data_in(d.command(&[0x12, 1 << 5, 0, 0, 36, 0]));
+        let (v, _) = data_in(d.command(&[0x12, 1 << 5, 0, 0, 36, 0], 0));
         assert_eq!(v[0], 0x7F, "LUN 1: no device");
     }
 
     #[test]
     fn scsi_disk_read_capacity_is_last_lba_and_512() {
         let mut d = disk(65535);
-        let (v, s) = data_in(d.command(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let (v, s) = data_in(d.command(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0));
         assert_eq!(s, GOOD);
         assert_eq!(v, [0, 0, 0xFF, 0xFE, 0, 0, 2, 0]);
     }
@@ -415,15 +458,15 @@ mod tests {
     fn read10(d: &mut Disk, lba: u32, n: u16) -> Reply {
         let l = lba.to_be_bytes();
         let c = n.to_be_bytes();
-        d.command(&[0x28, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0])
+        d.command(&[0x28, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0], 0)
     }
 
     fn write6(d: &mut Disk, lba: u32, data: &[u8]) -> u8 {
         let cdb = [0x0A, (lba >> 16) as u8 & 0x1F, (lba >> 8) as u8, lba as u8, (data.len() / BLOCK) as u8, 0];
-        match d.command(&cdb) {
+        match d.command(&cdb, 0) {
             Reply::DataOut(n) => {
                 assert_eq!(n, data.len());
-                d.data_out(&cdb, data)
+                d.data_out(&cdb, data, 0)
             }
             Reply::Status(s) => s,
             o => panic!("{o:?}"),
@@ -443,7 +486,7 @@ mod tests {
             assert_eq!(s, GOOD);
             assert_eq!(v, pat, "lba {lba}");
             // READ(6) sees it too.
-            let (v6, _) = data_in(d.command(&[0x08, (lba >> 16) as u8, (lba >> 8) as u8, lba as u8, 2, 0]));
+            let (v6, _) = data_in(d.command(&[0x08, (lba >> 16) as u8, (lba >> 8) as u8, lba as u8, 2, 0], 0));
             assert_eq!(v6, pat);
         }
         assert_eq!(&d.image()[0..2 * BLOCK], &(0..2 * BLOCK).map(|i| (i * 7) as u8).collect::<Vec<_>>()[..]);
@@ -454,7 +497,7 @@ mod tests {
     #[test]
     fn scsi_disk_read6_count_zero_is_256_blocks() {
         let mut d = disk(300);
-        let (v, _) = data_in(d.command(&[0x08, 0, 0, 0, 0, 0]));
+        let (v, _) = data_in(d.command(&[0x08, 0, 0, 0, 0, 0], 0));
         assert_eq!(v.len(), 256 * BLOCK);
         assert!(matches!(read10(&mut d, 0, 0), Reply::Status(GOOD)), "READ(10) count 0: no transfer");
     }
@@ -479,9 +522,9 @@ mod tests {
     #[test]
     fn scsi_disk_unknown_opcode_is_illegal_request() {
         let mut d = disk(8);
-        assert_eq!(d.command(&[0xC7, 0, 0, 0, 0, 0]), Reply::Status(CHECK_CONDITION));
+        assert_eq!(d.command(&[0xC7, 0, 0, 0, 0, 0], 0), Reply::Status(CHECK_CONDITION));
         assert_eq!(sense(&mut d).0, key::ILLEGAL_REQUEST, "a vendor-group opcode");
-        assert_eq!(d.command(&[0x3B, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Reply::Status(CHECK_CONDITION));
+        assert_eq!(d.command(&[0x3B, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0), Reply::Status(CHECK_CONDITION));
         let (k, a, _) = sense(&mut d);
         assert_eq!((k, a), (key::ILLEGAL_REQUEST, asc::INVALID_OPCODE));
     }
@@ -489,7 +532,7 @@ mod tests {
     #[test]
     fn scsi_disk_request_sense_with_zero_length_is_four_bytes() {
         let mut d = disk(8);
-        let (v, _) = data_in(d.command(&[0x03, 0, 0, 0, 0, 0]));
+        let (v, _) = data_in(d.command(&[0x03, 0, 0, 0, 0, 0], 0));
         assert_eq!(v.len(), 4);
     }
 
@@ -497,29 +540,29 @@ mod tests {
     fn scsi_disk_no_data_commands_are_good() {
         let mut d = disk(8);
         for op in [0x00u8, 0x01, 0x1B, 0x16, 0x17, 0x1D] {
-            assert_eq!(d.command(&[op, 0, 0, 0, 0, 0]), Reply::Status(GOOD), "op {op:02X}");
+            assert_eq!(d.command(&[op, 0, 0, 0, 0, 0], 0), Reply::Status(GOOD), "op {op:02X}");
         }
-        assert_eq!(d.command(&[0x0B, 0, 0, 7, 0, 0]), Reply::Status(GOOD), "SEEK in range");
-        assert_eq!(d.command(&[0x0B, 0, 0, 8, 0, 0]), Reply::Status(CHECK_CONDITION));
+        assert_eq!(d.command(&[0x0B, 0, 0, 7, 0, 0], 0), Reply::Status(GOOD), "SEEK in range");
+        assert_eq!(d.command(&[0x0B, 0, 0, 8, 0, 0], 0), Reply::Status(CHECK_CONDITION));
     }
 
     #[test]
     fn scsi_disk_mode_sense_has_the_block_descriptor_and_pages() {
         let mut d = disk(2048);
-        let (v, s) = data_in(d.command(&[0x1A, 0, 0x00, 0, 255, 0]));
+        let (v, s) = data_in(d.command(&[0x1A, 0, 0x00, 0, 255, 0], 0));
         assert_eq!(s, GOOD);
         assert_eq!(v.len(), 12);
         assert_eq!(v[0], 11, "mode data length excludes itself");
         assert_eq!(v[3], 8, "one block descriptor");
         assert_eq!(&v[5..8], &[0, 0x08, 0x00], "2048 blocks");
         assert_eq!(&v[9..12], &[0, 2, 0], "512-byte blocks");
-        let (v, _) = data_in(d.command(&[0x1A, 0, 0x04, 0, 255, 0]));
+        let (v, _) = data_in(d.command(&[0x1A, 0, 0x04, 0, 255, 0], 0));
         assert_eq!(v[12], 0x04);
         assert_eq!(&v[14..17], &[0, 0, 16], "2048 / (4 heads x 32 sectors) cylinders");
-        let (v, _) = data_in(d.command(&[0x1A, 0, 0x3F, 0, 255, 0]));
+        let (v, _) = data_in(d.command(&[0x1A, 0, 0x3F, 0, 255, 0], 0));
         assert_eq!(v.len(), 12 + 8 + 24 + 20);
-        assert_eq!(d.command(&[0x1A, 0, 0x2A, 0, 255, 0]), Reply::Status(CHECK_CONDITION));
-        let (v, _) = data_in(d.command(&[0x1A, 0, 0x3F, 0, 4, 0]));
+        assert_eq!(d.command(&[0x1A, 0, 0x2A, 0, 255, 0], 0), Reply::Status(CHECK_CONDITION));
+        let (v, _) = data_in(d.command(&[0x1A, 0, 0x3F, 0, 4, 0], 0));
         assert_eq!(v.len(), 4, "allocation length caps it");
     }
 
@@ -527,14 +570,14 @@ mod tests {
     fn scsi_disk_mode_select_takes_its_list() {
         let mut d = disk(8);
         let cdb = [0x15, 0, 0, 0, 12, 0];
-        assert_eq!(d.command(&cdb), Reply::DataOut(12));
-        assert_eq!(d.data_out(&cdb, &[0; 12]), GOOD);
+        assert_eq!(d.command(&cdb, 0), Reply::DataOut(12));
+        assert_eq!(d.data_out(&cdb, &[0; 12], 0), GOOD);
     }
 
     #[test]
     fn scsi_disk_format_unit_zeroes_every_block() {
         let mut d = disk(16);
-        assert_eq!(d.command(&[0x04, 0, 0, 0, 0, 0]), Reply::Status(GOOD));
+        assert_eq!(d.command(&[0x04, 0, 0, 0, 0, 0], 0), Reply::Status(GOOD));
         assert!(d.image().iter().all(|&b| b == 0));
         assert!(d.dirty());
     }
@@ -544,11 +587,11 @@ mod tests {
         let mut d = disk(4);
         let blk = d.image()[BLOCK..2 * BLOCK].to_vec();
         let cdb = [0x2F, 0x02, 0, 0, 0, 1, 0, 0, 1, 0];
-        assert_eq!(d.command(&cdb), Reply::DataOut(BLOCK));
-        assert_eq!(d.data_out(&cdb, &blk), GOOD);
-        assert_eq!(d.data_out(&cdb, &[0xAA; BLOCK]), CHECK_CONDITION);
+        assert_eq!(d.command(&cdb, 0), Reply::DataOut(BLOCK));
+        assert_eq!(d.data_out(&cdb, &blk, 0), GOOD);
+        assert_eq!(d.data_out(&cdb, &[0xAA; BLOCK], 0), CHECK_CONDITION);
         assert_eq!(sense(&mut d).0, key::MISCOMPARE);
-        assert_eq!(d.command(&[0x2F, 0, 0, 0, 0, 3, 0, 0, 1, 0]), Reply::Status(GOOD), "no BYTCHK: GOOD");
+        assert_eq!(d.command(&[0x2F, 0, 0, 0, 0, 3, 0, 0, 1, 0], 0), Reply::Status(GOOD), "no BYTCHK: GOOD");
     }
 
     #[test]
@@ -561,13 +604,13 @@ mod tests {
         assert_eq!(write6(&mut d, 1, &[0; BLOCK]), CHECK_CONDITION);
         assert_eq!(sense(&mut d).0, key::DATA_PROTECT);
         assert_eq!(write6(&mut d, 0, &[0; 3 * BLOCK]), CHECK_CONDITION, "overlapping");
-        assert_eq!(d.command(&[0x04, 0, 0, 0, 0, 0]), Reply::Status(CHECK_CONDITION));
+        assert_eq!(d.command(&[0x04, 0, 0, 0, 0, 0], 0), Reply::Status(CHECK_CONDITION));
         assert_eq!(d.image(), &before[..]);
         assert_eq!(write6(&mut d, 2, &[0; BLOCK]), GOOD, "the volume's own blocks");
         d.set_protected(0..0);
         d.set_write_protect(true);
         assert_eq!(write6(&mut d, 5, &[1; BLOCK]), CHECK_CONDITION);
-        let (v, _) = data_in(d.command(&[0x1A, 0, 0, 0, 12, 0]));
+        let (v, _) = data_in(d.command(&[0x1A, 0, 0, 0, 12, 0], 0));
         assert_eq!(v[2] & 0x80, 0x80, "MODE SENSE shows WP");
     }
 
@@ -611,4 +654,52 @@ mod tests {
         assert_eq!(s, GOOD);
         assert_eq!(got, pat);
     }
+
+    #[test]
+    fn scsi_disk_with_mechanics_holds_req_until_the_media_has_the_block() {
+        use crate::scsi::mech::{Geometry, Mech};
+        use crate::scsi::ncr5380::{cbs, icr, Ncr5380};
+        use crate::scsi::{Phase, Target};
+        let blocks = Geometry::PRODRIVE_40S_BLOCKS as usize;
+        let mut d = Disk::new(vec![0; blocks * BLOCK]).unwrap();
+        d.set_mech(Mech::new(blocks as u32));
+        let mut c = Ncr5380::new();
+        c.attach(Box::new(Target::new(0, d))).unwrap();
+        c.set_time(1000);
+        c.write(0, 0x81);
+        c.write(1, icr::DBUS | icr::SEL);
+        c.write(1, 0);
+        // READ(10) of one block 400 cylinders in.
+        let lba = 400u32 * 105;
+        let l = lba.to_be_bytes();
+        for b in [0x28, 0, l[0], l[1], l[2], l[3], 0, 0, 1, 0] {
+            c.write(3, Phase::Command as u8);
+            c.write(0, b);
+            c.write(1, icr::DBUS);
+            c.write(1, icr::DBUS | icr::ACK);
+            c.write(1, 0);
+        }
+        assert_eq!(Phase::from_bits(c.read(4) >> 2), Phase::DataIn);
+        assert_eq!(c.read(4) & cbs::REQ, 0, "the heads are still seeking");
+        let seek = (crate::scsi::mech::seek_ms(400) * crate::timing::TICKS_PER_SECOND as f64 / 1000.0) as u64;
+        c.set_time(1000 + seek);
+        assert_eq!(c.read(4) & cbs::REQ, 0, "seeked, but the sector hasn't come round");
+        c.set_time(1000 + seek + 2 * crate::scsi::mech::REV_TICKS);
+        assert_eq!(c.read(4) & cbs::REQ, cbs::REQ, "the block is in the buffer");
+    }
+
+    #[test]
+    fn scsi_disk_with_mechanics_is_not_ready_while_spinning_up() {
+        use crate::scsi::mech::Mech;
+        let mut d = disk(64);
+        let mut m = Mech::new(64);
+        m.power_on(0);
+        d.set_mech(m);
+        assert_eq!(d.command(&[0, 0, 0, 0, 0, 0], 10), Reply::Status(CHECK_CONDITION));
+        let (v, _) = data_in(d.command(&[0x03, 0, 0, 0, 18, 0], 10));
+        assert_eq!((v[2], v[12], v[13]), (key::NOT_READY, asc::NOT_READY, 0x01), "becoming ready");
+        let t = crate::scsi::mech::spin_up();
+        assert_eq!(d.command(&[0, 0, 0, 0, 0, 0], t), Reply::Status(GOOD));
+    }
 }
+

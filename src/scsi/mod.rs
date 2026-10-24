@@ -13,6 +13,7 @@
 
 pub mod apm;
 pub mod disk;
+pub mod mech;
 pub mod ncr5380;
 
 /// What one device drives onto the bus (or, resolved, what the bus carries).
@@ -93,7 +94,9 @@ impl Phase {
 pub trait ScsiTarget {
     /// Its SCSI ID (0-7): the data bit it answers selection on.
     fn id(&self) -> u8;
-    fn react(&mut self, bus: &Lines) -> Lines;
+    /// `now` is the time in 14M ticks: a timed target holds REQ back until
+    /// its mechanism has the data (scsi::mech).
+    fn react(&mut self, bus: &Lines, now: u64) -> Lines;
     /// The target itself, for host code that knows its type (save, dirty).
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
@@ -121,9 +124,17 @@ pub enum Reply {
 /// The command layer of a target: what the bytes mean. `Target` does the
 /// bus side (selection, phases, REQ/ACK) for any `Device`.
 pub trait Device {
-    fn command(&mut self, cdb: &[u8]) -> Reply;
+    fn command(&mut self, cdb: &[u8], now: u64) -> Reply;
     /// The DATA OUT bytes a `Reply::DataOut` asked for; returns the status.
-    fn data_out(&mut self, cdb: &[u8], data: &[u8]) -> u8;
+    fn data_out(&mut self, cdb: &[u8], data: &[u8], now: u64) -> u8;
+    /// The earliest tick byte `off` of the current DATA IN may go out.
+    fn data_ready(&self, _off: usize) -> u64 {
+        0
+    }
+    /// The earliest tick the current command's STATUS may go out.
+    fn status_ready(&self) -> u64 {
+        0
+    }
     /// A MESSAGE OUT byte (IDENTIFY and the like).
     fn message(&mut self, _m: u8) {}
     /// RST on the bus.
@@ -181,7 +192,7 @@ impl<D: Device> Target<D> {
     }
 
     /// A phase's last byte has been handshaken: what comes next.
-    fn finish(&mut self, phase: Phase, buf: Vec<u8>, atn: bool) {
+    fn finish(&mut self, phase: Phase, buf: Vec<u8>, atn: bool, now: u64) {
         match phase {
             Phase::MsgOut => {
                 for &m in &buf { self.dev.message(m); }
@@ -196,7 +207,7 @@ impl<D: Device> Target<D> {
                     return;
                 }
                 self.cdb = buf;
-                match self.dev.command(&self.cdb.clone()) {
+                match self.dev.command(&self.cdb.clone(), now) {
                     Reply::Status(s) => self.status(s),
                     Reply::DataIn(v, s) if v.is_empty() => self.status(s),
                     Reply::DataIn(v, s) => {
@@ -205,7 +216,7 @@ impl<D: Device> Target<D> {
                         self.enter(Phase::DataIn, v, n);
                     }
                     Reply::DataOut(0) => {
-                        let s = self.dev.data_out(&self.cdb.clone(), &[]);
+                        let s = self.dev.data_out(&self.cdb.clone(), &[], now);
                         self.status(s);
                     }
                     Reply::DataOut(n) => self.enter(Phase::DataOut, Vec::with_capacity(n), n),
@@ -216,7 +227,7 @@ impl<D: Device> Target<D> {
                 self.status(s);
             }
             Phase::DataOut => {
-                let s = self.dev.data_out(&self.cdb.clone(), &buf);
+                let s = self.dev.data_out(&self.cdb.clone(), &buf, now);
                 self.status(s);
             }
             Phase::Status => self.enter(Phase::MsgIn, vec![COMMAND_COMPLETE], 1),
@@ -234,7 +245,7 @@ impl<D: Device + 'static> ScsiTarget for Target<D> {
         Some(self)
     }
 
-    fn react(&mut self, bus: &Lines) -> Lines {
+    fn react(&mut self, bus: &Lines, now: u64) -> Lines {
         if bus.rst {
             // [SCSI] §5.2.2 hard reset: every device releases the bus.
             if self.st != St::Free { self.st = St::Free; }
@@ -257,7 +268,13 @@ impl<D: Device + 'static> ScsiTarget for Target<D> {
             }
             St::Xfer { phase, buf, pos, want, acked } => {
                 let out = (*phase as u8) & 1 == 0;
-                if !*acked && bus.ack {
+                // Only an ACK answering a REQ we raised counts.
+                let ready = match phase {
+                    Phase::DataIn => self.dev.data_ready(*pos),
+                    Phase::Status => self.dev.status_ready(),
+                    _ => 0,
+                };
+                if !*acked && bus.ack && now >= ready {
                     if out { buf.push(bus.data); }
                     *pos += 1;
                     *acked = true;
@@ -266,17 +283,17 @@ impl<D: Device + 'static> ScsiTarget for Target<D> {
                     let len = if out { *want } else { buf.len() };
                     if *pos >= len {
                         let (p, b) = (*phase, std::mem::take(buf));
-                        self.finish(p, b, bus.atn);
+                        self.finish(p, b, bus.atn, now);
                     }
                 }
             }
         }
-        self.drive()
+        self.drive(now)
     }
 }
 
 impl<D: Device> Target<D> {
-    fn drive(&self) -> Lines {
+    fn drive(&self, now: u64) -> Lines {
         let mut l = Lines::default();
         match &self.st {
             St::Free => {}
@@ -284,7 +301,13 @@ impl<D: Device> Target<D> {
             St::Xfer { phase, buf, pos, acked, .. } => {
                 l.bsy = true;
                 l.set_phase(*phase);
-                l.req = !*acked;
+                // A timed device holds REQ until its data (or status) is ready.
+                let ready = match phase {
+                    Phase::DataIn => self.dev.data_ready(*pos),
+                    Phase::Status => self.dev.status_ready(),
+                    _ => 0,
+                };
+                l.req = !*acked && now >= ready;
                 // In phases: the byte stays on the bus until ACK drops.
                 let i = if *acked { pos.wrapping_sub(1) } else { *pos };
                 if l.io && i < buf.len() { l.drive_data(buf[i]); }

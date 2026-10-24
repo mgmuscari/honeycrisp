@@ -25,6 +25,7 @@
 
 use crate::scsi::apm::{self, HdImage};
 use crate::scsi::disk::Disk;
+use crate::scsi::mech::Mech;
 use crate::scsi::ncr5380::Ncr5380;
 use crate::scsi::Target;
 use crate::slot::SlotCard;
@@ -62,7 +63,10 @@ impl ScsiCard {
         if id >= HOST_ID {
             return Err(format!("SCSI ID {id} is the card's own; disks take 0-6"));
         }
-        let (disk, img) = apm::open(file)?;
+        let (mut disk, img) = apm::open(file)?;
+        // Every disk is a ProDrive 40S mechanism (mailbox #20), spinning.
+        let blocks = disk.blocks();
+        disk.set_mech(Mech::new(blocks));
         self.chip.attach(Box::new(Target::new(id, disk)))?;
         self.images[id as usize] = Some(img);
         Ok(())
@@ -98,13 +102,26 @@ impl ScsiCard {
         Some(r)
     }
 
+    /// What every drive's mechanism did since the last call (seeks, head
+    /// switches, spin-up), by SCSI ID: U7b's sound reads it.
+    pub fn drain_events(&mut self) -> Vec<(u8, crate::scsi::mech::Event)> {
+        let mut out = Vec::new();
+        for id in self.ids() {
+            if let Some(m) = self.disk_mut(id).and_then(|d| d.mech_mut()) {
+                out.extend(m.events.drain(..).map(|e| (id, e)));
+            }
+        }
+        out
+    }
+
     pub fn chip(&mut self) -> &mut Ncr5380 {
         &mut self.chip
     }
 }
 
 impl SlotCard for ScsiCard {
-    fn devsel(&mut self, reg: u8, write: Option<u8>, _now: u64) -> u8 {
+    fn devsel(&mut self, reg: u8, write: Option<u8>, now: u64) -> u8 {
+        self.chip.set_time(now);
         match (reg, write) {
             (0..=7, Some(v)) => { self.chip.write(reg, v); 0 }
             (0..=7, None) => self.chip.read(reg),
@@ -254,10 +271,26 @@ mod tests {
     }
 
     fn pio_in(c: &mut ScsiCard) -> u8 {
-        let v = c.devsel(0, None, 0);
-        c.devsel(1, Some(icr::ACK), 0);
-        c.devsel(1, Some(0), 0);
+        pio_in_at(c, 0)
+    }
+
+    /// One PIO handshake at time `t`, once REQ is up.
+    fn pio_in_at(c: &mut ScsiCard, t: u64) -> u8 {
+        assert_eq!(c.devsel(4, None, t) & cbs::REQ, cbs::REQ, "REQ");
+        let v = c.devsel(0, None, t);
+        c.devsel(1, Some(icr::ACK), t);
+        c.devsel(1, Some(0), t);
         v
+    }
+
+    /// Poll `$C0nE` a slow cycle at a time until DRQ: the time it came.
+    fn wait_drq(c: &mut ScsiCard) -> u64 {
+        let mut t = 0;
+        while c.devsel(0xE, None, t) & 0x80 == 0 {
+            t += crate::timing::TICKS_SLOW;
+            assert!(t < crate::timing::TICKS_PER_SECOND, "no DRQ in a second");
+        }
+        t
     }
 
     #[test]
@@ -277,19 +310,23 @@ mod tests {
         c.devsel(0xD, Some(2), 0);
         c.devsel(2, Some(mode::DMA), 0);
         c.devsel(7, Some(0), 0);
+        // The drive seeks and waits for the sector: poll DRQ, as the ROM
+        // does, while time passes (a slow cycle a poll).
+        let t = wait_drq(&mut c);
+        assert!(t > 0, "a timed drive: the first byte isn't there at once");
         let mut got = Vec::new();
         while got.len() < BLOCK {
-            assert_eq!(c.devsel(0xE, None, 0), 0x80, "byte {}", got.len());
-            got.push(c.devsel(8, None, 0));
+            assert_eq!(c.devsel(0xE, None, t), 0x80, "byte {}", got.len());
+            got.push(c.devsel(8, None, t));
         }
         assert_eq!(&got[..], &vol[5 * BLOCK..6 * BLOCK]);
-        assert_eq!(c.devsel(0xE, None, 0), 0, "STATUS: phase mismatch, no DRQ");
-        c.devsel(2, Some(0), 0);
-        c.devsel(3, Some(Phase::Status as u8), 0);
-        assert_eq!(pio_in(&mut c), 0, "GOOD");
-        c.devsel(3, Some(Phase::MsgIn as u8), 0);
-        assert_eq!(pio_in(&mut c), 0);
-        assert_eq!(c.devsel(4, None, 0) & cbs::BSY, 0);
+        assert_eq!(c.devsel(0xE, None, t), 0, "STATUS: phase mismatch, no DRQ");
+        c.devsel(2, Some(0), t);
+        c.devsel(3, Some(Phase::Status as u8), t);
+        assert_eq!(pio_in_at(&mut c, t), 0, "GOOD");
+        c.devsel(3, Some(Phase::MsgIn as u8), t);
+        assert_eq!(pio_in_at(&mut c, t), 0);
+        assert_eq!(c.devsel(4, None, t) & cbs::BSY, 0);
     }
 
     #[test]
@@ -329,10 +366,27 @@ mod tests {
         assert_eq!(&saved[..9 * BLOCK], &vol[..9 * BLOCK]);
         assert!(c.detach(3).is_err(), "mid-command: STATUS still holds BSY");
         c.devsel(3, Some(Phase::Status as u8), 0);
-        assert_eq!(pio_in(&mut c), 0, "GOOD");
-        c.devsel(3, Some(Phase::MsgIn as u8), 0);
-        pio_in(&mut c);
+        assert_eq!(c.devsel(4, None, 0) & cbs::REQ, 0, "STATUS waits for the media write");
+        let t = crate::timing::TICKS_PER_SECOND;
+        assert_eq!(pio_in_at(&mut c, t), 0, "GOOD");
+        c.devsel(3, Some(Phase::MsgIn as u8), t);
+        pio_in_at(&mut c, t);
         assert!(c.detach(3).is_ok());
         assert!(c.save(3).is_none());
+    }
+
+    #[test]
+    fn scsi_card_reports_the_mechanisms_seeks() {
+        let mut c = card();
+        c.attach(2, crate::prodos::build(&[], "SEEK", 1600).unwrap()).unwrap();
+        // Block 3 + 300: past the first cylinder's 105 blocks.
+        command(&mut c, 2, &[0x08, 0, (303u32 >> 8) as u8, 303u32 as u8, 1, 0]);
+        c.devsel(3, Some(Phase::DataIn as u8), 0);
+        c.devsel(2, Some(mode::DMA), 0);
+        c.devsel(7, Some(0), 0);
+        wait_drq(&mut c);
+        let ev = c.drain_events();
+        assert!(ev.iter().any(|(id, e)| *id == 2 && matches!(e, crate::scsi::mech::Event::Seek(s) if s.cylinders == 2)), "{ev:?}");
+        assert!(c.drain_events().is_empty(), "drained");
     }
 }

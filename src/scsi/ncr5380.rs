@@ -116,6 +116,8 @@ pub struct Ncr5380 {
     /// What each target drove after the last settle.
     drives: Vec<Lines>,
     bus: Lines,
+    /// The time (14M ticks) for the targets: the host's clock.
+    now: u64,
 }
 
 impl Default for Ncr5380 {
@@ -130,7 +132,7 @@ fn or_all<'a>(it: impl Iterator<Item = &'a Lines>) -> Lines {
 
 impl Ncr5380 {
     pub fn new() -> Self {
-        Ncr5380 { r: Regs::default(), targets: Vec::new(), drives: Vec::new(), bus: Lines::default() }
+        Ncr5380 { r: Regs::default(), targets: Vec::new(), drives: Vec::new(), bus: Lines::default(), now: 0 }
     }
 
     /// Put a target on the bus at its ID (mailbox #15: IDs are stable; one
@@ -176,6 +178,15 @@ impl Ncr5380 {
 
     fn index(&self, id: u8) -> Option<usize> {
         self.targets.iter().position(|t| t.id() == id)
+    }
+
+    /// The host's time, for the next accesses: a timed target may have
+    /// moved on (REQ up once its data is ready).
+    pub fn set_time(&mut self, now: u64) {
+        if now != self.now {
+            self.now = now;
+            self.settle();
+        }
     }
 
     /// A CPU read: CS + IOR with A2-A0 = `reg` [DS p10].
@@ -449,7 +460,7 @@ impl Ncr5380 {
             let mine = self.drive(&tbus);
             for i in 0..self.targets.len() {
                 let rest = or_all(self.drives.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, l)| l));
-                self.drives[i] = self.targets[i].react(&mine.or(rest));
+                self.drives[i] = self.targets[i].react(&mine.or(rest), self.now);
             }
             let tbus = or_all(self.drives.iter());
             self.bus = self.drive(&tbus).or(tbus);
@@ -477,14 +488,14 @@ mod tests {
         msgs: Arc<Mutex<Vec<u8>>>,
     }
     impl Device for Stub {
-        fn command(&mut self, cdb: &[u8]) -> Reply {
+        fn command(&mut self, cdb: &[u8], _now: u64) -> Reply {
             match cdb[0] {
                 0x08 => Reply::DataIn((0..cdb[4]).collect(), GOOD),
                 0x0A => Reply::DataOut(cdb[4] as usize),
                 _ => Reply::Status(GOOD),
             }
         }
-        fn data_out(&mut self, _cdb: &[u8], data: &[u8]) -> u8 {
+        fn data_out(&mut self, _cdb: &[u8], data: &[u8], _now: u64) -> u8 {
             self.got.lock().unwrap().extend_from_slice(data);
             GOOD
         }

@@ -268,8 +268,8 @@ mod tests {
 
     fn write(d: &mut Disk, lba: u32, data: &[u8]) -> u8 {
         let cdb = [0x0A, 0, (lba >> 8) as u8, lba as u8, (data.len() / BLOCK) as u8, 0];
-        match d.command(&cdb) {
-            Reply::DataOut(_) => d.data_out(&cdb, data),
+        match d.command(&cdb, 0) {
+            Reply::DataOut(_) => d.data_out(&cdb, data, 0),
             Reply::Status(s) => s,
             o => panic!("{o:?}"),
         }
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(write(&mut disk, 0, &[0; BLOCK]), CHECK_CONDITION);
         assert_eq!(write(&mut disk, 1, &[0; BLOCK]), CHECK_CONDITION);
         assert_eq!(write(&mut disk, 2, &[0; 2 * BLOCK]), CHECK_CONDITION, "straddles the volume");
-        assert_eq!(disk.command(&[0x04, 0, 0, 0, 0, 0]), Reply::Status(CHECK_CONDITION));
+        assert_eq!(disk.command(&[0x04, 0, 0, 0, 0, 0], 0), Reply::Status(CHECK_CONDITION));
         assert_eq!(disk.image(), &before[..]);
         assert_eq!(img.save(&disk).unwrap(), vol);
     }
@@ -384,7 +384,7 @@ mod tests {
             let (mut disk, img) = open(vec![0; blocks * BLOCK]).unwrap();
             assert_eq!((img.kind, img.wrap), (Kind::Hda, 0), "{blocks}");
             assert_eq!(write(&mut disk, 0, &[0x45; BLOCK]), GOOD, "block 0 is the guest's");
-            assert_eq!(disk.command(&[0x04, 0, 0, 0, 0, 0]), Reply::Status(GOOD), "and FORMAT UNIT");
+            assert_eq!(disk.command(&[0x04, 0, 0, 0, 0, 0], 0), Reply::Status(GOOD), "and FORMAT UNIT");
             assert_eq!(img.save(&disk).unwrap(), vec![0; blocks * BLOCK]);
         }
         // A ProDOS volume is still wrapped.
