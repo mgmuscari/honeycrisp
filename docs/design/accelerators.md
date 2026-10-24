@@ -186,7 +186,19 @@ constant gets a [DOC] or [INF] tag naming its source.
   transparent until it's enabled again by a write to `$C05B` (#6).
 
 **Reset:** `$C058` written forces the next reset cold (DIP defaults). A
-warm reset keeps the register state and sets `$C059` bit 2.
+warm reset keeps the register state and sets `$C059` bit 2. The first
+reset after the card is fitted is the power-on one (cold). [INF] A reset
+locks the registers and ends a delay.
+
+**DIP defaults** [DOC, Instruction Manual v1.04 pp. 3–4]: C/D cache on,
+paddle delay on, AppleTalk delay off, counter delay on, CPS follow on,
+enabled at power-up, slot delays on for slots 2 and 6 only, speaker delay
+on. Cache 8K (ZipChipGS) or 16K (Plus/GSX) as shipped.
+
+**Smaller [INF]s in U3:** `$C058` reads 0 while unlocked (the sheet says
+"no-op"); `$C05B` bit 7 is a 1 ms-period square wave on motherboard time;
+`$C05D` reads the bank of the previous cycle (for `LDA $C05D`, the operand
+fetch from the program bank).
 
 ### Wiring
 

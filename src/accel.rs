@@ -8,6 +8,8 @@
 
 use crate::mem::Target;
 
+pub mod zip;
+
 /// What kind of cycle the CPU is running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -161,6 +163,8 @@ pub trait Accelerator {
     fn reset(&mut self, _cold: bool) {}
     /// For the status line ("ZipGS 8 MHz 8K").
     fn describe(&self) -> String;
+    /// The concrete card, for a front end's settings and for tests.
+    fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
 
 #[cfg(test)]

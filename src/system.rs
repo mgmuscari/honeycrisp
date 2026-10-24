@@ -1078,6 +1078,7 @@ mod tests {
         }
         fn dma_write(&mut self, addr: u32, val: u8) { self.log.borrow_mut().dma.push((addr, val)); }
         fn describe(&self) -> String { "scripted".into() }
+        fn as_any(&mut self) -> &mut dyn std::any::Any { self }
     }
 
     fn with_card(spend: crate::accel::Spend, resync_by: u64) -> (System, Shared) {
