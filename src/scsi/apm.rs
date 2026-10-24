@@ -11,8 +11,9 @@
 //! (case-folded); start (24 bits) and size. Status isn't read.
 //!
 //! Three kinds of file:
-//! - a raw whole-disk image (`.hda`, `.img`): already partitioned, used as
-//!   it is; saved as the disk's bytes;
+//! - a raw whole-disk image (`.hda`, `.img`): partitioned, or blank (no
+//!   map and no ProDOS volume, for Apple's HD SC Partition); used as it
+//!   is and saved as the disk's bytes;
 //! - a ProDOS volume (`.hdv`, `.po`): wrapped in a synthesised map whose
 //!   blocks the guest may not write (mailbox #3), stripped on save;
 //! - a `.2mg` holding a ProDOS volume: wrapped the same way; its header
@@ -96,6 +97,16 @@ pub fn rom_takes_as_prodos(kind: &str) -> bool {
     k.len() >= 9 && (0..9).all(|i| k[i] == a[i] || k[i] == b[i])
 }
 
+/// Does block 2 hold a ProDOS volume directory header: no previous block,
+/// storage type $F with a name, 39-byte entries, 13 to a block?
+fn is_prodos_volume(img: &[u8]) -> bool {
+    let k = 2 * BLOCK;
+    img.len() >= 3 * BLOCK
+        && img[k] == 0 && img[k + 1] == 0
+        && img[k + 4] >> 4 == 0xF && img[k + 4] & 0x0F != 0
+        && img[k + 4 + 0x1F] == 0x27 && img[k + 4 + 0x20] == 0x0D
+}
+
 /// The ProDOS volume name in a volume's key block, if it has one.
 fn volume_name(vol: &[u8]) -> Option<String> {
     let h = vol.get(2 * BLOCK + 4..2 * BLOCK + 20)?;
@@ -176,7 +187,9 @@ pub fn open(file: Vec<u8>) -> Result<(Disk, HdImage), String> {
         let around = (file[..range.start].to_vec(), file[range.end..].to_vec());
         return Ok((disk, HdImage { kind: Kind::TwoImg, wrap: WRAP, two_img: Some(around) }));
     }
-    if is_partitioned(&file) {
+    if is_partitioned(&file) || !is_prodos_volume(&file) {
+        // A partitioned disk, or one with neither map nor volume (a blank
+        // disk for Apple's HD SC Partition, U5): used as it is.
         return Ok((Disk::new(file)?, HdImage { kind: Kind::Hda, wrap: 0, two_img: None }));
     }
     let mut disk = Disk::new(wrap(&file)?)?;
@@ -358,11 +371,24 @@ mod tests {
     }
 
     #[test]
-    fn apm_refuses_what_it_cant_wrap() {
+    fn apm_refuses_a_partial_block() {
         assert!(open(vec![0; 513]).is_err());
-        let e = open(vec![0; (MAX_PRODOS_BLOCKS + 1) * BLOCK]).err().unwrap();
-        assert!(e.contains("partition map"), "{e}");
-        assert!(open(vec![0; MAX_PRODOS_BLOCKS * BLOCK]).is_ok());
+    }
+
+    #[test]
+    fn apm_an_unpartitioned_disk_that_isnt_prodos_attaches_raw() {
+        // U5: HD SC Partition gets a blank disk, as a real one comes from
+        // the factory: no map, no volume. It attaches as it is, the guest
+        // may write every block, and it saves byte for byte.
+        for blocks in [40 * 2048, 2048] {
+            let (mut disk, img) = open(vec![0; blocks * BLOCK]).unwrap();
+            assert_eq!((img.kind, img.wrap), (Kind::Hda, 0), "{blocks}");
+            assert_eq!(write(&mut disk, 0, &[0x45; BLOCK]), GOOD, "block 0 is the guest's");
+            assert_eq!(disk.command(&[0x04, 0, 0, 0, 0, 0]), Reply::Status(GOOD), "and FORMAT UNIT");
+            assert_eq!(img.save(&disk).unwrap(), vec![0; blocks * BLOCK]);
+        }
+        // A ProDOS volume is still wrapped.
+        assert_eq!(open(volume(280)).unwrap().1.kind, Kind::Volume);
     }
 
     #[test]

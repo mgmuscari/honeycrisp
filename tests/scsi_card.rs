@@ -13,6 +13,8 @@ use honeycrisp::slot::scsi::{ScsiCard, DEFAULT_SLOT};
 
 const CARD_ROM: &str = "roms/341-0437-A.bin";
 const SYSTEM: &str = "roms/gsos604_System.Disk.po";
+const DIAGNOSTICS: &str = "roms/scsi/SCSIDiagnostics.po";
+const TESTER: &str = "roms/scsi/Apple II SCSI Hard Disk Test Program.dsk";
 const UTILITIES: &str = "roms/scsi/Apple II SCSI Card Utilities 2.0 (8-bit).2mg";
 
 fn read(paths: &[&str]) -> Option<Vec<Vec<u8>>> {
@@ -355,3 +357,88 @@ fn gsos_from_floppy_shows_the_hard_disks_partitions_in_the_finder() {
     assert!(!rows.is_empty(), "the Finder's desktop is the same with and without the hard disk");
     eprintln!("{} rows differ, {}..{}", rows.len(), rows[0], rows[rows.len() - 1]);
 }
+
+fn text80(m: &Machine) -> String {
+    (0..24)
+        .map(|r| {
+            let base = honeycrisp::video::text_addr(false, r);
+            (0..80)
+                .map(|c| {
+                    let b = m.sys.mem.slow[(c & 1 == 0) as usize * 0x1_0000 + base + c / 2] & 0x7F;
+                    if b < 0x20 { (b + 0x40) as char } else { b as char }
+                })
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+}
+
+// ---- U5: Apple's own SCSI software ----
+
+/// Boot `disk` from the floppy with a card holding `rom` and a blank
+/// (all-zero) disk of `blocks` at ID 0.
+fn with_utility(disk: &str, rom: Option<Vec<u8>>, blocks: usize) -> Option<Machine> {
+    let f = read(&[disk, CARD_ROM, "roms/rom01.bin"])?;
+    let mut card = ScsiCard::new(rom.unwrap_or_else(|| f[1].clone())).unwrap();
+    card.attach(0, vec![0; blocks * 512]).unwrap();
+    let mut m = Machine::new(normalize_rom(f[2].clone()), 18);
+    m.sys.insert_card(DEFAULT_SLOT, Box::new(card));
+    m.insert_disk(0, &f[0], disk).unwrap();
+    for _ in 0..1500 { m.run_frame(); }
+    Some(m)
+}
+
+/// Type `keys` (CR and ESC by name), each followed by `frames` frames.
+fn keys(m: &mut Machine, keys: &[&str], frames: u32) {
+    for k in keys {
+        let k = match *k { "CR" => "\r", "ESC" => "\x1b", x => x };
+        type_keys(m, k);
+        for _ in 0..frames { m.run_frame(); }
+    }
+}
+
+/// SCSI Diagnostic V2.0's card tests that need no loopback plug (RAM, ROM,
+/// SCSI ID Jumper): chosen, then run once. The screen at the end.
+fn card_diagnostic(rom: Option<Vec<u8>>) -> Option<String> {
+    let mut m = with_utility(DIAGNOSTICS, rom, 2048)?;
+    keys(&mut m, &["a", "CR", "c", "CR", "a", "CR", "b", "CR", "f", "CR", "ESC", "b", "CR"], 600);
+    Some(text80(&m))
+}
+
+#[test]
+fn apples_scsi_card_diagnostic_passes_ram_rom_and_id_tests() {
+    let Some(t) = card_diagnostic(None) else { return };
+    assert!(t.contains("Testing finished"), "{t}");
+    assert!(!t.contains("not detected") && !t.contains("rror") && !t.contains("ail"), "{t}");
+    // The negative control: one byte of ROM bank 9 flipped, and the same
+    // run stops.
+    let mut rom = std::fs::read(CARD_ROM).unwrap();
+    rom[0x2500] ^= 0xFF;
+    let t = card_diagnostic(Some(rom)).unwrap();
+    assert!(!t.contains("Testing finished"), "a bad ROM passed:\n{t}");
+}
+
+#[test]
+fn apples_hard_disk_tester_passes_a_blank_disk() {
+    let Some(mut m) = with_utility(TESTER, None, 2048) else { return };
+    let t = text80(&m).replace('@', "");
+    assert!(t.contains("No Name Found") && t.contains("1023.5K"), "the drive is listed:\n{t}");
+    keys(&mut m, &["CR"], 0);
+    let pass = (0..30000).any(|_| {
+        m.run_frame();
+        text80(&m).replace('@', "").contains("Pass")
+    });
+    assert!(pass, "{}", text80(&m));
+}
+
+/// What the design planned for U5 can't run here: SCSI Card Utilities 2.0
+/// (HD SC Partition, SCSI Verify) are the High-Speed card's, and refuse
+/// this one (mailbox #23). Pinned so a change in what they see shows up.
+#[test]
+fn scsi_card_utilities_2_0_want_the_high_speed_card() {
+    let Some(mut m) = with_utility(UTILITIES, None, 2048) else { return };
+    assert!(text80(&m).contains("HD SC Partition"), "{}", text80(&m));
+    keys(&mut m, &["2", "CR"], 600);
+    assert!(text80(&m).contains("Apple II High-Speed SCSI card"), "{}", text80(&m));
+}
+
