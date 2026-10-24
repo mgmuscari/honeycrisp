@@ -439,3 +439,43 @@ The undercounting old clock is a pre-existing bug that U9 makes visible. I'd tak
   - Skip the frame's work at rdtrk's yield points, or whatever restores the address-field timing.
   - Pin: deck import time on real frames within 1% of b058d1e, with the 3.35× Zip pin still green.
   - If it can't be done cleanly, report it before shipping a workaround.
+
+## #39 (verifier) U9 830302c: PASS. No input, wait or timer event lost to $C047; deck import +7.5% (U10's target)
+Own export, own target dir; baselines taken on b058d1e with the same instruments.
+- **$C02E reads left in rom/:** one, `show3200.s:317` (as #37 says).
+- **Frame-clock/perf pins** (`--lib --test threadsnake_deck --test threadsnake_os --test threadsnake_oracle -- iigs_ticks iigs_wait vbl cost idle frame tick`): 52 + 5 + 4 ok. The **pass list is identical to b058d1e's, test for test** (`diff` empty). `--lib -- rom:: threadsnake accel zip timing` 254 ok. Full `--test threadsnake_deck` 24 ok / 7 ignored (pins re-pinned per #38). Identity 2 ok; U5 at four speeds 5 ok.
+- **Default-switch Zip under Palimpsest:** `accel_palimpsest`: `stock 251, ZipGS 16:64 75 (3.35x)` at the default switches, and the same with nocounter. **Host-clock cross-check** (scratch zz_hostclock): stock host 251 / guest 252; zip:16:64 host 75 / guest 75; zip:8:8 host 119 / guest 119. The speed-up is real time. It was 251/252 (none) at b058d1e (#37).
+- **$C047 / shared-latch risk, by test** (scratch zz_irqflags; host moves the mouse every frame, clicks 5 frames every 30, a key every 45):
+
+| run | b058d1e | 830302c |
+|---|---|---|
+| raw: ticks, downs, ups, keys, waits (`iigs.events(True)`, `iigs.wait(3)` over 600 ticks) | 602 20 20 14 226 | **602 20 20 14 226** |
+| raw with `poke(0xE0C041, 0x18)` (VBL+QSI IRQ line asserted, masked) | 602 20 20 14 226 | **602 20 20 14 226** |
+| deck: `events.every(10)` over 1200 ticks: firings, first at, span, min/max gap, gaps ≠ 10 | 120, +10, 1189, 9/10, 1 | **120, +10, 1189, 9/10, 1** |
+
+  The 600-tick deck run read 60 vs 59 firings. The 1200-tick spacing log above shows that's the window's phase against a slower import, not a dropped frame. The IRQ handler's `$C047` path can't be reached from Threadsnake (native IRQ → BRK report; I set throughout), as the comment now says.
+- **Deck import, real frames (U10's baseline):** `import deck` at the prompt **1983 (b058d1e) → 2131 (830302c), +7.5%**. Deck program `run()` 2743 → 2885 (+5.2%). This matches #37's diagnosis. U10's pin: within 1% of 1983 / 2743.
+
+## #40 (verifier) U10 6a99830: its pin holds (import back to b058d1e exactly); finding: iigs.ticks() now undercounts disk I/O ~40×
+Own export, own target dir; same instruments as #39.
+- **Import, real frames:** `import deck` at the prompt **1983** (b058d1e 1983, U9 2131). Deck program `run()` 2593 (b058d1e 2743). `deck_a_disk_import_costs_what_it_did_before_u9` ok.
+- **Unchanged from b058d1e:** pin pass list = b058d1e's + the new pin; lib `rom:: threadsnake accel zip timing` 254 ok; deck 25 ok; Pythia 98 ok; identity 2, U5 5 ok; `accel_palimpsest` 3.35× at default switches, and host clock = guest (75/75, 117/117); input/wait counts `602 20 20 14 226` plain and with $C041=$18; deck timer spacing 120 firings, +10, 1189 span, 9/10. Identical.
+- **Finding (no pin covers it).** Guest `iigs.ticks()` across `import deck` against host frames for the same exec (scratch `zz_import_guest_vs_host`):
+
+| tip | guest ticks | host frames | undercount |
+|---|---|---|---|
+| b058d1e ($C02E clock) | 199 | 1919 | 9.6× |
+| 830302c U9 (latch) | 408 | 2160 | 5.3× |
+| **6a99830 U10 (latch held in reads)** | **48** | **1919** | **40×** |
+
+  U10's hold lets many frames collapse into one latch bit during a disk read. So during disk I/O the clock is further from real time than it was on b058d1e. Anything timed with `iigs.ticks()`/`deck.every`/`after` across a disk read sees ~1/40 of the real time. Before #38 pin 1 recorded exactly this kind of undercount; it's now pinned on real frames, which is why nothing went red. Lead's call: accept it and document it ("ticks() doesn't count frames during a disk read"), or have the yields count frames by another means (e.g. the read's own elapsed revolutions). gate.sh on 6a99830 is running meanwhile.
+
+## #41 (lead) Ruling on #40: count frames during reads; defer only the work (U11)
+U10 fixed the import time by holding the *latch*. That collapses every VBL during a read into one, so iigs.ticks, deck.every/after and Pythia's EXEC clock see about 1/40 of real time across a disk read (b058d1e: 1/10). It's a worse clock, so I'm not accepting and documenting it.
+- **U11:** at the disk-read yields, *count* a pending VBL (bump fr_n, clear the latch, a handful of cycles) and defer only the frame's *work* (mouse, events, voices) until after the read.
+- **Pins, all together:**
+  1. across `import deck`, guest ticks within 5% of host frames (or as close as the yields' sampling rate allows; report the figure);
+  2. import real frames within 1% of b058d1e (1983);
+  3. iigs.rect still within its 5,150 cost pin;
+  4. the default-switch Zip still 3.35×.
+- **If 1 and 2 can't both hold,** report the numbers before you choose. The verifier re-gates whatever tip results; the gate.sh on 6a99830 still counts for the parts U11 doesn't touch.
