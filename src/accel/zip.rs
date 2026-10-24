@@ -247,16 +247,18 @@ impl Accelerator for Zip {
         let now = bus.now;
         if a.kind != Kind::Idle { self.bank = (a.addr >> 16) as u8; }
         self.watch(&a, now);
-        // [INF] Unlocked, the Zip answers its own registers inside the
-        // card, on its clock: no motherboard cycle. Its utility's speed
-        // loop (ZIPGS.SYS16) reads 8.20 MHz for an 8 MHz card this way,
-        // 5.41 with a 1 MHz cycle per access (mailbox #26).
-        if std::mem::take(&mut self.answered) { return Spend::Card { until: self.clock.cycle(now) }; }
+        let answered = std::mem::take(&mut self.answered);
         // Off the clock: disabled, or following the system's slow speed
-        // (CPS follow, `!fast_mode`).
+        // (CPS follow, `!fast_mode`). The CPU runs on the motherboard's
+        // clock, so even a register the card answers is a stock cycle (#30).
         if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) || now < self.slot_until {
             return Spend::Transparent;
         }
+        // [INF] Unlocked and on its clock, the Zip answers its own
+        // registers inside the card: no motherboard cycle. Its utility's
+        // speed loop (ZIPGS.SYS16) reads 8.20 MHz for an 8 MHz card this
+        // way, 5.41 with a 1 MHz cycle per access.
+        if answered { return Spend::Card { until: self.clock.cycle(now) }; }
         // [INF] A delay stops reads from the cache, not the card's clock
         // (Whitesel: the Zip "ignore[s] that any data can be read from the
         // cache"): reads go to the motherboard, internal cycles stay card
@@ -685,6 +687,37 @@ mod tests {
         for s in [&mut stock, &mut z] { mixed(s); }
         assert_eq!(z.ticks, stock.ticks);
         assert_eq!(z.mega2_cycles(), stock.mega2_cycles());
+    }
+
+    /// #30: unlocked but off the clock (disabled, or CPS follow with the
+    /// system slow), the register cycles are the motherboard's too: the
+    /// machine stays stock.
+    #[test]
+    fn zip_unlocked_off_the_clock_registers_keep_stock_timing() {
+        let run = |s: &mut System| for i in 0..2000u32 {
+            s.read(0x00_C05B);
+            s.read(0x00_0300);
+            s.read(0xE0_2000);
+            s.dma_write(0x00_2000 + (i & 0xFF), 1);
+            s.read(0x00_C05B);
+            s.idle(0);
+        };
+        for (what, cps) in [("disabled", false), ("CPS follow, system slow", true)] {
+            // The same history from reset on both: the Zip off the clock
+            // from the start (SW1/6, or the system slow), then unlocked.
+            let mut stock = System::new(vec![0; 0x2_0000], 2);
+            stock.reset();
+            let dips = Dips { disabled: !cps, ..Dips::default() };
+            let mut z = sys_with(ZipConfig { dips, ..ZipConfig::new(8_000_000, 8) });
+            for s in [&mut stock, &mut z] {
+                if cps { s.cyareg = 0; }
+                unlock(s);
+                run(s);
+            }
+            assert_eq!(z.ticks, stock.ticks, "{what}");
+            assert_eq!(z.mega2_cycles(), stock.mega2_cycles(), "{what}");
+            assert_eq!(z.read(0x00_C05B) & 0x03, 0, "{what}: the Zip answered (unlocked)");
+        }
     }
 
     /// #18's loop: DMA cycles between slow and fast reads.
