@@ -99,6 +99,7 @@ pub struct Zip {
     fresh: bool,
     /// A delay runs until this tick.
     delay_until: u64,
+    slot_until: u64,
     /// $C05E/$C05F: the last tag written; $C05B bit 6.
     last_tag: u8,
     tag_updated: bool,
@@ -117,7 +118,7 @@ pub struct Zip {
 impl Zip {
     pub fn new(cfg: ZipConfig) -> Self {
         let mut z = Zip { cfg, clock: Clock::new(cfg.hz), options: 0, slot_delays: 0, disabled: false, unlocked: false, unlock_count: 0,
-                          warm: false, force_cold: false, fresh: true, delay_until: 0, last_tag: 0, tag_updated: false, bank: 0,
+                          warm: false, force_cold: false, fresh: true, delay_until: 0, slot_until: 0, last_tag: 0, tag_updated: false, bank: 0,
                           trash_next: false, answered: false, tags: vec![0; cfg.cache_kb as usize * 1024 / 2] };
         z.power_up();
         z
@@ -144,7 +145,7 @@ impl Zip {
     }
 
     /// A delay is running at `now` ($C05B bit 3).
-    pub fn delaying(&self, now: u64) -> bool { now < self.delay_until }
+    pub fn delaying(&self, now: u64) -> bool { now < self.delay_until || now < self.slot_until }
 
     fn c059(&self) -> u8 {
         self.options | if self.warm { c059::WARM } else { 0 } | if self.cfg.dma { c059::DMA } else { 0 } | c059::GS
@@ -237,7 +238,7 @@ impl Zip {
                 && self.slot_delays & 1 << (lo >> 8 & 7) != 0 => SLOT_DELAY,
             _ => return,
         };
-        self.start_delay(now, len);
+        if len == SLOT_DELAY { self.slot_until = self.slot_until.max(now + len); } else { self.start_delay(now, len); }
     }
 }
 
@@ -253,7 +254,7 @@ impl Accelerator for Zip {
         if std::mem::take(&mut self.answered) { return Spend::Card { until: self.clock.cycle(now) }; }
         // Off the clock: disabled, or following the system's slow speed
         // (CPS follow, `!fast_mode`).
-        if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) {
+        if self.disabled || (self.options & c059::CPS_FOLLOW != 0 && !bus.fpi_fast) || now < self.slot_until {
             return Spend::Transparent;
         }
         // [INF] A delay stops reads from the cache, not the card's clock
@@ -310,6 +311,7 @@ impl Accelerator for Zip {
         let Target::Io(a @ 0xC058..=0xC05F) = *t else { return false };
         // [DOC] Any write to $C058-$C05F, locked or not, ends a delay.
         self.delay_until = 0;
+        self.slot_until = 0;
         let was_unlocked = self.unlocked;
         if a == 0xC05A { self.c05a_write(v); }
         if !was_unlocked { return false; }
@@ -336,6 +338,7 @@ impl Accelerator for Zip {
         self.unlocked = false;
         self.unlock_count = 0;
         self.delay_until = 0;
+        self.slot_until = 0;
     }
 
     fn describe(&self) -> String {
@@ -620,6 +623,26 @@ mod tests {
         assert!(c <= 2, "{c}");
     }
 
+    /// Lead ruling on #15 (2) [INF]: the FPI refreshes on its own while
+    /// the CPU runs from the cache, so a miss after a long cached run pays
+    /// no backlog: it costs what a miss costs in steady state.
+    #[test]
+    fn zip_a_miss_after_a_long_cached_run_pays_no_refresh_backlog() {
+        let mut s = zip();
+        s.read(0x00_0300);
+        // Steady state: misses a few hits apart (well under REFRESH_TICKS).
+        let mut steady = 0;
+        for i in 0..40u32 {
+            for _ in 0..4 { s.read(0x00_0300); }
+            steady = steady.max(cost(&mut s, |s| { s.read(0x00_4000 + i); }));
+        }
+        // A long run from the cache (many refresh periods), then one miss.
+        for _ in 0..5000 { s.read(0x00_0300); }
+        let long = cost(&mut s, |s| { s.read(0x00_5000); });
+        assert!(long <= steady, "after a long run {long} vs steady state at most {steady}");
+        assert!(long < 2 * crate::system::TICKS_FAST, "no refresh paid: {long}");
+    }
+
     #[test]
     fn zip_a_dma_write_updates_a_cached_byte() {
         let mut s = zip();
@@ -751,6 +774,18 @@ mod tests {
         assert!(c <= 2, "an internal cycle at card speed: {c}");
         let c = cost(&mut s, |s| { s.read(0x00_0300); });
         assert!(c >= crate::system::TICKS_FAST, "a cached byte from the motherboard: {c}");
+    }
+
+    #[test]
+    fn zip_a_slot_delay_runs_the_cpu_at_bus_speed() {
+        // [INF] (d): a slot delay (slot 6, the disk port, on by default)
+        // is "board disabled" in full: every cycle the motherboard's, so
+        // the 3.5" driver's cycle-counted write loops run at stock timing.
+        let mut s = zip();
+        s.read(0x00_0300);
+        s.read(0x00_C0EC); // IWM, slot 6 I/O
+        let c = cost(&mut s, |s| s.idle(0));
+        assert_eq!(c, crate::system::TICKS_FAST, "an internal cycle at FPI speed");
     }
 
     #[test]

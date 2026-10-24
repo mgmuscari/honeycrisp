@@ -196,7 +196,11 @@ constant gets a [DOC] or [INF] tag naming its source.
   made a delayed Zip identical to stock: the XMAS demo's border part then
   couldn't tell CPS follow on from off at the default DIPs. With (c), CPS
   off breaks it (FAQ Q1), and self-test 05, BenchMark and the identity
-  pins all still hold. Triggers:
+  pins all still hold. **[INF] (d): slot delays are the exception**:
+  they run every cycle at bus speed (Transparent). Under (c) alone,
+  GS/OS's 3.5" writes through slot 6 ran their cycle-counted loops with
+  card-speed internal cycles and only worked by luck (a half-tick change
+  in the clock's rounding lost BenchMark's RESULT.DAT write). Triggers:
   - paddle: `$C070` and `$C020` [DOC, register sheet];
   - counter: `$C02E`, `$C07E`;
   - speaker: `$C030`, enabled by `$C05C` bit 0;
