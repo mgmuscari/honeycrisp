@@ -222,15 +222,21 @@ unit numbering follows ProDOS's: a slot gives two units per ProDOS's call
    - GS/OS from floppy, with the drivers, shows a blank 80 MB disk's
      partitions in the Finder (screenshot).
 5. **U5, Apple's own software** (the disks in `roms/scsi/`):
+   - HD SC Partition (SCSI Card Utilities 1.0, the rev C card's own)
+     partitions a blank disk (its default: two 20 MB "Apple PRODOS"
+     partitions); GS/OS, from floppy with Apple's drivers, initializes
+     both and mounts them; after save and a fresh boot they mount again
+     unasked (the GS/OS write of 4c, read back);
+   - Apple's Installer, under GS/OS, runs the 1990 utilities' "SCSI HD
+     Driver" script onto a hard disk through SCSIHD.Driver, and every
+     file it wrote reads back byte for byte. (That script also installs
+     its own 1990 GS.OS over 6.0.4's, and the mix doesn't boot, so the
+     reboot to the Finder is shown by Verification 4's 6.0.4 tests);
    - SCSI Diagnostic V2.0's RAM, ROM and SCSI ID tests pass, and fail
      with one card-ROM byte flipped (the loopback tests need the plug);
    - the 1986 SCSI Hard Disk Tester passes a blank disk;
-   - Apple's Installer, under GS/OS, runs the SCSI Card Utilities' "SCSI
-     HD Driver" script onto a hard disk through SCSIHD.Driver, and every
-     file it wrote reads back byte for byte (the GS/OS write of 4c);
-   - SCSI Card Utilities 2.0's HD SC Partition and SCSI Verify are the
-     High-Speed card's and refuse this one, so partitioning by Apple's
-     utility waits for the rev C card's own disk (HD SC Setup, 1.x).
+   - SCSI Card Utilities 2.0 are the High-Speed card's and refuse this
+     one (pinned).
 6. **U6, rate, derived and then measured:**
    - first, the expected KB/s comes from the ROM's PDMA loop cycle count
      and the slot-cycle timing, written down in advance;

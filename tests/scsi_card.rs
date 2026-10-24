@@ -15,6 +15,7 @@ const CARD_ROM: &str = "roms/341-0437-A.bin";
 const SYSTEM: &str = "roms/gsos604_System.Disk.po";
 const DIAGNOSTICS: &str = "roms/scsi/SCSIDiagnostics.po";
 const TESTER: &str = "roms/scsi/Apple II SCSI Hard Disk Test Program.dsk";
+const UTILITIES_1: &str = "roms/scsi/Apple II SCSI Card Utilities 1.0.2mg";
 const UTILITIES: &str = "roms/scsi/Apple II SCSI Card Utilities 2.0 (8-bit).2mg";
 
 fn read(paths: &[&str]) -> Option<Vec<Vec<u8>>> {
@@ -318,6 +319,14 @@ fn rom03_boots_gsos_with_apples_drivers_from_the_hard_disk_to_the_finder() {
     gsos_from_the_hard_disk("roms/rom03.bin");
 }
 
+/// Control Panel startup slot 5 (the 3.5" drives) in battery RAM, so a
+/// bootable hard disk on the card doesn't boot first. Call `reset` after.
+fn startup_slot_5(m: &mut Machine) {
+    for _ in 0..60 { m.run_frame(); }
+    m.sys.rtc.bram[0x28] = 5;
+    m.sys.rtc.fix_checksum();
+}
+
 fn write_png(path: &str, m: &Machine) {
     use honeycrisp::video::{FB_H, FB_W};
     let f = std::fs::File::create(path).unwrap();
@@ -333,7 +342,9 @@ fn write_png(path: &str, m: &Machine) {
 fn finder_from_floppy(hd: Option<Vec<u8>>, extra: u32) -> Option<Machine> {
     let sys = system_with_scsi_drivers()?;
     let mut m = machine("roms/rom01.bin", hd.into_iter().collect())?;
+    startup_slot_5(&mut m);
     m.insert_disk(0, &sys, "System.Disk.po").unwrap();
+    m.reset();
     let f = reach_finder(&mut m, 12000);
     assert!(f.is_some(), "no Finder:\n{}", text_screen(&m));
     for _ in 0..extra { m.run_frame(); }
@@ -504,10 +515,7 @@ fn apples_installer_writes_the_scsi_drivers_onto_the_hard_disk_under_gsos() {
     let Some(f) = read(&[SYSTEM, UTILITIES]) else { return };
     let hd = renamed(f[0].clone(), "HARD.DISK");
     let Some(mut m) = machine("roms/rom01.bin", vec![hd.clone()]) else { return };
-    // Startup slot 5 (the 3.5" drives), so the card doesn't boot first.
-    for _ in 0..60 { m.run_frame(); }
-    m.sys.rtc.bram[0x28] = 5;
-    m.sys.rtc.fix_checksum();
+    startup_slot_5(&mut m);
     m.insert_disk(0, &sys, "System.Disk.po").unwrap();
     m.insert_disk(1, &f[1], "util.2mg").unwrap();
     m.reset();
@@ -539,4 +547,55 @@ fn apples_installer_writes_the_scsi_drivers_onto_the_hard_disk_under_gsos() {
         assert_eq!(got.file_type, want.file_type, "{mine}");
         assert!(v.read(&got) == uv.read(&want), "{mine} reads back as written");
     }
+}
+
+/// HD SC Partition (SCSI Card Utilities 1.0, the rev C card's own, 1988)
+/// on a blank 40 MB disk: its default two 20 MB partitions, written. The
+/// card's saved image.
+fn hd_sc_partition() -> Option<Vec<u8>> {
+    let mut m = with_utility(UTILITIES_1, None, 82020)?;
+    for (k, f) in [("2", 600), ("CR", 600), ("1", 600), ("CR", 600), ("1", 600), ("CR", 600), ("CR", 900), ("Y", 900), ("CR", 1500)] {
+        keys(&mut m, &[k], f);
+    }
+    assert!(text80(&m).contains("The partitions were successfully written"), "{}", text80(&m));
+    Some(card(&mut m).save(0).unwrap().unwrap())
+}
+
+#[test]
+fn hd_sc_partition_writes_an_apple_partition_map_the_rom_reads() {
+    let Some(img) = hd_sc_partition() else { return };
+    let parts = honeycrisp::scsi::apm::partitions(&img);
+    for p in &parts { eprintln!("{p:?}"); }
+    let prodos: Vec<_> = parts.iter().filter(|p| honeycrisp::scsi::apm::rom_takes_as_prodos(&p.kind)).collect();
+    assert_eq!(prodos.len(), 2, "{parts:?}");
+}
+
+/// Verification 5: HD SC Partition partitions a blank disk; GS/OS (from
+/// the floppy, with Apple's drivers) asks to initialize each partition
+/// (.APPLESCSI.HD01.00, .01) and does, as HD1 and HD2; the card's saved
+/// image holds two clean ProDOS volumes by those names; and a fresh
+/// machine with the saved image mounts both with no question asked, to
+/// the same desktop (the GS/OS write of 4c, read back after save and
+/// reload). Screenshot: target/scsi_hdsc_partitioned.png.
+#[test]
+fn hd_sc_partition_then_gsos_initializes_and_mounts_the_partitions() {
+    let Some(img) = hd_sc_partition() else { return };
+    let Some(mut m) = finder_from_floppy(Some(img), 900) else { return };
+    // Each "GS/OS does not recognize this disk" alert: Initialize, a name,
+    // Initialize. Coordinates read off screenshots.
+    gui(&mut m, "c:507,119;w:300;k:HD1;c:401,165;w:1800;c:507,119;w:300;k:HD2;c:401,165;w:2400");
+    write_png("target/scsi_hdsc_partitioned.png", &m);
+    let saved = card(&mut m).save(0).unwrap().unwrap();
+    let parts: Vec<_> = honeycrisp::scsi::apm::partitions(&saved).into_iter()
+        .filter(|p| honeycrisp::scsi::apm::rom_takes_as_prodos(&p.kind)).collect();
+    for (p, name) in parts.iter().zip(["HD1", "HD2"]) {
+        let vol = &saved[p.start as usize * 512..(p.start + p.size) as usize * 512];
+        let r = honeycrisp::prodos::check(vol);
+        assert!(r.ok() && r.leaks.is_empty(), "{name}: {:?} {:?}", r.errors, r.leaks);
+        assert_eq!(honeycrisp::prodos::Volume::new(vol).name(), name);
+    }
+    use honeycrisp::video::{FB_H, FB_W};
+    let desk = |m: &Machine| -> Vec<u32> { (0..FB_H).flat_map(|y| m.sys.fb[y * FB_W + FB_W * 3 / 4..(y + 1) * FB_W].to_vec()).collect() };
+    let Some(again) = finder_from_floppy(Some(saved), 900) else { return };
+    assert!(desk(&again) == desk(&m), "the reloaded disk mounts as it was left");
 }
