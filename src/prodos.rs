@@ -190,6 +190,10 @@ pub fn build_at(nodes: &[Node], volume: &str, blocks: usize, stamp: [u8; 4]) -> 
     if !valid_prodos(volume) {
         return Err(format!("{volume:?} is not a ProDOS volume name"));
     }
+    // The header's total_blocks is 16 bits (scsi mailbox #9: 65,536 wrote 0).
+    if blocks > 65535 {
+        return Err(format!("a ProDOS volume is at most 65535 blocks, not {blocks}"));
+    }
     let bitmap_blocks = blocks.div_ceil(4096);
     let mut b = Builder { img: vec![0; blocks * BLOCK], used: vec![false; blocks], stamp };
     for k in 0..VOL_KEY + VOL_BLOCKS + bitmap_blocks {

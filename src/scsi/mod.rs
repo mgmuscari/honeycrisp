@@ -11,6 +11,7 @@
 //! REQ/ACK edge at a time, so the host's own PIO and pseudo-DMA loops pace
 //! every byte.
 
+pub mod apm;
 pub mod disk;
 pub mod ncr5380;
 
