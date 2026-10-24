@@ -236,20 +236,43 @@ fetch from the program bank).
 
 ### Wiring
 
-- **Desktop:** `--accel zip[:MHZ[:CACHE_KB]]` in `src/main.rs`
-  (default 8 MHz, 8K); `Machine` builds the card. A launcher row in
+- **Desktop:** `--accel MODEL[:MHZ[:CACHE_KB[:SWITCHES]]]` in
+  `src/main.rs`; `Machine` builds the card. A launcher row in
   `src/bin/honeycrisp-launcher.rs`.
 - **Web:** `Emulator::set_accel(spec)` in `web/src/lib.rs`, before power
-  on. Preferences ▸ Accelerator (none / ZipGS, MHz, cache) in
-  `web/www/main.js`, saved in `S.accel` and applied at power on, like RAM.
-- **Status line:** shows "ZipGS 8 MHz 8K" beside the RAM (web info bar
-  and summary; the desktop's window title, which has no RAM field).
-- **The DIP switches (U8, #36):** `zip:MHZ:CACHE_KB:SWITCHES`, the
-  switches comma-separated by name, each a change from the manual's
-  defaults: `nocounter`, `nocps`, `nopaddle`, `nospeaker`, `nolc`, `ext`,
-  `noslotN`/`slotN` (and each one's opposite). The status line names the
-  changed ones ("ZipGS 16 MHz 64K nocounter"). The launcher has a
-  Switches menu, the web Preference checkboxes. Owners set them.
+  on. Preferences ▸ Accelerator in `web/www/main.js` (rules in
+  `web/www/accel.js`), saved in `S.accel` and applied at power on, like
+  RAM. While None is chosen the card's controls are disabled and greyed
+  (the launcher hides them).
+- **One option list (`src/accel/catalog.rs`):** the models, each with
+  its clocks, cache sizes, defaults and DMA, and the DIP switches, each
+  with its spec name, label, one-line description (manual, register
+  sheet, FAQ) and manual default. The launcher reads it directly; the web
+  gets it as `catalog().accel` from the wasm. Neither front end keeps a
+  list of its own (`web/tests/accel.test.mjs` checks the web's controls
+  are exactly the catalog's; the launcher's tests build every spec from
+  it).
+- **Models (research §2.1):** `zipgs`, ZipChip GS (1500): CPU socket
+  only, 8K as shipped, DMA ($C059 bit 1) only with the 1501 kit (the
+  spec's `dma`); `zipplus`, ZipChip GS Plus (1525): 16K, DMA slot card;
+  `zipgsx`, ZipGSX (1600): 8/16/32/64K, slot card, DMA present [INF: no
+  source says so of the GSX itself]. A spec may name only the model's
+  cache sizes. The clock list (7/8/10/12/14/16 MHz menus; 1–20 in a
+  spec) is the same for every model [INF]. `zip`, the spec before models,
+  is an alias of the ZipGSX, the one model sold with all four sizes, so
+  saved settings and old CLI specs still parse (their DMA bit now reads
+  1). A launcher setting saved before models reads as the ZipGSX.
+- **Status line:** names the model: "ZipGSX 8 MHz 8K" beside the RAM
+  (web info bar and summary; the desktop's window title, which has no
+  RAM field), then `dma` for a fitted 1501 kit, then the changed switches.
+- **The DIP switches (U8, #36):** the spec's SWITCHES, comma-separated
+  by name, are the changes from the manual's defaults: `nolc`,
+  `nopaddle`, `ext`, `nocounter`, `nocps`, `slotN`/`noslotN` for all
+  seven slots (slots 2 and 6 on as shipped), `nospeaker` (and each one's
+  opposite). Both front ends show each switch's state as a checkbox
+  ("Counter delay", checked as shipped) and save only the differences,
+  in the status line's order ("ZipGSX 16 MHz 64K nocounter"). Owners set
+  them.
 - **Palimpsest's frame clock (U9, #35, #36):** it used to read the beam
   counter `$C02E` thousands of times a second, and every read restarts a
   ZipGS counter delay, so a Zip at its default switches never ran
@@ -278,10 +301,10 @@ fetch from the program bank).
   and still lose theirs; counting inside them cost 1.3% of the import, so
   it isn't done (docs/threadsnake-deviations.md).
 - **One spec everywhere:** `accel::from_spec` reads `none` or
-  `zip[:MHZ[:CACHE_KB[:SWITCHES]]]` (MHz 1–20, cache 8/16/32/64) for `--accel`, the
-  launcher's `--accel zip:M:K` and the web's `S.accel`.
-  `Machine::set_accel` fits the card and resets (the card's power-on).
-  The launcher's menus offer 7/8/10/12/14/16 MHz and the four sizes.
+  `MODEL[:MHZ[:CACHE_KB[:SWITCHES]]]` for `--accel`, the launcher's
+  arguments and the web's `S.accel`, checking the cache size against the
+  model. `Machine::set_accel` fits the card and resets (the card's
+  power-on).
 
 ## Consequences
 
