@@ -11,6 +11,7 @@
 //! REQ/ACK edge at a time, so the host's own PIO and pseudo-DMA loops pace
 //! every byte.
 
+pub mod disk;
 pub mod ncr5380;
 
 /// What one device drives onto the bus (or, resolved, what the bus carries).
@@ -222,7 +223,11 @@ impl<D: Device> Target<D> {
     }
 }
 
-impl<D: Device> ScsiTarget for Target<D> {
+impl<D: Device + 'static> ScsiTarget for Target<D> {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn react(&mut self, bus: &Lines) -> Lines {
         if bus.rst {
             // [SCSI] §5.2.2 hard reset: every device releases the bus.
