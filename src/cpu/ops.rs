@@ -61,7 +61,7 @@ impl Cpu {
     fn fetch(&mut self, b: &mut impl Bus) -> u8 {
         let a = self.pca();
         self.pc = self.pc.wrapping_add(1);
-        self.rd(b, a)
+        self.rd_pgm(b, a)
     }
     #[inline(always)]
     fn fetch16(&mut self, b: &mut impl Bus) -> u16 {

@@ -48,32 +48,49 @@ seam are listed under Consequences so Part 1 doesn't close them off.
 ### The seam: `src/accel.rs` (new)
 
 ```rust
+pub struct Access { kind: Kind, addr: u32, target: Target, slow: bool }
+pub enum Kind { Read, Write, Idle, Vector }
 pub trait Accelerator {
-    /// One CPU cycle. `access` is what the pins show: read/write/idle/vector,
-    /// the 24-bit address, and the FPI's verdict (Fast, Slow, Io, Slot) from
-    /// `mem.decode`. Returns how the cycle is spent.
+    /// One CPU cycle. `access` is what the pins show: its kind, the 24-bit
+    /// address, the FPI's decode (`mem::Target`, all six variants, with the
+    /// storage offset) and whether stock would make it a slow cycle.
     fn cycle(&mut self, access: Access, bus: &BusState) -> Spend;
-    /// $C0xx intercepts (the Zip's $C058-$C05F): Some(value) if the card answers.
-    fn io_read(&mut self, a: u16, now: u64) -> Option<u8> { None }
-    fn io_write(&mut self, a: u16, v: u8, now: u64) -> bool { false }
+    /// After a Motherboard cycle: the card's next clock edge.
+    fn resync(&mut self, now: u64) -> u64 { now }
+    /// The card answers a read itself (the Zip's $C058-$C05F, Part 2's bank
+    /// $BC and reset vectors): Some(value). Called before the Target is acted
+    /// on, for reads and vector pulls.
+    fn read(&mut self, addr: u32, t: &Target, kind: Kind, now: u64) -> Option<u8> { None }
+    /// The card takes a write: true, and the motherboard doesn't see it.
+    fn write(&mut self, addr: u32, t: &Target, v: u8, now: u64) -> bool { false }
     /// A slot DMA write went by (cache snoop).
     fn dma_write(&mut self, addr: u32, val: u8) {}
     fn reset(&mut self, cold: bool) {}
+    fn describe(&self) -> String;
 }
-pub enum Spend { Card, Motherboard { slow: bool } }
+pub enum Spend { Card { until: u64 }, Motherboard { slow: bool }, Transparent }
 ```
 
 **What `System` holds:** `accel: Option<Box<dyn Accelerator>>`.
 
 **The read, write, idle and vector paths** in `Bus for System` call
-`self.spend(access, slow)`. Then:
+`self.spend(kind, addr, target, slow)`. Then:
 - **`None`:** `spend` is today's `charge(slow)`, called as now, so stock
   timing is unchanged.
 - **`Some`:** the card decides:
-  - **`Card`:** a cycle on the card's own clock. The motherboard bus isn't
-    used, and FPI refresh and sync state don't move.
+  - **`Card { until }`:** a cycle on the card's own clock, ending at
+    `until`. The motherboard bus isn't used and FPI refresh doesn't move.
+    The CPU has left the 1 MHz phase, so `synced` clears (the next Mega II
+    cycle pays its setup again). Lines still end: one function
+    (`catch_up_lines`) runs `end_line` for both kinds of cycle (#4).
   - **`Motherboard { slow }`:** the CPU stalls for a real FPI cycle, which is
     today's `charge(slow)`, then resyncs to its own clock.
+  - **`Transparent`:** the card is off the clock (disabled, or CPS follow
+    with the FPI slow): exactly `charge(slow)` with no resync, so cycle
+    counts are stock's. (A resync after every 1 MHz cycle would push each
+    one past its Mega II boundary.)
+- **DMA** keeps its own `charge(true)` (it is the FPI's cycle, not the
+  CPU's) and only calls `dma_write` for the snoop (#6).
 
 **Time on the card's clock.** Card clocks (osc ÷ 4) don't divide 14M, so
 the card keeps a rational remainder: each card cycle adds
@@ -111,31 +128,45 @@ constant gets a [DOC] or [INF] tag naming its source.
     disabled;
   - `$C05D` = the current 65816 bank;
   - `$C05E`/`$C05F` = the last tag written.
+- **Writes (#6):** `$C059` bits 7–3 are R/W (bits 2–0 read-only);
+  `$C05D`'s high nibble sets the speed step (read back in `$C05A`'s high
+  nibble); `$C05B` ← any value enables the card at the current speed;
+  `$C05C` = slot and speaker delay enables.
 - **Any write in the range**, locked or not, ends a delay in progress
   [DOC].
 - **[INF] The unlock counter** resets on any other `$C05A` value. The
   sheet doesn't say.
 
-**The cache:**
-- **[INF] Organization:** direct-mapped, 1-byte lines, unified, on 24-bit
-  addresses.
-- **What's cached:** everything except `$C000–$CFFF`. The language card
-  (`$D000–$FFFF` when LC RAM is banked in) is cached unless the "C/D cache"
-  bit is off.
+**The cache (#3, #7):**
+- **Tags only.** The card never holds data: every value comes from the
+  motherboard's storage, so a cached read can't return a stale value by
+  construction. A coherence gap can only mistime, never misread.
+- **[INF] Keyed on the decoded Target** (`Fast(o)`/`Slow(o)`/`Rom(o)`),
+  not the 24-bit address: bank, language-card and aux switching then need
+  no flush. The real Zip sees only the CPU pins and must track the map
+  itself; Target keying assumes it does so perfectly.
+- **[INF] Organization:** direct-mapped, 1-byte lines, unified.
+- **What's cached:** `Fast`/`Slow`/`Rom` targets. `Io`/`Slot`/`None` never
+  fill. The language card (`$D000–$FFFF` when LC RAM is banked in) is
+  cached unless the "C/D cache" bit (`$C059` bit 7) is set to disable it.
 - **Reads:**
   - **A hit** is `Card`.
   - **A miss** is `Motherboard { slow: decoded slow }`, and fills the line.
 - **Writes:**
-  - Every write updates the line and also goes to the motherboard (write
+  - Every write fills the line and also goes to the motherboard (write
     through), because shadowing must see it.
-  - **[INF] Posted writes:** a 1-entry write buffer. The CPU continues on
-    `Card` cycles while the posted write's motherboard cycle runs. The
-    next motherboard access waits for the buffer to drain.
+  - **[INF] Posted writes:** only `Fast`/`Slow` writes are posted, into a
+    1-entry buffer. The CPU continues on `Card` cycles; the posted cycle is
+    accounted with a bus-free cursor (the next motherboard access starts at
+    `max(ticks, bus_free_at)`), not a second `charge`. I/O and slot writes
+    drain the buffer and run synchronously, so devices see them at their
+    real time (#4).
   - The "single-entry" figure comes from a game author's README, not a
     primary source, and is tagged so; `ZipConfig` keeps the depth as a
     parameter.
 - **I/O and slot accesses** always go to the motherboard.
-- **DMA writes** update the line (snoop).
+- **DMA writes** go through `dma_write` (snoop; with tags only, the line
+  stays valid and the data is already in the motherboard's storage).
 
 **Slowdowns:**
 - **CPS follow** (`$C059` bit 3): when the FPI would run slow (`$C036`
@@ -143,7 +174,7 @@ constant gets a [DOC] or [INF] tag naming its source.
   the Zip is transparent and every cycle is today's `charge`.
 - **Delays** last 5 ms (slots ~50 ms) of "board disabled": uncached, at bus
   speed. Triggers:
-  - paddle: `$C070`, and `$C064–$C067` reads [INF: which addresses];
+  - paddle: `$C070` and `$C020` [DOC, register sheet];
   - counter: `$C02E`, `$C07E`;
   - speaker: `$C030`, enabled by `$C05C` bit 0;
   - external: [INF] an IRQ taken while it's enabled, per Whitesel's
@@ -151,8 +182,8 @@ constant gets a [DOC] or [INF] tag naming its source.
   - slot n: an access to `$C0n0–$C0nF` (n≥1) or `$Cn00–$CnFF`, enabled by
     `$C05C` bit n [INF: the trigger addresses].
 - **`$C05B` bit 3** reads 1 while a delay runs.
-- **Disable** (`$C05A` ← other, or `$C05B`): the Zip is transparent until
-  it's enabled again.
+- **Disable** (`$C05A` ← any value but `$5x`/`$Ax`): the Zip is
+  transparent until it's enabled again by a write to `$C05B` (#6).
 
 **Reset:** `$C058` written forces the next reset cold (DIP defaults). A
 warm reset keeps the register state and sets `$C059` bit 2.
@@ -189,13 +220,16 @@ warm reset keeps the register state and sets `$C059` bit 2.
   NOT-FROM-SCHEMATIC in code, as `src/timing.rs` does. The Doom README's
   write-buffer claim is labelled as emulator-adjacent.
 - **Part 2 must fit the seam without reshaping it.** The TWGS needs:
-  - **Code vs data fetches** (VPA/VDA), for its data-cache disable. The CPU
-    already has `fetch` (`src/cpu/ops.rs`). Part 2 adds an access kind to
-    `Access`, an additive change.
+  - **Code vs data fetches** (VPA/VDA), for its data-cache disable. U1
+    added `Bus::fetch` (default = `read`; `Cpu::fetch` calls it), which
+    touches the CPU trait, additively. Part 2 overrides it in `System` and
+    adds a `Kind::Fetch`.
   - **The CPU's I flag**, for the IRQ-logic slowdown. Part 2 adds a P
     snapshot to `BusState`.
-  - **A bank-`$BC` decode** for its ROM, config register and NOVRAM.
-  - **A reset-vector overlay** on bank `$00`.
+  - **A bank-`$BC` decode** for its ROM, config register and NOVRAM:
+    `Accelerator::read`/`write` see every address with its Target (#5).
+  - **A reset-vector overlay** on bank `$00`: `read_vector` calls the same
+    hook with `Kind::Vector`.
 
   None of these changes Part 1's semantics.
 - **No one-way doors.** The card is off by default and is never written to
@@ -233,9 +267,10 @@ warm reset keeps the register state and sets `$C059` bit 2.
      `$C05B` bit 3 tracks it.
 5. **U5, oracles from the real ROM** (`tests/accel_zip.rs`; needs
    `roms/rom01.bin`; skips, as `tests/self_test.rs` does, without it):
-   - with the Zip enabled, the ROM self-test fails 0B and 0C;
-   - it fails 05 unless the counter delay is on, as the Zip's Instruction
-     Manual says (pp. 3–4).
+   - the self-test halts at its first failure (#8), so: with the counter
+     delay off it halts on 05xxxxxx; with it on it gets past 05 and halts
+     on 0B ("at times", manual p. 2) or 0C, never anything else and never
+     System Good (Instruction Manual pp. 2, 4).
 
    That is a documented behavior of the real card reproduced from the
    real ROM.

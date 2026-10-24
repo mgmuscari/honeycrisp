@@ -27,6 +27,12 @@ pub trait Bus {
     fn read_vector(&mut self, addr: u32) -> u8 {
         self.read(addr)
     }
+    /// A read with VPA high: an opcode or operand byte at PBR:PC. Only an
+    /// accelerator that tells code from data needs it (the TWGS's data-cache
+    /// disable, docs/design/accelerators.md); everything else sees a read.
+    fn fetch(&mut self, addr: u32) -> u8 {
+        self.read(addr)
+    }
 }
 
 pub mod flag {
@@ -90,6 +96,13 @@ impl Cpu {
     fn rd(&mut self, bus: &mut impl Bus, addr: u32) -> u8 {
         self.cycles += 1;
         bus.read(addr & 0xFF_FFFF)
+    }
+
+    /// Program fetch: a read cycle with VPA high.
+    #[inline(always)]
+    fn rd_pgm(&mut self, bus: &mut impl Bus, addr: u32) -> u8 {
+        self.cycles += 1;
+        bus.fetch(addr & 0xFF_FFFF)
     }
 
     /// Vector fetch: a read cycle with /VP asserted.

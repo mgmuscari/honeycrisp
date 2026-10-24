@@ -6,6 +6,7 @@
 //! Mega II through M2SEL waits for the next 1 MHz edge and takes 14 ticks.
 //! A scanline is 64 short cycles + 1 stretched cycle = 912 ticks, 262 lines.
 
+use crate::accel::{Access, Accelerator, BusState, Kind, Spend};
 use crate::adb::Adb;
 use crate::cpu::Bus;
 use crate::iwm::Iwm;
@@ -70,6 +71,9 @@ pub struct System {
     pub dma_cycles: u64,
     /// Peripheral cards, indexed by slot number (0 unused).
     pub slots: [Option<Card>; 8],
+    /// An accelerator card between the CPU and the FPI (docs/design/
+    /// accelerators.md). None = the stock machine: every cycle is `charge`.
+    pub accel: Option<Box<dyn Accelerator>>,
 }
 
 /// In `System::disk_catalog`'s text, a library card's first line starts
@@ -123,6 +127,7 @@ impl System {
             slots: Default::default(),
             dma_cycles: 0,
             dma_bank: 0,
+            accel: None,
         }
     }
 
@@ -192,6 +197,7 @@ impl System {
             Target::Slot(n, a) => { self.slot_access(n, a, Some(val)); }
             Target::Rom(_) | Target::None => {}
         }
+        if let Some(c) = self.accel.as_mut() { c.dma_write(addr, val); }
     }
 
     /// One bus cycle to a card's /IOSEL or /IOSTROBE space.
@@ -220,6 +226,7 @@ impl System {
         self.mem.c8_owner = None;
         for card in self.slots.iter_mut().flatten() { card.reset(); }
         if let Some(m) = self.modem.as_mut() { m.power_cycle("reset"); }
+        if let Some(c) = self.accel.as_mut() { c.reset(false); }
     }
 
     /// Mega II 1 MHz cycles since power-on (65 per line, the last one stretched).
@@ -270,10 +277,67 @@ impl System {
             self.ticks += TICKS_FAST;
             self.synced = false;
         }
+        self.catch_up_lines();
+    }
+
+    /// Run `end_line` for every line `ticks` has passed: the one place
+    /// device time follows CPU time, for stock and card cycles alike.
+    fn catch_up_lines(&mut self) {
         while self.ticks >= self.line_start + TICKS_LINE {
             self.end_line();
         }
     }
+
+    /// One CPU cycle through the accelerator seam. With no card this is
+    /// `charge(slow)` and nothing else, so stock timing is unchanged.
+    fn spend(&mut self, kind: Kind, addr: u32, target: Target, slow: bool) {
+        if self.accel.is_none() { return self.charge(slow); }
+        let bus = BusState { now: self.ticks, fpi_fast: self.fast_mode() };
+        let access = Access { kind, addr, target, slow };
+        let Some(card) = self.accel.as_mut() else { unreachable!() };
+        match card.cycle(access, &bus) {
+            Spend::Transparent => self.charge(slow),
+            Spend::Card { until } => {
+                debug_assert!(until >= self.ticks, "a card cycle can't end before it starts");
+                self.ticks = until.max(self.ticks);
+                // The CPU left the 1 MHz phase: the next Mega II cycle
+                // needs its setup again.
+                self.synced = false;
+                self.catch_up_lines();
+            }
+            Spend::Motherboard { slow } => {
+                self.charge(slow);
+                if let Some(c) = self.accel.as_mut() { self.ticks = c.resync(self.ticks); }
+                self.catch_up_lines();
+            }
+        }
+    }
+
+    /// The card answers a CPU read itself (`Accelerator::read`): the value,
+    /// with the cycle spent. None (and nothing spent) lets the stock path run.
+    fn card_read(&mut self, addr: u32, t: Target, kind: Kind) -> Option<u8> {
+        let now = self.ticks;
+        let v = self.accel.as_mut()?.read(addr, &t, kind, now)?;
+        let slow = matches!(t, Target::Slot(..) | Target::Slow(_) | Target::Io(_));
+        self.spend(kind, addr, t, slow);
+        if let (Target::Io(a), Some(l)) = (t, &mut self.io_log) { l.push((a, None, v)); }
+        Some(v)
+    }
+
+    /// `card_read` for writes: true if the card took it.
+    fn card_write(&mut self, addr: u32, t: Target, val: u8) -> bool {
+        let now = self.ticks;
+        if !self.accel.as_mut().is_some_and(|c| c.write(addr, &t, val, now)) { return false; }
+        let slow = match t {
+            Target::Slot(..) | Target::Slow(_) | Target::Io(_) => true,
+            Target::Fast(o) => self.mem.shadow_target(o).is_some(),
+            _ => false,
+        };
+        self.spend(Kind::Write, addr, t, slow);
+        if let (Target::Io(a), Some(l)) = (t, &mut self.io_log) { l.push((a, Some(val), 0)); }
+        true
+    }
+
 
     fn end_line(&mut self) {
         if self.board.slow_faulty() {
@@ -577,59 +641,67 @@ impl Bus for System {
     fn read(&mut self, addr: u32) -> u8 {
         let t = self.mem.decode(addr, false);
         self.mem.cx_touch(addr);
+        if self.accel.is_some() {
+            if let Some(v) = self.card_read(addr, t, Kind::Read) { return v; }
+        }
         match t {
-            Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, None) }
+            Target::Slot(n, a) => { self.spend(Kind::Read, addr, t, true); self.slot_access(n, a, None) }
             Target::Fast(o) => {
-                self.charge(false);
+                self.spend(Kind::Read, addr, t, false);
                 if self.board.fast_faulty() { self.board.fast_read(&self.mem.fast, o) } else { self.mem.fast[self.board.fast_addr(o) as usize] }
             }
-            Target::Slow(o) => { self.charge(true); self.board.slow_read(&self.mem.slow, o) }
+            Target::Slow(o) => { self.spend(Kind::Read, addr, t, true); self.board.slow_read(&self.mem.slow, o) }
             Target::Rom(o) => {
-                self.charge(false);
+                self.spend(Kind::Read, addr, t, false);
                 if self.board.rom_faulty() { self.board.rom_read(&self.mem.rom, o) } else { self.mem.rom[o as usize % self.mem.rom.len()] }
             }
             Target::Io(a) => {
-                self.charge(true);
+                self.spend(Kind::Read, addr, t, true);
                 let v = self.io_read(a);
                 if let Some(l) = &mut self.io_log { l.push((a, None, v)); }
                 v
             }
-            Target::None => { self.charge(false); 0 }
+            Target::None => { self.spend(Kind::Read, addr, t, false); 0 }
         }
     }
 
     fn write(&mut self, addr: u32, val: u8) {
         let t = self.mem.decode(addr, true);
         self.mem.cx_touch(addr);
+        if self.accel.is_some() && self.card_write(addr, t, val) { return; }
         match t {
-            Target::Slot(n, a) => { self.charge(true); self.slot_access(n, a, Some(val)); }
+            Target::Slot(n, a) => { self.spend(Kind::Write, addr, t, true); self.slot_access(n, a, Some(val)); }
             Target::Fast(o) => {
                 if self.board.fast_faulty() { self.board.fast_write(&mut self.mem.fast, o, val); } else { self.mem.fast[self.board.fast_addr(o) as usize] = val; }
                 match self.mem.shadow_target(o) {
-                    Some(s) => { self.board.slow_write(&mut self.mem.slow, s, val); self.charge(true); }
-                    None => self.charge(false),
+                    Some(s) => { self.board.slow_write(&mut self.mem.slow, s, val); self.spend(Kind::Write, addr, t, true); }
+                    None => self.spend(Kind::Write, addr, t, false),
                 }
             }
-            Target::Slow(o) => { self.board.slow_write(&mut self.mem.slow, o, val); self.charge(true); }
+            Target::Slow(o) => { self.board.slow_write(&mut self.mem.slow, o, val); self.spend(Kind::Write, addr, t, true); }
             Target::Io(a) => {
-                self.charge(true);
+                self.spend(Kind::Write, addr, t, true);
                 if let Some(l) = &mut self.io_log { l.push((a, Some(val), 0)); }
                 self.io_write(a, val);
             }
-            Target::Rom(_) | Target::None => self.charge(false),
+            Target::Rom(_) | Target::None => self.spend(Kind::Write, addr, t, false),
         }
     }
 
     /// /VP goes to the FPI (sheet 1): vector pulls always come from the ROM,
     /// whatever the language card or I/O shadowing say about bank $00.
     fn read_vector(&mut self, addr: u32) -> u8 {
-        self.charge(false);
         let off = self.mem.rom.len() - 0x1_0000 + (addr & 0xFFFF) as usize;
+        let t = Target::Rom(off as u32);
+        if self.accel.is_some() {
+            if let Some(v) = self.card_read(addr, t, Kind::Vector) { return v; }
+        }
+        self.spend(Kind::Vector, addr, t, false);
         if self.board.rom_faulty() { self.board.rom_read(&self.mem.rom, off as u32) } else { self.mem.rom[off] }
     }
 
-    fn idle(&mut self, _addr: u32) {
-        self.charge(false);
+    fn idle(&mut self, addr: u32) {
+        self.spend(Kind::Idle, addr, Target::None, false);
     }
 
     fn boundary(&mut self) {
@@ -964,5 +1036,156 @@ mod tests {
         assert!(s.rtc.seconds() < 5, "{}", s.rtc.seconds());
         assert!(s.rtc.bram.iter().any(|&b| b != 0), "garbage, not zeros");
         assert!(sys().rtc.seconds() > 1_000_000, "a good battery keeps the time");
+    }
+
+    /// The seam (accelerators U1): a scripted card, so the tests read what
+    /// `System` does with each `Spend`.
+    #[derive(Default)]
+    struct Script {
+        seen: Vec<crate::accel::Access>,
+        dma: Vec<(u32, u8)>,
+        writes_seen: Vec<(u32, u8)>,
+    }
+    type Shared = std::rc::Rc<std::cell::RefCell<Script>>;
+
+    struct Scripted {
+        spend: crate::accel::Spend,
+        resync_by: u64,
+        log: Shared,
+    }
+
+    impl crate::accel::Accelerator for Scripted {
+        fn cycle(&mut self, a: crate::accel::Access, bus: &crate::accel::BusState) -> crate::accel::Spend {
+            self.log.borrow_mut().seen.push(a);
+            match self.spend {
+                // Scripted `until` is relative: the card walks forward that many ticks.
+                crate::accel::Spend::Card { until } => crate::accel::Spend::Card { until: bus.now + until },
+                s => s,
+            }
+        }
+        fn resync(&mut self, now: u64) -> u64 { now + self.resync_by }
+        fn read(&mut self, addr: u32, t: &Target, kind: crate::accel::Kind, _: u64) -> Option<u8> {
+            match (t, kind) {
+                (Target::Io(0xC05B), _) => Some(0x42),
+                (_, crate::accel::Kind::Vector) if addr == 0xFFFC => Some(0x99),
+                _ if addr >> 16 == 0xBC => Some(0xBC),
+                _ => None,
+            }
+        }
+        fn write(&mut self, addr: u32, t: &Target, v: u8, _: u64) -> bool {
+            self.log.borrow_mut().writes_seen.push((addr, v));
+            matches!(t, Target::Io(0xC05A))
+        }
+        fn dma_write(&mut self, addr: u32, val: u8) { self.log.borrow_mut().dma.push((addr, val)); }
+        fn describe(&self) -> String { "scripted".into() }
+    }
+
+    fn with_card(spend: crate::accel::Spend, resync_by: u64) -> (System, Shared) {
+        let mut s = sys();
+        let log: Shared = Default::default();
+        s.accel = Some(Box::new(Scripted { spend, resync_by, log: log.clone() }));
+        (s, log)
+    }
+
+    #[test]
+    fn accel_card_cycles_skip_refresh_and_leave_the_1mhz_phase() {
+        use crate::accel::{Access, Kind, Spend};
+        let (mut s, log) = with_card(Spend::Transparent, 0);
+        s.read(0xE0_2000); // a stock slow cycle first: on the 1 MHz phase
+        assert!(s.synced);
+        let refresh = s.next_refresh;
+        s.accel = Some(Box::new(Scripted { spend: Spend::Card { until: 3 }, resync_by: 0, log: log.clone() }));
+        for i in 1..=10u32 {
+            let t = s.ticks;
+            s.read(0x00_0300 + i);
+            assert_eq!(s.ticks, t + 3);
+        }
+        assert_eq!(s.next_refresh, refresh, "no FPI refresh on card cycles");
+        assert!(!s.synced, "the CPU left the 1 MHz phase");
+        let a = *log.borrow().seen.last().unwrap();
+        assert_eq!(a, Access { kind: Kind::Read, addr: 0x00_030A, target: Target::Fast(0x030A), slow: false });
+    }
+
+    #[test]
+    fn accel_card_cycles_drive_the_line_clock() {
+        use crate::accel::Spend;
+        let (mut s, _) = with_card(Spend::Card { until: 3 }, 0);
+        for _ in 0..(TICKS_LINE * LINES as u64 * 2 / 3 + 10) { s.read(0x00_0300); }
+        assert_eq!(s.frame, 2, "two frames of card cycles end two frames");
+    }
+
+    #[test]
+    fn accel_sees_each_kind_with_the_decoded_target() {
+        use crate::accel::{Access, Kind, Spend};
+        let (mut s, log) = with_card(Spend::Transparent, 0);
+        s.read(0xE0_2000);
+        s.write(0x00_0400, 1); // shadowed text page
+        s.write(0x00_0300, 1);
+        s.read(0x00_C030);
+        s.idle(0x00_1234);
+        s.read_vector(0x00_FFEE);
+        let got = log.borrow().seen.clone();
+        assert_eq!(got, vec![
+            Access { kind: Kind::Read, addr: 0xE0_2000, target: Target::Slow(0x2000), slow: true },
+            Access { kind: Kind::Write, addr: 0x00_0400, target: Target::Fast(0x0400), slow: true },
+            Access { kind: Kind::Write, addr: 0x00_0300, target: Target::Fast(0x0300), slow: false },
+            Access { kind: Kind::Read, addr: 0x00_C030, target: Target::Io(0xC030), slow: true },
+            Access { kind: Kind::Idle, addr: 0x00_1234, target: Target::None, slow: false },
+            Access { kind: Kind::Vector, addr: 0x00_FFEE, target: Target::Rom(0x1_FFEE), slow: false },
+        ]);
+    }
+
+    #[test]
+    fn accel_transparent_is_stock_charge_exactly() {
+        use crate::accel::Spend;
+        let mut stock = sys();
+        let (mut card, _) = with_card(Spend::Transparent, 7);
+        for s in [&mut stock, &mut card] {
+            for i in 0..5000u32 {
+                s.read(0x00_0300 + (i & 0xFF));
+                if i % 7 == 0 { s.read(0xE0_2000); }
+                if i % 11 == 0 { s.write(0x00_0400, 0); }
+                if i == 2500 { s.write(0x00_C036, 0x00); }
+            }
+        }
+        assert_eq!((card.ticks, card.next_refresh, card.synced), (stock.ticks, stock.next_refresh, stock.synced));
+    }
+
+    #[test]
+    fn accel_motherboard_is_charge_then_resync() {
+        use crate::accel::Spend;
+        let mut stock = sys();
+        let (mut card, _) = with_card(Spend::Motherboard { slow: true }, 2);
+        stock.read(0xE0_2000);
+        card.read(0xE0_2000);
+        assert_eq!(card.ticks, stock.ticks + 2, "the FPI's slow cycle, then the card's edge");
+        let (mut card, _) = with_card(Spend::Motherboard { slow: false }, 0);
+        let mut stock = sys();
+        stock.read(0x00_0300); // stock: a fast cycle (with the first refresh)
+        card.read(0xE0_2000); // the card asked for a fast FPI cycle
+        assert_eq!(card.ticks, stock.ticks);
+    }
+
+    #[test]
+    fn accel_answers_reads_takes_writes_and_snoops_dma() {
+        use crate::accel::Spend;
+        let (mut s, log) = with_card(Spend::Transparent, 0);
+        assert_eq!(s.read(0x00_C05B), 0x42, "the card answers $C05B");
+        assert_eq!(s.read_vector(0x00_FFFC), 0x99, "and a vector pull");
+        assert_eq!(s.read(0xBC_0000), 0xBC, "and its own bank");
+        s.mem.fast[0x3000] = 0x77;
+        assert_eq!(s.read(0x00_3000), 0x77, "and lets the rest through");
+        assert_eq!(log.borrow().seen.len(), 4, "every one of them spent a cycle");
+        s.write(0x00_C05A, 0); // taken by the card
+        s.write(0x00_C05E, 0); // not taken: AN3 low, DHIRES on
+        assert!(s.video.dhires);
+        s.write(0x00_C05F, 0);
+        assert!(!s.video.dhires);
+        assert_eq!(log.borrow().writes_seen, vec![(0x00_C05A, 0), (0x00_C05E, 0), (0x00_C05F, 0)]);
+        let cycles = log.borrow().seen.len();
+        s.dma_write(0x00_2000, 0x5A);
+        assert_eq!(log.borrow().dma, vec![(0x00_2000, 0x5A)]);
+        assert_eq!(s.mem.fast[0x2000], 0x5A);
+        assert_eq!(log.borrow().seen.len(), cycles, "a DMA cycle is the FPI's, not the CPU's");
     }
 }
