@@ -156,8 +156,12 @@ constant gets a [DOC] or [INF] tag naming its source.
 - **Writes:**
   - Every write fills the line and also goes to the motherboard (write
     through), because shadowing must see it.
-  - **[INF] Posted writes:** RAM writes (and writes to ROM/nothing) are
-    posted, into a 1-entry buffer: `Spend::Posted { slow, until }`. The
+  - **[INF] Synchronous by default (#22, #24):** `write_buffer: 0`, each
+    write waits for its FPI cycle. FAQ Q18's period BenchMark times match
+    it (5 of 6 within 3.5% at 14 and 16 MHz); the 1-entry buffer below ran
+    8–26% fast.
+  - **[INF] Posted writes, as a parameter:** with `write_buffer` > 0, RAM
+    writes (and writes to ROM/nothing) are posted: `Spend::Posted { slow, until }`. The
     CPU continues on its card cycle; `System` runs the write's FPI cycle
     (`fpi_cycle`, which moves the FPI's sync/refresh state but not
     `ticks`) from `max(ticks, bus_free_at)`, and the next motherboard

@@ -46,16 +46,18 @@ pub struct ZipConfig {
     /// The DMA kit or a slot card is present ($C059 bit 1).
     pub dma: bool,
     pub dips: Dips,
-    /// [INF] posted-write buffer depth: "the assumed single-entry write
-    /// buffer of the ZipGS" (iigs-doom README: emulator-adjacent, not a
-    /// primary source).
+    /// [INF] posted-write buffer depth; 0 = every write waits for its FPI
+    /// cycle. Default 0: FAQ Q18's period BenchMark times match synchronous
+    /// writes (5 of 6 within 3.5% at 14 and 16 MHz); the iigs-doom README's
+    /// single-entry buffer (emulator-adjacent, not a primary source) runs
+    /// 8-26% fast (mailbox #22, #24).
     pub write_buffer: usize,
 }
 
 impl ZipConfig {
     pub fn new(hz: u64, cache_kb: u32) -> Self {
         assert!(matches!(cache_kb, 8 | 16 | 32 | 64), "ZipGS caches are 8, 16, 32 or 64 KB");
-        ZipConfig { hz, cache_kb, dma: false, dips: Dips::default(), write_buffer: 1 }
+        ZipConfig { hz, cache_kb, dma: false, dips: Dips::default(), write_buffer: 0 }
     }
 }
 
@@ -554,8 +556,22 @@ mod tests {
     }
 
     #[test]
-    fn zip_a_shadowed_video_write_reaches_the_mega2_at_once_and_is_posted() {
+    fn zip_writes_are_synchronous_by_default() {
+        // #24: the CPU waits out each write's FPI cycle (no posting).
         let mut s = zip();
+        s.read(0x00_0300);
+        let c = cost(&mut s, |s| s.write(0x00_0400, 0xC1));
+        assert!(c >= crate::system::TICKS_SLOW, "a shadowed write waits for its 1 MHz cycle: {c}");
+        let c = cost(&mut s, |s| s.write(0x00_0300, 1));
+        assert!(c >= crate::system::TICKS_FAST, "a fast-RAM write waits for its FPI cycle: {c}");
+        assert_eq!(s.mem.slow[0x400], 0xC1);
+    }
+
+    #[test]
+    fn zip_a_shadowed_video_write_reaches_the_mega2_at_once_and_is_posted() {
+        // With the posting buffer configured (write_buffer 1, the
+        // iigs-doom README's model).
+        let mut s = sys_with(ZipConfig { write_buffer: 1, ..ZipConfig::new(8_000_000, 8) });
         let c = cost(&mut s, |s| s.write(0x00_0400, 0xC1));
         assert_eq!(s.mem.slow[0x400], 0xC1);
         assert!(c < crate::system::TICKS_SLOW, "posted: the CPU didn't wait for the 1 MHz cycle: {c}");
