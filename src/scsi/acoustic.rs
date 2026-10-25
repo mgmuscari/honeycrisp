@@ -12,11 +12,14 @@
 //!   coasting seek, the accelerate's end and the decelerate's start, and
 //!   the stop. The pitch never moves with seek length; only the kicks'
 //!   spacing and strength do. A one-cylinder seek is position mode: one
-//!   soft tick.
+//!   soft tick. Each kick also carries a fraction of a millisecond of
+//!   band-passed noise (the impact), and no two seeks are alike: each
+//!   kick's strength and each seek's tuning vary by a percent or so [INF],
+//!   from a seeded generator (the same bits on every target).
 //! - **Spindle** ([QPM] 3,662 rpm = 61.03 Hz): the rotation rate and its
 //!   harmonics (imbalance), a ball-bearing tone, the motor's torque
-//!   ripple and a little air noise, all following the rotation rate as it
-//!   spins up. The geometry behind the bearing and motor tones isn't in
+//!   ripple, a little air noise and the bearings' broadband rolling noise,
+//!   all following the rotation rate as it spins up. The geometry behind the bearing and motor tones isn't in
 //!   the manual: [INF].
 //!
 //! The drive is a box beside the computer, so this is mixed into the
@@ -57,6 +60,28 @@ pub const IDLE_RMS: f64 = 0.0025;
 const SPINDLE: [(f64, f64); 5] = [(1.0, 1.0), (2.0, 0.4), (3.0, 0.2), (3.0 * 1.0001, 0.15), (12.0, 0.1)];
 /// [INF] Air noise, against the 1x tone.
 const AIR: f64 = 0.05;
+/// [INF] Bearing noise (the balls' rolling, broadband and bright, Roush's
+/// "imperfections in the bearing"), against the 1x tone: band-passed
+/// white noise around BEARING_HZ. With AIR it puts 2-8 kHz about 27 dB
+/// under the idle RMS: quiet, but it is what the ear hears of an idle
+/// drive (A-weighting takes 26 dB off the 61 Hz hum).
+const BEARING: f64 = 0.12;
+const BEARING_HZ: (f64, f64) = (4000.0, 0.8);
+/// [INF] The impact in each kick ([R] Roush: arm modes are "excited
+/// whenever the rotary actuated arm comes to a sudden stop"; the dense
+/// high modes the bank doesn't hold): band-passed noise (BURST_HZ: centre,
+/// Q) whose envelope jumps by BURST x the kick's strength and decays with
+/// BURST_TAU, so it is over (-30 dB) before half a millisecond.
+const BURST: f64 = 4.0;
+const BURST_HZ: (f64, f64) = (7000.0, 0.7);
+const BURST_TAU: f64 = 0.00012;
+/// [INF] No two seeks alike: each kick's strength varies by up to
+/// +-JITTER, and each seek retunes every mode by up to +-DETUNE (the
+/// arm's position and temperature move them a little).
+const JITTER: f64 = 0.015;
+const DETUNE: f64 = 0.01;
+/// The generators' seeds: fixed, so every target renders the same bits.
+const SEED: u32 = 0x2545_F491;
 
 struct Mode {
     a1: f64,
@@ -66,10 +91,95 @@ struct Mode {
     y2: f64,
 }
 
+impl Mode {
+    /// A resonator at `f` Hz with quality `q`, weight `w`.
+    fn new(f: f64, q: f64, w: f64) -> Mode {
+        let mut m = Mode { a1: 0.0, a2: 0.0, w, y1: 0.0, y2: 0.0 };
+        m.tune(f, q);
+        m
+    }
+
+    /// Move the resonance, keeping the ring's state.
+    fn tune(&mut self, f: f64, q: f64) {
+        let r = fmath::exp64(-std::f64::consts::PI * f / (q * FS));
+        self.a1 = 2.0 * r * fmath::cos64(std::f64::consts::TAU * f / FS);
+        self.a2 = -r * r;
+    }
+
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.a1 * self.y1 + self.a2 * self.y2 + x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        self.w * y
+    }
+}
+
+/// A seeded xorshift32: the same numbers on every target.
+pub(crate) struct Rng(u32);
+
+impl Rng {
+    pub(crate) fn new(seed: u32) -> Rng {
+        Rng(seed.max(1))
+    }
+
+    /// Uniform in [-1, 1).
+    pub(crate) fn next(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        (x >> 8) as f64 / (1u32 << 23) as f64 - 1.0
+    }
+}
+
+/// An RBJ band-pass biquad (constant 0 dB peak gain), direct form I.
+pub(crate) struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    x: [f64; 2],
+    y: [f64; 2],
+}
+
+impl Biquad {
+    pub(crate) fn band_pass(f: f64, q: f64) -> Biquad {
+        let w = std::f64::consts::TAU * f / FS;
+        let al = fmath::sin64(w) / (2.0 * q);
+        let a0 = 1.0 + al;
+        Biquad { b: [al / a0, 0.0, -al / a0], a: [-2.0 * fmath::cos64(w) / a0, (1.0 - al) / a0], x: [0.0; 2], y: [0.0; 2] }
+    }
+
+    pub(crate) fn low_pass(f: f64, q: f64) -> Biquad {
+        let w = std::f64::consts::TAU * f / FS;
+        let (c, al) = (fmath::cos64(w), fmath::sin64(w) / (2.0 * q));
+        let a0 = 1.0 + al;
+        let b = (1.0 - c) / 2.0 / a0;
+        Biquad { b: [b, 2.0 * b, b], a: [-2.0 * c / a0, (1.0 - al) / a0], x: [0.0; 2], y: [0.0; 2] }
+    }
+
+    pub(crate) fn step(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[0] * self.y[0] - self.a[1] * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+
+/// A kick: its tick, strength, and the seek's mode tuning when it is a
+/// seek's first.
+type Kick = (u64, f64, Option<[f64; MODES.len()]>);
+
 pub struct Acoustic {
-    /// Kicks not yet rendered: (tick, strength).
-    kicks: Vec<(u64, f64)>,
+    /// Kicks not yet rendered.
+    kicks: Vec<Kick>,
     modes: Vec<Mode>,
+    /// Per-seek variation (strength and tuning).
+    vary: Rng,
+    /// The impact's noise, its band, its envelope and the envelope's
+    /// decay per sample.
+    burst: (Rng, Biquad, f64, f64),
+    /// The bearings' noise and its band.
+    bearing: (Rng, Biquad),
     /// Spin-up starts here (None: spinning since before time began).
     spin_from: Option<u64>,
     phases: [f64; 5],
@@ -88,14 +198,16 @@ impl Default for Acoustic {
 
 impl Acoustic {
     pub fn new() -> Acoustic {
-        let modes = MODES.iter().map(|&(f, q, w)| {
-            let r = fmath::exp64(-std::f64::consts::PI * f / (q * FS));
-            let th = std::f64::consts::TAU * f / FS;
-            Mode { a1: 2.0 * r * fmath::cos64(th), a2: -r * r, w, y1: 0.0, y2: 0.0 }
-        }).collect();
-        // RMS of the sines plus the noise's: sqrt(sum a^2/2 + n^2/3).
-        let p: f64 = SPINDLE.iter().map(|(_, a)| a * a / 2.0).sum::<f64>() + AIR * AIR / 3.0;
-        Acoustic { kicks: Vec::new(), modes, spin_from: None, phases: [0.0; 5], noise: (0x1234_5678, 0.0), spindle_on: true, a1: IDLE_RMS / p.sqrt(), gain: 1.0 }
+        let modes = MODES.iter().map(|&(f, q, w)| Mode::new(f, q, w)).collect();
+        // RMS of the sines plus the noises': sqrt(sum a^2/2 + n^2/3 +
+        // the bearing's: white's 1/3 through the band, about pi f/(Q FS)).
+        let bearing = BEARING * BEARING / 3.0 * std::f64::consts::PI * BEARING_HZ.0 / (BEARING_HZ.1 * FS);
+        let p: f64 = SPINDLE.iter().map(|(_, a)| a * a / 2.0).sum::<f64>() + AIR * AIR / 3.0 + bearing;
+        Acoustic {
+            kicks: Vec::new(), modes, vary: Rng::new(SEED),
+            burst: (Rng::new(SEED ^ 0x9E37_79B9), Biquad::band_pass(BURST_HZ.0, BURST_HZ.1), 0.0, fmath::exp64(-1.0 / (BURST_TAU * FS))),
+            bearing: (Rng::new(SEED ^ 0x85EB_CA6B), Biquad::band_pass(BEARING_HZ.0, BEARING_HZ.1)),
+            spin_from: None, phases: [0.0; 5], noise: (0x1234_5678, 0.0), spindle_on: true, a1: IDLE_RMS / p.sqrt(), gain: 1.0 }
     }
 
     /// The spindle on or off (its tones and noise); seeks are unaffected.
@@ -106,7 +218,13 @@ impl Acoustic {
     /// A mechanism event, to be heard at its time.
     pub fn push(&mut self, e: Event) {
         match e {
-            Event::Seek(s) => self.kicks.extend(kicks(&s)),
+            Event::Seek(s) => {
+                let tune = std::array::from_fn(|_| 1.0 + DETUNE * self.vary.next());
+                for (n, (t, k)) in kicks(&s).into_iter().enumerate() {
+                    let k = k * (1.0 + JITTER * self.vary.next());
+                    self.kicks.push((t, k, (n == 0).then_some(tune)));
+                }
+            }
             Event::SpinUp(from, _) => self.spin_from = Some(from),
             Event::HeadSwitch(_) => {} // electronic: silent
         }
@@ -131,16 +249,19 @@ impl Acoustic {
             // Kicks due by this sample's tick (to the nearest sample).
             let mut x = 0.0;
             while k < self.kicks.len() && (self.kicks[k].0 as f64) < t + TICKS_PER_SAMPLE / 2.0 {
-                x += self.kicks[k].1;
+                let (_, strength, tune) = self.kicks[k];
+                if let Some(tune) = tune {
+                    for ((m, &(f, q, _)), d) in self.modes.iter_mut().zip(&MODES).zip(tune) { m.tune(f * d, q); }
+                }
+                x += strength;
+                self.burst.2 += BURST * strength;
                 k += 1;
             }
-            let mut v = 0.0;
-            for m in &mut self.modes {
-                let y = m.a1 * m.y1 + m.a2 * m.y2 + x;
-                m.y2 = m.y1;
-                m.y1 = y;
-                v += m.w * y;
-            }
+            let mut v: f64 = self.modes.iter_mut().map(|m| m.step(x)).sum();
+            // The impact: noise under its envelope, straight to the air.
+            let noise = self.burst.0.next();
+            v += self.burst.2 * self.burst.1.step(noise);
+            self.burst.2 *= self.burst.3;
             v *= CLICK_GAIN * self.a1 / IDLE_RMS; // = CLICK_GAIN / sqrt(p): not IDLE_RMS's
             if self.spindle_on {
                 let fr = self.spindle_hz(t);
@@ -154,6 +275,8 @@ impl Acoustic {
                 let white = (self.noise.0 >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0;
                 self.noise.1 += 0.2 * (white - self.noise.1);
                 v += self.a1 * AIR * scale * self.noise.1 * 1.7;
+                let b = self.bearing.0.next();
+                v += self.a1 * BEARING * scale * self.bearing.1.step(b);
             }
             *o += (v * self.gain) as f32;
         }
@@ -356,18 +479,120 @@ mod tests {
     }
 
     /// Maddy, 2026-10-25: the hum was "a bit much". A 100-cylinder
-    /// seek's reversal stands 34 dB over the idle hum (22 dB before),
-    /// and the click itself is where it was (peak 0.134).
+    /// seek's reversal stands 34 dB over the idle hum (22 dB before).
+    /// The click's peak was 0.134 (the bank alone); the impact burst
+    /// (BURST) lands on the start and the reversal and lifts it to 0.142
+    /// (+0.5 dB), so the gap is 34.9 dB. (The per-seek jitter alone moves
+    /// it under 0.002: this seed's first seek.)
     #[test]
     fn acoustic_the_hum_sits_34_db_under_a_reversal_and_the_click_is_unchanged() {
         let (o, _) = seek_sound(100);
         let peak = o.iter().fold(0f32, |m, x| m.max(x.abs())) as f64;
-        assert!((peak - 0.1337).abs() <= 0.002, "click level: {peak}");
         let mut a = Acoustic::new();
         let mut out = vec![0.0; FS as usize];
         a.render(&mut out, 0.0);
         let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
         let db = 20.0 * (peak / rms).log10();
-        assert!((db - 34.3).abs() <= 0.5, "reversal over hum: {db} dB");
+        assert!((peak - 0.142).abs() <= 0.002, "click level: {peak}");
+        assert!((db - 34.9).abs() <= 0.5, "reversal over hum: {db} dB");
+    }
+
+    /// The sound of `seeks` (start tick, cylinders), the spindle off,
+    /// `secs` long from T0 - 1 ms.
+    fn seeks_sound(seeks: &[(u64, u32)], secs: f64) -> Vec<f32> {
+        let mut a = Acoustic::new();
+        a.set_spindle(false);
+        for &(t, d) in seeks { a.push(Event::Seek(seek_event(t, d))); }
+        let mut out = vec![0.0; (FS * secs) as usize];
+        a.render(&mut out, T0 as f64 - TICKS_PER_SECOND as f64 / 1000.0);
+        out
+    }
+
+    /// Same events, same samples: no state outside the events and a
+    /// seeded integer generator (desktop and web agree bit for bit).
+    #[test]
+    fn acoustic_is_deterministic() {
+        let seeks = [(T0, 100), (T0 + TICKS_PER_SECOND / 5, 100), (T0 + TICKS_PER_SECOND / 2, 833)];
+        let (a, b) = (seeks_sound(&seeks, 1.0), seeks_sound(&seeks, 1.0));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        let idle = [Acoustic::new(), Acoustic::new()].map(|mut a| { let mut o = vec![0.0; 4410]; a.render(&mut o, 0.0); o });
+        assert!(idle[0].iter().zip(&idle[1]).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    /// Two identical seeks don't sound identical (tiny per-seek amplitude
+    /// and mode-tuning variation), but nearly so.
+    #[test]
+    fn acoustic_repeated_seeks_vary_a_little() {
+        let gap = TICKS_PER_SECOND / 5;
+        let o = seeks_sound(&[(T0, 100), (T0 + gap, 100)], 0.3);
+        let n = (FS * 0.04) as usize;
+        let at = (FS / 5.0) as usize;
+        let (x, y) = (&o[..n], &o[at..at + n]);
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| *p as f64 * *q as f64).sum::<f64>();
+        let corr = dot(x, y) / (dot(x, x) * dot(y, y)).sqrt();
+        assert!(corr < 0.999, "identical: {corr}");
+        assert!(corr > 0.8, "not the same seek any more: {corr}");
+    }
+
+    /// Each kick carries a short band-limited noise burst (the impact):
+    /// energy where no mode rings (9-14 kHz) in the kick's first
+    /// millisecond, gone by the time the ring is measured (0.5 ms).
+    #[test]
+    fn acoustic_kicks_carry_a_short_noise_burst() {
+        let (o, _) = seek_sound(100);
+        let band = |x: &[f32]| {
+            let len = x.len() as f64;
+            (90..140).map(|k| {
+                let f = k as f64 * 100.0;
+                let (mut re, mut im) = (0.0, 0.0);
+                for (n, &v) in x.iter().enumerate() {
+                    let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / len).cos();
+                    let p = std::f64::consts::TAU * f * n as f64 / FS;
+                    re += w * v as f64 * p.cos();
+                    im += w * v as f64 * p.sin();
+                }
+                re * re + im * im
+            }).sum::<f64>()
+        };
+        let ms = |m: f64| ((m + 1.0) * FS / 1000.0) as usize;
+        let attack = band(&o[ms(-0.2)..ms(0.8)]);
+        let later = band(&o[ms(1.0)..ms(2.0)]);
+        let total: f64 = o[ms(-0.2)..ms(0.8)].iter().map(|v| (*v as f64).powi(2)).sum();
+        // The bank's impulse alone puts 0.021 of the attack here (its
+        // own first sample is broadband); the burst at least doubles it.
+        assert!(attack / total >= 0.05, "the burst is missing: {:e}", attack / total);
+        assert!(attack > 30.0 * later, "the burst outlasts the attack: {attack:e} vs {later:e}");
+    }
+
+    /// The RMS of `x` between `lo` and `hi` Hz (Hann-windowed DFT, 50 Hz
+    /// bins, Parseval-scaled).
+    fn band_rms(x: &[f32], lo: f64, hi: f64) -> f64 {
+        let len = x.len() as f64;
+        let mut p = 0.0;
+        let mut f = lo;
+        while f < hi {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (n, &v) in x.iter().enumerate() {
+                let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / len).cos();
+                let ph = std::f64::consts::TAU * f * n as f64 / FS;
+                re += w * v as f64 * ph.cos();
+                im += w * v as f64 * ph.sin();
+            }
+            // |X|^2 per bin -> power: 2|X|^2 / (N^2 * 0.375) per FS/N Hz.
+            p += 2.0 * (re * re + im * im) / (len * len * 0.375) * (50.0 / (FS / len));
+            f += 50.0;
+        }
+        p.sqrt()
+    }
+
+    /// Under the hum, the spindle's broadband noise (the platters' air
+    /// and the bearings): 2-8 kHz sits 20-35 dB under the idle RMS.
+    #[test]
+    fn acoustic_the_spindle_has_broadband_air_and_bearing_noise_under_the_hum() {
+        let mut a = Acoustic::new();
+        let mut out = vec![0.0; (FS * 0.25) as usize];
+        a.render(&mut out, 0.0);
+        let db = 20.0 * (band_rms(&out, 2000.0, 8000.0) / IDLE_RMS).log10();
+        assert!((-35.0..=-20.0).contains(&db), "2-8 kHz at {db:.1} dB re the idle RMS");
     }
 }
