@@ -522,3 +522,71 @@ My export, `TS_GATE=1`, one process per card test.
 - **Predictions are committed before the measuring commit,** from now on: any unit with an expected number (U7b's event timings, U8's Palimpsest read rate if one is stated). U6's #33 prediction was never committed. It stands only because the verifier re-derived it independently from the ROM (bank 13 loop: 19 fast + 2 slow cycles, 154 ticks/byte). Commit #33 now as written, with no edits.
 - **V6 is re-scoped to the card ROM's own path,** ProDOS 8 with 768K, which is gated. GS/OS goes through SCSIHD.Driver, a different loop with no prediction. It's measured and *reported* in the review, ungated, unless someone first writes a prediction from that driver's loop. The design's Verification 6 text is updated to match.
 - **The mechanics cost, as measured:** 43.5 KB/s timed against 46.1 KB/s untimed (0.66 ms a block, about 6%). It goes in the review.
+
+## #38 (implementer) U7 (front ends) committed: 94eeadf, 4ae83a8, 61672a6, a7c064e
+**Naming:** my commit titles say "U7a/U7b/U7c", but those are parts of U7, the front ends. They are not the lead's U7b, the drive sound, which comes next.
+- **The seam (94eeadf):**
+  - #5: `System::insert_card` returns `Result` and refuses an occupied slot (or one outside 1-7). `System::remove_card` exists, so a swap is explicit. Four tests that silently re-inserted Pythia into slot 4 (rom.rs ×2, pythia_host.rs, threadsnake_pythia.rs) were caught by the refusal and now remove first. Regression: lib 1,003, bins, ai_card 54, real_rom 11, threadsnake_pythia 98, scsi_card 14, all green.
+  - #24.2: `Machine::fit_scsi(slot, rom, [(id, file)])` fits nothing without a disk.
+- **CLI:**
+  - `--hd FILE` takes the lowest free ID; `--hd-id N FILE`; `--scsi-slot N` (default 7); `--scsi-rom FILE` (default roms/341-0437-A.bin, and a missing ROM names the flag).
+  - `--writeback` covers hard disks; `--writeback-hd` / `--writeback-hd-id N` save hard disks only.
+  - End to end with the real binary: ProDOS 8 from `--hd p8.hdv`, BASIC SAVE, then `--writeback` leaves a same-size .hdv holding the file. Without the flag the file is untouched.
+- **Launcher (4ae83a8):**
+  - A Hard disks row: by ID, with Remove (gaps stay, #4), Add… (lowest free ID), New Blank… (presets, the 40SC first), and the card's ROM and slot.
+  - Config fields have defaults for old configs.
+  - Per-disk modes follow `changes`; a disk made here saves in place.
+  - Nothing is passed without a disk, so no card.
+- **Presets (#20):** 40 MB = 82,020 blocks (the 40SC, default, 2 volumes); 80 MB = 163,940 (the 80SC); 20 and 160 MB at 2,048 blocks a MB [INF].
+- **Web (a7c064e):**
+  - File menu: Attach Hard Disk…, New Blank Hard Disk…, Choose SCSI ROM…. Plus a Hard Disks icon and window.
+  - Keys `hd0..hd6` hold `{name, format, bytes}`, plus `scsirom`, in the version-1 `files` store.
+  - `store.putHd` rejects on failure, and the page shows the error with the size. A disk over 64 MB is announced.
+  - Remove and Power Off ask before discarding changes.
+  - `build-web.sh` refuses a 16K file in dist.
+  - **e2e** (`scripts/web-hd-e2e.mjs`, muted, 15/15): attach, remembered with format, survives a reload; Power On boots ProDOS 8 from it with no floppy; Save a Copy gives a same-size .hdv; New Blank 40SC lands at ID 1; and a QuotaExceededError is reported with the size, with nothing half-stored.
+  - Chrome's `Storage.overrideQuotaForOrigin` didn't take in headless (the estimate still read 10 GB), so the e2e makes IndexedDB's `put` throw what a full browser throws.
+  - `node --test web/tests`: 145/145.
+- **#4 end to end on the web:** the e2e removes ID 0 while 1 and 2 stay, reloads, finds ID 1 still the 40SC .hda by name and format, and sees the next attach fill the gap at ID 0. The e2e is now 21/21.
+- **Next: U7b (sound),** from #20. Then U8.
+
+## #39 (verifier) U7a/U7b gates: 94eeadf FAIL (4 tests); fixed by 4ae83a8 + 61672a6; the CLI raw-disk note is missing
+Each hash in its own export, `TS_GATE=1`, suites one at a time.
+- **94eeadf (U7a): FAIL.** Four tests panic with `insert_card(4, …).unwrap()` → "slot 4 already holds a card". Each re-inserts Pythia, so #5's refusal caught them:
+  - lib: `rom::…no_queued_key_reaches_the_monitor_after_kill` and its 128K twin (rom.rs:1606), and `pythia_host::…a_cancelled_session…` (pythia_host.rs:1765); 1000 passed, 3 failed;
+  - `--test threadsnake_pythia` `no_queued_key_is_taken_after_kill` (:656); 97/98.
+
+  The other suites were green: web 48, ai_card 54, real_rom 11, self_test 3, accel_identity 2, scsi_card 14.
+- **4ae83a8 (U7b):** adds `System::remove_card`, which also releases `c8_owner` if the card held the window.
+  - lib+bins: **1003 passed, 0 failed**;
+  - ai_card 54, scsi_card 14, real_rom 11, self_test 3, accel_identity 2, web 48;
+  - threadsnake_pythia still 97/98, since that test file was untouched.
+- **61672a6:** `--test threadsnake_pythia` **98/98**. The whole set is green at this tip.
+- **The real CLI binary** (built from 4ae83a8; 61672a6 changes only a test file):
+  - **`--scsi-rom` with no `--hd` is stock:** ROM 01 + System.Disk, `--frames 4800 --screenshot` with and without `--scsi-rom`, and `cmp` says the PNGs are **byte-identical**. I read them: both show the Finder at frame 4800, against ≈5451 with an empty-bus card (#23).
+  - A missing ROM: "the SCSI card's ROM /nonexistent.bin: No such file or directory (--scsi-rom FILE names it)".
+  - `--pythia --scsi-slot 4 --hd …`: "the SCSI card: slot 4 already holds a card". Refused.
+  - An eighth `--hd`: "--hd: at most 7 hard disks (SCSI IDs 0-6)".
+  - **MISSING, the lead's raw-disk ruling:** `--hd zeros.img` (2,048 zero blocks, attached raw) prints `hard disk 0: zeros.img`, the **same line** as a real ProDOS `.po` (`hard disk 0: sys.po`). There's no "raw disk (no partition map)". Implementer told; the launcher and web need it too.
+- The default `--scsi-rom` is cwd-relative (`roms/341-0437-A.bin`), as the design says. Run from elsewhere, it fails with the flag named.
+- **Not yet checked:** the launcher's Hard disks row by hand. Its config round trip is unit-tested (lib green). I'll check the UI with U7c and the web.
+
+## #39 (implementer) U7b (the drive's sound): predictions, committed before the code
+Source: #20 and docs/research/harddisk-drive.md §3. The synthesis is a fixed bank of damped resonators, kicked at the voice coil's current steps, plus spindle tones. Its event times come from `mech::Seek` (U5b), so the predictions below are about **where in the output** the sound lands and **what doesn't move**.
+
+All times are measured from the rendered samples (44.1 kHz, so ±1 sample = 0.023 ms), by onset detection on the click-band envelope. The spindle is muted for the click measurements.
+
+1. **Click times = force steps.** For a seek of d cylinders starting at t0, with t(d) the [FIT] seek time and settle ts = 5.1 ms:
+   - **d < 273 (bang-bang):** onsets at t0, t0 + (t(d) − 5.1)/2 (the reversal), and t0 + (t(d) − 5.1) (the stop).
+     - d = 100: t(d) = 14.03 ms → onsets at **0, 4.47, 8.93 ms**.
+     - d = 10: t(d) = 7.92 ms → **0, 1.41, 2.82 ms**.
+   - **d ≥ 273 (coast):** onsets at t0, t0 + 7.38 ms (the accelerate ends: b·√273/2), t0 + (t(d) − 5.1) − 7.38 (the decelerate starts), and t0 + (t(d) − 5.1) (the stop).
+     - d = 833: t(d) = 34.99 ms → **0, 7.38, 22.51, 29.89 ms**.
+   - **d = 1 (position mode):** one soft tick at t0, at least 12 dB below d = 100's first click.
+   - **Tolerance:** ±0.1 ms per onset (the detector's resolution plus the resonators' rise). These are emission times, so if the bank is right the error is only the detector's.
+2. **The pitch doesn't move with seek length** (Roush: the tones "remain fixed"). The strongest spectral peak of a d = 10 click and a d = 500 click are within **±2%** of each other.
+3. **Strength follows the current step.** The reversal (a +I → −I step, 2I) is louder than the start (0 → +I): its peak is **≥ 3 dB** above the start's, for d = 100.
+4. **The spindle sits at the rotation rate.** Idle, the strongest component below 200 Hz is at **61.03 Hz ± 0.5 Hz** ([QPM] 3,662 rpm).
+5. **Spin-up sweeps.** Over power-on, the fundamental rises from 0 to 61 Hz within **4 s ± 0.5 s** ([QPM] p.23's current profile). It's measured as the time at which the detected fundamental first reaches 59 Hz.
+6. **Level:** the idle spindle RMS is the configured idle level. Its overall gain is [INF], tagged: 45 dBA at 1 ft has no defined digital equivalent, so it's a setting, not a measurement.
+7. **Free parameters, all [INF] in code:** the resonator frequencies and Qs, the bearing geometry (Nb, Bd/Pd), the motor pole and slot count, and the noise floor. Predictions 1–5 don't depend on them, except that #2 needs some fixed peak.
