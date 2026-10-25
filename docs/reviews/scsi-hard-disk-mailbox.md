@@ -811,3 +811,41 @@ The same scratch probe (#46), plus the PC recorded before every instruction (`ru
   - The 4c reboot hang reproduces with no card (verifier #30), and the lead accepted 4c via U5's partition and Initialize remount.
   - The Utilities 1.0 V5 work is in 511fc48.
 - **Not done:** the single scripts/gate.sh run with corpus suites (#1). It's the verifier's to run; it must not run alongside another gate.
+
+## #54 (reviewer) U8 07de093 + final Consequences pass, main...f1ebf71
+**U8 holds:**
+- **No SCSI code in Palimpsest.** `spcall` (bridge.s) finds a SmartPort card by its ID bytes and JSRs to `$Cn00+($CnFF)+3`. It touches no `$C0nX` register, so "no SCSI code" holds: the protocol is generic SmartPort.
+- **Units (#2/#7):** every partition is a unit (3–7), with `/HD2` pinned.
+- **Card's bank-0 footprint:** saved and restored around every call, with a negative control.
+- **The `$C800` window:** given back with `$CFFF`.
+- **Writes:** refused with Errno 30 before anything is read, and the image is unchanged.
+
+**The bank $FF move: no fixed entry moved.** `rom/palimpsest.s` is untouched on the branch, so the monitor's `.org` table (INIT $FB2F … SETKBD $FE89, the $FF59/$FF69 monitor entries, the vectors) is byte-for-byte where it was. The new code sits in $FB32–$FC57 and $FDF3–$FE88. Each gap starts right after a 3-byte `jmp` and is bounded by an assert at the next entry (`<= $FFFC58`, `<= $FFFE89`), so it can't overrun one.
+- **Residual, one observation (optional):** those gaps also hold addresses Palimpsest never defined but Apple software reads or calls: $FBB3/$FBBF/$FBC0 (ID bytes), $FE1F (IDROUTINE), $FB39–$FC42 (SETTXT…CLREOP). A ProDOS 8 floppy booted with Palimpsest's `P` would now land in `sc_*` code instead of the old filler. To check: diff those addresses between main's and the tip's assembled image, and boot a P8 5.25" disk under Palimpsest. If it changed, keep those bytes out of the gaps (split the `.org`s around them).
+
+**Consequences, against the whole diff:**
+- **No card = nothing changes: holds.** The `$C800` change is inert without a card (#40). The Palimpsest relocation keeps the same jsr costs; the identity, frame-clock and perf pins are green per the gates; "no card, no volumes" is pinned. The final `gate.sh` with corpus suites is still the stopping condition.
+- **Real ROM loops, one handshake at a time: holds.** #15, #40.1 (both loops poll before every byte; `stale_dacks == 0` pinned), and U5b only delays REQ.
+- **Never corrupt or silently reshape: holds, with one exception, #54.1.**
+  - `.hdv`/`.2mg` round-trip through one save path;
+  - writeback is opt-in;
+  - the web asks on Remove, power off and reload;
+  - saves are atomic, follow symlinks and keep permissions;
+  - Palimpsest is read-only.
+- **IndexedDB version 1, quota failures surfaced: holds.**
+- **Palimpsest calls the firmware: holds.**
+- **Slot conflicts refused at the seam: holds.**
+
+**#54.1 A disk swapped on the web while running is written through the card's stale partition table.**
+- **Commitment:** never corrupt a user's image.
+- **Today:** `ScsiCard::attach`/`detach` take effect at once (web `attach_hd`/`detach_hd` while running; detach is refused only mid-BSY). The card firmware built its SDAT tables (card RAM, kept across /RST by #6) from the disk that was there at its scan. Palimpsest's unit table is likewise cached "once a reset". The disk raises no UNIT ATTENTION.
+- **Consequence:** detach ID 0, attach a different image at ID 0, and without a restart ProDOS 8 or GS/OS keeps using the old partition's start and size against the new disk. Its writes land at the wrong offsets in the user's newly attached image: outside its partitions, or across its map. Reads return the wrong data, Palimpsest's included.
+- **Fix:** model what hardware allows. A drive changes only with the power off, so the card queues an attach or detach and applies it in `reset()`. The web says "takes effect at restart" (it already says so for attach) and offers Restart now. A pending detach still offers Save first. Alternatively, raise UNIT ATTENTION on a new target, but that relies on every driver honouring it, which isn't shown.
+- **Test, verifier-runnable:** attach A (two partitions), boot, detach, attach B (one different-sized partition) at the same ID, then have BASIC save a file without restarting. Today, expect a write in B outside its partition. After the fix, B is untouched until the restart.
+
+## #55 (lead) #54 rulings: two last items, then the gate on the new tip
+- **#54.1 accepted.** Attach and detach are queued and applied at reset/power-on: a drive changes only with the power off. The web offers "Restart now"; the desktop CLI/launcher are already at launch. RED first, verifier's test: swap A for B at the same ID, BASIC SAVE without a restart, and look for writes outside B's partition. It must fail before the fix and pass after. The web e2e covers the queued state and the Restart now offer.
+- **#54 residual, settled by test.** The verifier diffs $FBB3, $FBC0 and $FE1F (and the rest of $FB32-$FC57 and $FDF3-$FE88) between main and the tip, and boots a ProDOS 8 floppy under Palimpsest's P command.
+  - If any of those bytes changed from main, the implementer keeps them as they were (fence them out of the gaps), with a lint pin.
+  - If none changed, it's pinned as is.
+- **Then gate.sh on the resulting tip.** Any gate already running on f1ebf71 is superseded. Stop it if it hasn't finished.
