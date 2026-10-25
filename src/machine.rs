@@ -161,6 +161,14 @@ impl Machine {
         self.frame_end();
     }
 
+    /// What the lights have to show (crate::leds::Present).
+    pub fn present(&mut self) -> crate::leds::Present {
+        let iwm = &self.sys.iwm;
+        let disks = [0, 1].map(|d| if iwm.drives35[d].disk.is_some() { Some(true) } else if iwm.disks[d].is_some() { Some(false) } else { None });
+        let hds = self.scsi_mut().map_or(0, |c| c.ids().iter().fold(0u8, |a, &i| a | 1 << i));
+        crate::leds::Present { disks, hds }
+    }
+
     /// Take every device's lights lit since the last call into `leds`.
     pub fn collect_leds(&mut self) {
         use crate::leds::Leds;
@@ -509,5 +517,20 @@ mod speed_tests {
         m.sys.modem = Some(crate::modem::Modem::new(Box::new(crate::modem::Loopback::default())));
         m.collect_leds();
         assert!(m.leds.lit(Leds::DISK525[0]) && m.leds.lit(Leds::MODEM | Leds::MR), "{:?}", m.leds);
+    }
+
+    /// What the lights have to show: each floppy drive's kind, the hard
+    /// disks' IDs.
+    #[test]
+    fn present_says_what_sits_on_the_machine() {
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        assert_eq!(m.present().disks, [None, None]);
+        m.insert_disk(1, &vec![0; 143_360], "x.dsk").unwrap();
+        m.insert_disk(0, &vec![0; 819_200], "x.po").unwrap();
+        assert_eq!(m.present().disks, [Some(true), Some(false)]);
+        assert_eq!(m.present().hds, 0);
+        let vol = crate::prodos::build(&[], "ONE", 280).unwrap();
+        m.fit_scsi(7, vec![0; crate::slot::scsi::ROM_SIZE], vec![(3, vol)]).unwrap();
+        assert_eq!(m.present().hds, 1 << 3);
     }
 }

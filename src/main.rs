@@ -1195,6 +1195,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         // The agent's vision tap has already read `fb` inside run_frame;
         // the monitor look is for the window only.
         crt.render(&m.sys.fb, FB_W, FB_H, &mut screen, win_w);
+        // The activity lights, in the bottom border's right (window only:
+        // the agent's vision tap reads `fb`, not this).
+        let lamps = m.leds.lamps(m.present());
+        honeycrisp::leds::draw(&mut screen, win_w, FB_W - 10, win_h - 24, &lamps, &font);
         if args.agent_debug || args.agent_palimpsest {
             // The guest's pause (P6): offered with no session running, only
             // noted during one (the agent sees it itself). No model call.
