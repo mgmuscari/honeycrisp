@@ -23,9 +23,13 @@
 //!   the manual: [INF].
 //!
 //! The drive is a box beside the computer, so this is mixed into the
-//! host's output after the IIgs's own audio stage, not through it.
+//! host's output after the IIgs's own audio stage, not through it. It is
+//! heard from a place (scsi::room: the 40SC's case, the air, the room;
+//! by default the case on the desk); the bank and its pins are the
+//! source's, heard bare.
 
 use super::mech::{accel_time, Event, Seek};
+use super::room::{Path, Place};
 use crate::fmath;
 use crate::sound::OUT_RATE;
 use crate::timing::TICKS_PER_SECOND;
@@ -149,14 +153,6 @@ impl Biquad {
         Biquad { b: [al / a0, 0.0, -al / a0], a: [-2.0 * fmath::cos64(w) / a0, (1.0 - al) / a0], x: [0.0; 2], y: [0.0; 2] }
     }
 
-    pub(crate) fn low_pass(f: f64, q: f64) -> Biquad {
-        let w = std::f64::consts::TAU * f / FS;
-        let (c, al) = (fmath::cos64(w), fmath::sin64(w) / (2.0 * q));
-        let a0 = 1.0 + al;
-        let b = (1.0 - c) / 2.0 / a0;
-        Biquad { b: [b, 2.0 * b, b], a: [-2.0 * c / a0, (1.0 - al) / a0], x: [0.0; 2], y: [0.0; 2] }
-    }
-
     pub(crate) fn step(&mut self, x: f64) -> f64 {
         let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[0] * self.y[0] - self.a[1] * self.y[1];
         self.x = [x, self.x[0]];
@@ -187,6 +183,11 @@ pub struct Acoustic {
     spindle_on: bool,
     /// The spindle's 1x amplitude for IDLE_RMS.
     a1: f64,
+    /// Where it's heard from, the path there, and the path's gain (the
+    /// idle drive at IDLE_RMS in every place).
+    place: Place,
+    path: Path,
+    path_gain: f64,
     pub gain: f64,
 }
 
@@ -197,7 +198,31 @@ impl Default for Acoustic {
 }
 
 impl Acoustic {
+    /// The drive, heard from the default place (the 40SC on the desk).
     pub fn new() -> Acoustic {
+        Acoustic::with_place(Place::default())
+    }
+
+    /// The drive, heard from `place`.
+    pub fn with_place(place: Place) -> Acoustic {
+        let mut a = Acoustic::bare();
+        a.set_place(place);
+        a
+    }
+
+    /// Hear the drive from `place` from now on (the path starts quiet).
+    pub fn set_place(&mut self, place: Place) {
+        self.place = place;
+        self.path_gain = path_gain(place);
+        self.path = Path::new(place);
+    }
+
+    pub fn place(&self) -> Place {
+        self.place
+    }
+
+    /// The source alone, heard bare.
+    fn bare() -> Acoustic {
         let modes = MODES.iter().map(|&(f, q, w)| Mode::new(f, q, w)).collect();
         // RMS of the sines plus the noises': sqrt(sum a^2/2 + n^2/3 +
         // the bearing's: white's 1/3 through the band, about pi f/(Q FS)).
@@ -207,7 +232,7 @@ impl Acoustic {
             kicks: Vec::new(), modes, vary: Rng::new(SEED),
             burst: (Rng::new(SEED ^ 0x9E37_79B9), Biquad::band_pass(BURST_HZ.0, BURST_HZ.1), 0.0, fmath::exp64(-1.0 / (BURST_TAU * FS))),
             bearing: (Rng::new(SEED ^ 0x85EB_CA6B), Biquad::band_pass(BEARING_HZ.0, BEARING_HZ.1)),
-            spin_from: None, phases: [0.0; 5], noise: (0x1234_5678, 0.0), spindle_on: true, a1: IDLE_RMS / p.sqrt(), gain: 1.0 }
+            spin_from: None, phases: [0.0; 5], noise: (0x1234_5678, 0.0), spindle_on: true, a1: IDLE_RMS / p.sqrt(), place: Place::Bare, path: Path::new(Place::Bare), path_gain: 1.0, gain: 1.0 }
     }
 
     /// The spindle on or off (its tones and noise); seeks are unaffected.
@@ -278,10 +303,28 @@ impl Acoustic {
                 let b = self.bearing.0.next();
                 v += self.a1 * BEARING * scale * self.bearing.1.step(b);
             }
-            *o += (v * self.gain) as f32;
+            *o += (self.path.process(v) * self.path_gain * self.gain) as f32;
         }
         self.kicks.drain(..k);
     }
+}
+
+/// The gain that brings the idle drive heard from `place` to the bare
+/// drive's level: the RMS of a second of the idle source through the path
+/// against the source's own (the first 0.3 s skipped, while the reverb
+/// fills).
+fn path_gain(place: Place) -> f64 {
+    if place == Place::Bare {
+        return 1.0;
+    }
+    let mut src = vec![0.0f32; FS as usize];
+    Acoustic::bare().render(&mut src, 0.0);
+    let mut path = Path::new(place);
+    let heard: Vec<f64> = src.iter().map(|&v| path.process(v as f64)).collect();
+    let skip = (FS * 0.3) as usize;
+    let rms = |x: &mut dyn Iterator<Item = f64>| x.map(|v| v * v).sum::<f64>();
+    let (a, b) = (rms(&mut src[skip..].iter().map(|&v| v as f64)), rms(&mut heard[skip..].iter().copied()));
+    (a / b).sqrt()
 }
 
 /// [R] A seek's current steps and their sizes (the jerk excites the
@@ -303,13 +346,14 @@ fn kicks(s: &Seek) -> Vec<(u64, f64)> {
 mod tests {
     use super::*;
     use crate::scsi::mech::seek_event;
+    use crate::scsi::room::Place;
 
     const T0: u64 = 1_000_000;
 
     /// The sound of one seek of `d` from T0, the spindle off: 60 ms from
     /// T0 - 1 ms, and the tick of sample 0.
     fn seek_sound(d: u32) -> (Vec<f32>, f64) {
-        let mut a = Acoustic::new();
+        let mut a = Acoustic::with_place(Place::Bare);
         a.set_spindle(false);
         a.push(Event::Seek(seek_event(T0, d)));
         let t0 = T0 as f64 - TICKS_PER_SECOND as f64 / 1000.0;
@@ -500,7 +544,7 @@ mod tests {
     /// The sound of `seeks` (start tick, cylinders), the spindle off,
     /// `secs` long from T0 - 1 ms.
     fn seeks_sound(seeks: &[(u64, u32)], secs: f64) -> Vec<f32> {
-        let mut a = Acoustic::new();
+        let mut a = Acoustic::with_place(Place::Bare);
         a.set_spindle(false);
         for &(t, d) in seeks { a.push(Event::Seek(seek_event(t, d))); }
         let mut out = vec![0.0; (FS * secs) as usize];
@@ -585,14 +629,48 @@ mod tests {
         p.sqrt()
     }
 
-    /// Under the hum, the spindle's broadband noise (the platters' air
-    /// and the bearings): 2-8 kHz sits 20-35 dB under the idle RMS.
+    /// Under the hum, the bare spindle's broadband noise (the platters'
+    /// air and the bearings): 2-8 kHz sits 20-35 dB under the idle RMS.
+    /// (In the 40SC on the desk, the case takes it to about -47 dB.)
     #[test]
     fn acoustic_the_spindle_has_broadband_air_and_bearing_noise_under_the_hum() {
-        let mut a = Acoustic::new();
+        let mut a = Acoustic::with_place(Place::Bare);
         let mut out = vec![0.0; (FS * 0.25) as usize];
         a.render(&mut out, 0.0);
         let db = 20.0 * (band_rms(&out, 2000.0, 8000.0) / IDLE_RMS).log10();
         assert!((-35.0..=-20.0).contains(&db), "2-8 kHz at {db:.1} dB re the idle RMS");
+    }
+
+    /// Every place hears the idle drive at IDLE_RMS (Maddy's level for
+    /// the hum is the level at her ear, wherever the box is); the clicks
+    /// follow the path. The default place is the 40SC on the desk.
+    #[test]
+    fn acoustic_every_place_hears_the_idle_drive_at_the_idle_level() {
+        assert_eq!(Acoustic::new().place(), Place::Desk);
+        for place in Place::ALL {
+            let mut a = Acoustic::with_place(place);
+            let mut out = vec![0.0; FS as usize];
+            a.render(&mut out, 0.0);
+            let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+            assert!((rms - IDLE_RMS).abs() <= 0.1 * IDLE_RMS, "{place:?}: {rms}");
+        }
+    }
+
+    /// Through a place, a seek is still deterministic, and its sound
+    /// lasts longer than the bare drive's (the room answers).
+    #[test]
+    fn acoustic_a_place_carries_the_seek_and_rings_after_it() {
+        let render = |place| {
+            let mut a = Acoustic::with_place(place);
+            a.set_spindle(false);
+            a.push(Event::Seek(seek_event(T0, 100)));
+            let mut out = vec![0.0; (FS * 0.3) as usize];
+            a.render(&mut out, T0 as f64);
+            out
+        };
+        let late = |o: &[f32]| o[(FS * 0.06) as usize..].iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+        let (bare, desk) = (render(Place::Bare), render(Place::Desk));
+        assert!(desk.iter().zip(render(Place::Desk)).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(late(&desk) > 100.0 * late(&bare), "desk {:e} bare {:e}", late(&desk), late(&bare));
     }
 }

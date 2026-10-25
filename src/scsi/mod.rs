@@ -16,6 +16,7 @@ pub mod apm;
 pub mod disk;
 pub mod mech;
 pub mod ncr5380;
+pub mod room;
 
 /// What one device drives onto the bus (or, resolved, what the bus carries).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
