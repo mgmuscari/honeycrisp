@@ -46,6 +46,16 @@ impl Place {
             Place::UnderDesk => "under-desk",
         }
     }
+
+    /// Its name in a menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            Place::Bare => "Bare drive",
+            Place::Desk => "40SC on the desk",
+            Place::Room => "40SC in a small room",
+            Place::UnderDesk => "40SC under the desk",
+        }
+    }
 }
 
 impl FromStr for Place {
@@ -327,6 +337,7 @@ mod tests {
             assert_eq!(p.name().parse::<Place>(), Ok(p));
         }
         assert_eq!(Place::default(), Place::Desk);
+        assert_eq!(Place::ALL.map(Place::label), ["Bare drive", "40SC on the desk", "40SC in a small room", "40SC under the desk"]);
         let e = "attic".parse::<Place>().unwrap_err();
         assert!(e.contains("bare, desk, room, under-desk"), "{e}");
     }

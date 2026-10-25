@@ -6,7 +6,7 @@
 // .hdv; New Blank Hard Disk makes Apple's 40SC (two volumes) at ID 1; and
 // with the origin's quota cut, remembering a big disk fails and the page
 // says so with its size, never silently. Preferences > Drive Sound's
-// slider is saved and reaches the running card.
+// slider and place popup are saved and reach the running card.
 //
 //   node scripts/web-hd-e2e.mjs [SHOTS_DIR]     (after scripts/build-web.sh)
 //
@@ -197,6 +197,21 @@ check("Accept", await clickText("button.btn", "Accept"));
 await sleep(200);
 check("the slider reaches the running card", (await vol()) === 30, String(await vol()));
 check("and is saved in settings", (await page$(`() => JSON.parse(localStorage.getItem("honeycrisp.settings")).driveVolume`)) === 30);
+
+// Preferences > Drive Sound's place: the desk by default; a popup, saved
+// in settings, reaching the running card.
+const place = () => page$(`() => window.honeycrisp.drivePlace`);
+check("the drives heard from the desk by default", (await place()) === "desk", String(await place()));
+await act("prefs");
+await until("the Drive Sound place popup", `() => !!document.querySelector('button.popup[aria-label="Drive sound place"]')`);
+await page$(`() => { document.querySelector('button.popup[aria-label="Drive sound place"]').click(); return true; }`);
+await until("its list", `() => !!document.querySelector('.popup-list')`);
+check("the popup lists the four places", (await page$(`() => [...document.querySelectorAll('.popup-list li')].length`)) === 4);
+await page$(`() => { [...document.querySelectorAll('.popup-list li')].find((li) => li.querySelector('.t').dataset.text.includes("small room")).click(); return true; }`);
+check("Accept", await clickText("button.btn", "Accept"));
+await sleep(200);
+check("the popup reaches the running card", (await place()) === "room", String(await place()));
+check("and is saved in settings", (await page$(`() => JSON.parse(localStorage.getItem("honeycrisp.settings")).drivePlace`)) === "room");
 
 // #40.2: the guest writes the disk (BASIC SAVEs a file at the hard disk's
 // prompt); a reload then asks first, and staying keeps the machine.

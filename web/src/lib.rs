@@ -105,6 +105,16 @@ pub fn hd_presets() -> String {
     serde_json::Value::Array(v).to_string()
 }
 
+/// Preferences > Drive Sound's places, as JSON: [{name, label, default}].
+#[wasm_bindgen]
+pub fn drive_places() -> String {
+    use honeycrisp::scsi::room::Place;
+    let v: Vec<serde_json::Value> = Place::ALL.iter().map(|p| serde_json::json!({
+        "name": p.name(), "label": p.label(), "default": *p == Place::default(),
+    })).collect();
+    serde_json::Value::Array(v).to_string()
+}
+
 /// New Blank Hard Disk: an .hda of `blocks` (Apple Partition Map, ProDOS
 /// partitions of at most 65,535 blocks), the partitions named `names`
 /// (comma-separated, one per partition), dated `unix_secs`.
@@ -175,6 +185,8 @@ pub struct Emulator {
     /// The hard disks' sound, 0-100% (`set_drive_volume`), kept for the
     /// card, which goes in with the first hard disk.
     drive_volume: u8,
+    /// Where they're heard from (`set_drive_place`), kept the same way.
+    drive_place: honeycrisp::scsi::room::Place,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -212,7 +224,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME,
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME, drive_place: Default::default(),
         })
     }
 
@@ -243,7 +255,20 @@ impl Emulator {
         let rom = self.scsi_rom.clone().ok_or("choose the SCSI card's ROM (341-0437-A) first")?;
         self.m.fit_scsi(honeycrisp::slot::scsi::DEFAULT_SLOT, rom, vec![(id, bytes)])?;
         self.set_drive_volume(self.drive_volume);
+        if let Some(c) = self.m.scsi_mut() { c.set_drive_place(self.drive_place); }
         Ok(())
+    }
+
+    /// Where the hard disks are heard from, by name (`drive_places`), now
+    /// and for a card yet to go in.
+    pub fn set_drive_place(&mut self, name: &str) -> Result<(), String> {
+        self.drive_place = name.parse()?;
+        if let Some(c) = self.m.scsi_mut() { c.set_drive_place(self.drive_place); }
+        Ok(())
+    }
+
+    pub fn drive_place(&self) -> String {
+        self.drive_place.name().into()
     }
 
     /// The hard disks' sound (seeks, spindle), 0-100% (50 by default: as
@@ -886,6 +911,27 @@ mod tests {
         assert_eq!(e.m.scsi_mut().unwrap().drive_volume(), 80, "and live");
         e.set_drive_volume(250);
         assert_eq!(e.drive_volume(), 100, "clamped");
+    }
+
+    /// Preferences > Drive Sound's place: set at power on, before the
+    /// card goes in with the first hard disk, and live after.
+    #[test]
+    fn the_drive_place_waits_for_the_card_and_follows_the_popup() {
+        use honeycrisp::scsi::room::Place;
+        let p: serde_json::Value = serde_json::from_str(&drive_places()).unwrap();
+        let names: Vec<&str> = p.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["bare", "desk", "room", "under-desk"]);
+        assert_eq!(p.as_array().unwrap().iter().filter(|x| x["default"] == true).count(), 1);
+        let mut e = palimpsest();
+        assert_eq!(e.drive_place(), "desk", "default");
+        e.set_drive_place("room").unwrap();
+        assert!(e.set_drive_place("attic").is_err());
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        e.attach_hd(0, honeycrisp::prodos::build(&[], "WEB", 280).unwrap()).unwrap();
+        assert_eq!(e.m.scsi_mut().unwrap().drive_place(), Place::Room, "set before the card: applied when it goes in");
+        e.set_drive_place("bare").unwrap();
+        assert_eq!(e.m.scsi_mut().unwrap().drive_place(), Place::Bare, "and live");
+        assert_eq!(e.drive_place(), "bare");
     }
 
     #[test]

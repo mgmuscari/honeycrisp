@@ -1,7 +1,7 @@
 // Honeycrisp in the browser: the desktop is the launcher, the machine runs
 // in a window on it. Files are read locally and never leave the browser.
 
-import init, { Emulator, blank_hd, blank_volume, board_catalog, board_describe, board_random, catalog, font, hd_format, hd_presets, keyEvent } from "./pkg/honeycrisp_web.js";
+import init, { Emulator, blank_hd, blank_volume, board_catalog, board_describe, board_random, catalog, drive_places, font, hd_format, hd_presets, keyEvent } from "./pkg/honeycrisp_web.js";
 import * as ui from "./ui.js";
 import * as store from "./store.js";
 import * as softkb from "./softkb.js";
@@ -53,7 +53,7 @@ let card = false;
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -437,6 +437,7 @@ function applyLook() {
   emu.set_audio_faults(faultList(S.audio));
   // Kept by the core for the SCSI card, which goes in with the first hard disk.
   emu.set_drive_volume(S.driveVolume);
+  try { emu.set_drive_place(S.drivePlace); } catch { emu.set_drive_place(store.DEFAULTS.drivePlace); }
 }
 
 async function startAudio(ac) {
@@ -851,7 +852,10 @@ async function preferences() {
     const volRange = ui.el("input", { type: "range", min: 0, max: 100, step: 1, value: draft.driveVolume, "aria-label": "Drive sound volume" });
     volRange.title = "The hard disks' seeks and spindle, beside the IIgs's own audio. 50% is as tuned; 0 is silent.";
     volRange.addEventListener("input", () => { draft.driveVolume = Number(volRange.value); ui.setText(volText, `${draft.driveVolume}%`); });
-    const driveSound = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Drive Sound")), ui.el("div", { class: "row" }, volRange, volText));
+    const places = JSON.parse(drive_places()).map((p) => [p.name, p.label]);
+    const placePop = ui.popup(places, draft.drivePlace, (v) => { draft.drivePlace = v; }, "Drive sound place");
+    placePop.title = "Where the drive is heard from: alone and dry, or in the 40SC's case on the desk, in a small room, or under the desk.";
+    const driveSound = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Drive Sound")), ui.el("div", { class: "row" }, volRange, volText), ui.el("div", { class: "row" }, placePop));
     const files = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Files")),
       ui.check("Remember ROM and disks on this browser", draft.remember, (on) => { draft.remember = on; }),
       ui.el("div", { class: "row" }, ui.button("Forget Them Now", () => forget())));
