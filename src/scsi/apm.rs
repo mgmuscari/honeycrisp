@@ -246,6 +246,26 @@ impl HdImage {
     }
 }
 
+/// A partitioned disk (an .hda) holding `volumes` (ProDOS images) as its
+/// Apple_PRODOS partitions, in order, after a map of its own, each named
+/// for its volume (tests and tools build disks this way).
+pub fn from_volumes(volumes: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let n = volumes.len() as u32;
+    let mut at = 1 + (n + 1);
+    let mut parts = Vec::new();
+    for v in volumes {
+        if v.is_empty() || v.len() % BLOCK != 0 || v.len() / BLOCK > MAX_PRODOS_BLOCKS {
+            return Err(format!("a partition is 1 to {MAX_PRODOS_BLOCKS} whole blocks, not {} bytes", v.len()));
+        }
+        let z = (v.len() / BLOCK) as u32;
+        parts.push((at, z, volume_name(v).unwrap_or_else(|| "ProDOS".into())));
+        at += z;
+    }
+    let mut img = map(at, &parts);
+    for v in volumes { img.extend_from_slice(v); }
+    Ok(img)
+}
+
 /// The partitions a blank disk of `total` blocks gets: the map takes block
 /// 0 (DDM) and one block an entry (its own and one per partition); the
 /// rest is split evenly into as few ProDOS partitions as fit 65,535.
@@ -403,6 +423,18 @@ mod tests {
         assert_eq!(saved.len(), raw.len());
         assert_eq!(&saved[100 * BLOCK..101 * BLOCK], &[7; BLOCK][..]);
         assert_eq!(&saved[..100 * BLOCK], &raw[..100 * BLOCK], "nothing else rewritten");
+    }
+
+    #[test]
+    fn apm_a_disk_from_volumes_holds_each_as_a_partition() {
+        let (a, b) = (volume(280), crate::prodos::build(&[], "SECOND", 1600).unwrap());
+        let img = from_volumes(&[a.clone(), b.clone()]).unwrap();
+        let p = partitions(&img);
+        assert_eq!(p.len(), 3);
+        assert_eq!((p[1].name.as_str(), p[1].start, p[1].size), ("WRAPME", 4, 280));
+        assert_eq!((p[2].name.as_str(), p[2].start, p[2].size), ("SECOND", 284, 1600));
+        assert_eq!(&img[284 * BLOCK..], &b[..]);
+        assert_eq!(format_of(&img).unwrap(), "hda");
     }
 
     #[test]

@@ -137,17 +137,29 @@ to 6, from the attach order.
 
 ### Palimpsest (Threadsnake sees it)
 
-Each partition of each attached disk becomes a unit. They're added after
-the 3.5" drives (`VT_UNITS` grows, `rom/threadsnake/prodos.s`), joining
-`sys.path` as `/NAME` by the existing lazy rules
-(`docs/threadsnake-disks.md`). Blocks are read and written by calling the
-**card's own ProDOS block entry**, the `$Cn00 + $CnFF` dispatch, through
-the bridge's emulation-mode call (`rom/threadsnake/bridge.s`), exactly as
-ProDOS 8 does. `pdwrite.s` writes through the same entry.
+Each ProDOS partition on the card is a unit: units 3-7 after the three
+floppy drives (`VT_UNITS` = 8, `rom/threadsnake/prodos.s`; five at most,
+the units' bits filling `vt_sync`'s byte). They join `sys.path` as
+`/NAME` by the existing lazy rules (`docs/threadsnake-disks.md`); with no
+floppy, the first is the root.
 
-So Palimpsest uses the real card firmware and contains no SCSI code. Its
-unit numbering follows ProDOS's: a slot gives two units per ProDOS's call
-(TN #20/#21), and the card maps them to partitions.
+Blocks are read through the **card's own SmartPort entry**, `$Cn00 +
+($CnFF) + 3` (Tech Ref ch. 3): STATUS of unit 0 counts the partitions,
+READ BLOCK reads unit *k* (mailbox #2, #7: the ProDOS block entry's two
+units a slot can't reach five partitions). The call goes through the
+bridge's emulation-mode stub (`rom/threadsnake/bridge.s` `spcall`), which
+finds the card by its ID bytes, selects its slot in `$C02D` for the call
+alone, saves and restores the card's bank-0 footprint (zero page
+`$19-$1C`, `$46-$47`, `$F6-$FD`, and `$07F8`: verifier #10, the lead's
+rule) around every call, and gives back its `$C800` window. So
+Palimpsest uses the real card firmware and contains no SCSI code.
+
+**v1 is read-only (lead #49).** `import`, `open()` for reading and
+`os.listdir` work; a write to a hard-disk volume is `OSError: [Errno 30]
+Read-only file system`, before anything is read: the audited writer
+(`pdwrite.s`) knows one-block volume bitmaps (4,096 blocks), and a
+32 MB partition has sixteen. Generalizing it is its own unit, with its
+own write audit and corpus gate.
 
 ## Consequences
 
@@ -253,10 +265,18 @@ unit numbering follows ProDOS's: a slot gives two units per ProDOS's call
    - web: attach, remember, reload, save and New Blank (muted e2e,
      including a quota failure path);
    - the slot conflict is refused.
-8. **U8, Palimpsest:** with an `.hda` attached and the card ROM present,
-   `import` from `/HD1` works, `os.listdir('/HD1')` lists it, a written
-   file survives save and reload, and the Threadsnake frame-clock and
-   performance pins stay green.
+8. **U8, Palimpsest** (`tests/threadsnake_scsi.rs`): with a two-partition
+   `.hda` and the card's ROM:
+   - with no floppy, `/HD1` is the root: `os.listdir`, `open()`, a
+     folder, `import` from it; `sys.path` gains `/HD2`, and `import`
+     finds a module there (reviewer #2's second partition);
+   - with a floppy as the root, `/HD1` and `/HD2` join `sys.path`;
+   - no card, no hard-disk volumes;
+   - the card's footprint is the same at the end of every SmartPort call
+     as at its start (pinned, with a negative control);
+   - a write is refused cleanly, `OSError: [Errno 30]`, the image
+     unchanged;
+   - the Threadsnake frame-clock and performance pins stay green.
 
 Gates: per unit, the unit's own tests plus related tests (the `real_rom`,
 `self_test` and identity pins; `threadsnake_os` for U8). One

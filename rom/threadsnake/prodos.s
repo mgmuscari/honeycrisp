@@ -61,13 +61,18 @@ vt_sync  = $030251          ; bit u: unit u's '/NAME' is in sys.path
 vt_ent   = $030260          ; unit u's entry, 16 bytes at vt_ent + 16u: its
                             ; name's length (0: no volume; $FF: not read),
                             ; then the name as its disk has it (upper case)
-VT_UNITS = 3                ; 0: slot 6 drive 1; 1, 2: the 3.5" drives
+                            ; (VT_UNITS, SC_FIRST, SC_UNITS: defs.s: units
+                            ; 3-7 are the SCSI card's, scsi U8)
+        .assert VT_UNITS <= 8, "vt_sync holds a bit a unit"
 vt_own   = vt_ent + 16*VT_UNITS ; unit u's '/NAME' str the ROM put in sys.path,
                             ; at vt_own + 4u (0: none): taken out again by
                             ; identity, so a program's own entry is never
                             ; touched (U5b, #54). A GC root (gc.s gc_roots,
                             ; U5c): an address it names can't be reused.
-vt_seen  = vt_own + 4*VT_UNITS ; T7b U7d: each volume name read since the
+vt_seen  = $006A70          ; T7b U7d: each volume name read since the
+                            ; (in bank 0 since scsi U8: bank $03 holds the
+                            ; eight units' entries up to cp_imn; bridge.s
+                            ; asserts its room there)
 VT_SEEN  = 5                ; reset (a length, 15 characters; 0: free), so
                             ; a write's '/X' can tell an ejected volume
                             ; from a folder (pw_strict); VT_SEEN at most,
@@ -84,7 +89,7 @@ PD_EMAP  = $0100            ; pd_ferr: a name map past PD_MAP_MAX (no
                             ; ProDOS error: theirs are a byte)
 PD_HEAD  = 20               ; the map's version line, its CR included
 PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
-        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_t2 + 2 <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
+        .assert fl_keep + 2 <= pd_unit && pd_scan + 2 <= sn_trk && sn_spin < pd_cerr && pd_cerr + 2 <= vt_root && vt_own + 4*VT_UNITS <= cp_imn && cp_imn < pd_index && pd_index + 512 <= md_mods, "prodos.s's state in bank $03"
         .assert pd_map >= nm_heads + (NM_HASH+1)*2 && pd_map + PD_MAP_MAX <= rp_src, "the name map's room in bank $03"
 
         LONG pd_find_l, pd_find
@@ -614,7 +619,12 @@ pd_blk:
         lda #$FF                ; (PD_BUF's no longer that block)
         sta f:pd_cunit
         M16
-        lda f:pd_unit
+        jsr sc_blk              ; a hard disk's (bridge.s, scsi U8): done
+        bcc @kind               ; there, its result in A and carry
+        plx
+        cmp #$0001
+        rts
+@kind:  lda f:pd_unit
         and #$00FF
         beq @rd0
         brl @s35
@@ -730,7 +740,10 @@ pd_blk:
 ; short, or the read-back not what was written).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pd_wblk:
-        pha                     ; (1,s: the block)
+        jsr sc_ro               ; a hard disk: read-only (scsi U8, #49)
+        bcc @w
+        rts
+@w:     pha                     ; (1,s: the block)
         jsr tc_forget           ; (the track buffer's copy: gone first)
         M8
         lda #$FF                ; (PD_BUF is no longer a block read)
@@ -870,7 +883,10 @@ pd_wblk:
 ; disk) or a read's error. Nothing is written, nothing seeks.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pd_wprot:
-        lda f:pd_unit
+        jsr sc_ro               ; a hard disk: read-only (scsi U8, #49)
+        bcc @fl
+        rts
+@fl:    lda f:pd_unit
         and #$00FF
         bne @s35
         jsr sn_close            ; (a 3.5" session: ended)
@@ -1026,22 +1042,8 @@ pd_begin:
         jmp tc_none             ; (nor in the track buffer: track.s)
 
 ; ---- volumes (T7a U4, #5, #8, #27) ----------------------------------------------
-; The lookup's unit := A (pd_unit); a name map kept from another unit's
-; folder is forgotten (pd_mkey is a folder's key block, which every
-; volume has).
-; Entry A16 I16; exit A16 I16.
-pd_setunit:
-        sta f:pd_unit
-        eor f:pd_munit
-        and #$00FF
-        beq @x
-        lda f:pd_unit
-        M8
-        sta f:pd_munit
-        M16
-        lda #$0000
-        sta f:pd_mkey
-@x:     rts
+; (pd_setunit and vt_unsync: bridge.s, beside the SCSI helpers, for
+; bank $FF's room: scsi U8)
 
 ; A reset's table: nothing decided, nothing read, nothing in sys.path
 ; (ts_init).
@@ -1090,6 +1092,7 @@ vt_need:
         jsr vt_scan
         lda #$0002
         jsr vt_scan
+        jsr sc_scan             ; (the card's, once a reset: bridge.s)
 @scanned:
         lda f:vt_root
         and #$00FF
@@ -1396,21 +1399,6 @@ vt_off: asl a
         asl a
         asl a
         tax
-        rts
-
-; Unit A's '/NAME' not in sys.path (its name changed, or went).
-vt_unsync:
-        tax
-        lda #$0001
-@s:     dex
-        bmi @m
-        asl a
-        bra @s
-@m:     eor #$FFFF
-        M8
-        and f:vt_sync
-        sta f:vt_sync
-        M16
         rts
 
 ; The first component (pd_cp .. pd_ce of [p1]) against the online
