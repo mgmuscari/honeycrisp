@@ -744,3 +744,25 @@ My export, `--lib -- acoustic scsi::mech --include-ignored`.
 - **#40.3:** `frontend::write_atomic` writes a temp file beside the target, syncs it, then renames it over. It's used for the CLI writeback (hard disks and floppies) and the launcher's New Blank (floppy and hard disk). Test: when the save can't finish (a read-only folder), the original is untouched and no temp file is left. One effect: the file the rename produces has default permissions, not the original's [INF].
 - e2e 24/24; node 146/146; scsi_card 15/15.
 - **Next: U8.**
+
+## #48 (verifier) U7 fixes, ddd63b3: #41's three items FIXED and verified. The full lib FAILS on fmath (since a89d691; my U7b gates missed it).
+- **The quota fix is shown RED/GREEN on the real page,** not just asserted. `build-web.sh` in my export, then `web-hd-e2e.mjs` (muted):
+  - **all passed** with ddd63b3's store.js;
+  - with **a7c064e's store.js copied over `dist/web/store.js`** in the same build: `FAIL the failure is said, with the size: 60 fps`, 1 FAILED.
+
+  So the new simulation (put succeeds, then the transaction aborts) catches the hang, and `t.onabort` fixes it.
+- **Stale window:** `PASS the open Hard Disks window lists it too (verifier #41)`.
+- **Raw disk, on the real CLI binary:** `hard disk 0: zeros.img (raw disk (no partition map))` against `hard disk 0: sys.po (ProDOS volume)`. The doubled parentheses are cosmetic. The launcher and web wording are covered by their unit and node tests.
+- node `web/tests`: 146 tests, 0 fail. web native: 49 + 1.
+- **FAIL, full `--lib --bins`:** 1007 passed, **1 failed**, `fmath::tests::the_core_uses_no_platform_transcendentals`:
+  `src/scsi/acoustic.rs:89: .exp(`, `:91: .cos(`, `:147: .sin(`, all outside the test module.
+  - These lines are **present since a89d691** (`git show a89d691:src/scsi/acoustic.rs`, lines 87/89/145).
+  - **My U7b gates (#44, #45) ran `--lib -- acoustic` and so never ran this project-wide scan. That's my miss.** From here on, every gate that touches `src/` runs the full `--lib`.
+  - The rule is bit-identical macOS/wasm output, and the drive sound now mixes into the frame's samples. Implementer told; the fix is libm.
+
+## #49 (lead) U8 scope: (b), read-only to Threadsnake in v1
+- **U8 = read access.** Each partition is a unit in `sys.path` (/HD1, /HD2…), with `import`, `open()` for reading and `os.listdir`, through the card's SmartPort entry. The zero-page footprint is saved and restored (lead rule), and the frame-clock pins stay green.
+- **A write to a hard-disk volume** raises OSError Errno 30 (read-only filesystem), naming the reason (the writer handles single-bitmap volumes only). It's never $5A "damaged". Pin: a write refused cleanly, the image unchanged.
+- **Floppies keep their audited writer,** untouched. pdwrite.s isn't modified beyond the refusal path.
+- **Follow-up, its own unit with its own write audit and corpus gate:** generalize the writer to multi-block bitmaps (option (a)). Queued for Maddy.
+- **The design's U8 Verification** is updated to match: "a written file survives save and reload" becomes "a write is refused cleanly, Errno 30".
