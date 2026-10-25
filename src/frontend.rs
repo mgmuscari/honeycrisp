@@ -176,7 +176,9 @@ impl RelMouse {
     pub fn frame(&mut self, host: &mut impl HostCursor, sx: f64, sy: f64, adb: &mut crate::adb::Adb, button: bool) {
         let Some(a) = self.anchor else { return };
         let p = host.cursor();
-        host.warp(a);
+        // A warp holds the hand's movement off for a while on macOS (local
+        // events suppression): warp only what moved.
+        if p != a { host.warp(a); }
         self.owed.0 += (p.0 - a.0) * sx;
         self.owed.1 += (p.1 - a.1) * sy;
         if !adb.mouse_idle() { return; }
@@ -387,6 +389,27 @@ mod tests {
                 assert_eq!(captured(start, &down).0, (0, dir as i32 * 200), "down, from {start:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_still_captured_mouse_is_not_warped() {
+        // Each warp holds the hand's movement off for a while (macOS's
+        // local events suppression): warp only what moved.
+        struct Count { at: (f64, f64), warps: usize }
+        impl HostCursor for Count {
+            fn cursor(&mut self) -> (f64, f64) { self.at }
+            fn warp(&mut self, p: (f64, f64)) { self.at = (p.0.trunc(), p.1.trunc()); self.warps += 1; }
+        }
+        let mut host = Count { at: (300.6, 300.6), warps: 0 };
+        let mut adb = crate::adb::Adb::new();
+        let mut rel = RelMouse::default();
+        rel.begin(&mut host);
+        let begun = host.warps;
+        for _ in 0..60 { rel.frame(&mut host, 1.0, 0.5, &mut adb, false); }
+        assert_eq!(host.warps, begun, "still: no warps");
+        host.at.0 += 3.0;
+        rel.frame(&mut host, 1.0, 0.5, &mut adb, false);
+        assert_eq!(host.warps, begun + 1, "moved: warped back");
     }
 
     #[test]

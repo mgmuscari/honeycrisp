@@ -17,6 +17,8 @@ mod cg {
         pub fn CGDisplayHideCursor(display: u32) -> i32;
         pub fn CGDisplayShowCursor(display: u32) -> i32;
         pub fn CGMainDisplayID() -> u32;
+        pub fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
+        pub fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -83,10 +85,20 @@ impl honeycrisp::frontend::HostCursor for Host {
     }
     fn warp(&mut self, p: (f64, f64)) {
         #[cfg(target_os = "macos")]
-        unsafe { cg::CGWarpMouseCursorPosition(cg::CGPoint { x: p.0, y: p.1 }); }
+        unsafe {
+            cg::CGWarpMouseCursorPosition(cg::CGPoint { x: p.0, y: p.1 });
+            // A warp disconnects the mouse from the cursor for the local
+            // events suppression interval (0.25 s by default): the hand's
+            // movement is dropped. Reconnect at once.
+            cg::CGAssociateMouseAndMouseCursorPosition(1);
+        }
         let _ = p;
     }
 }
+
+/// macOS's default local events suppression interval, put back on release.
+#[cfg(target_os = "macos")]
+const SUPPRESSION_DEFAULT: f64 = 0.25;
 
 #[derive(Default)]
 pub struct Capture {
@@ -104,8 +116,14 @@ impl Capture {
         unsafe {
             if self.rel.active() {
                 self.rel.end();
+                cg::CGSetLocalEventsSuppressionInterval(SUPPRESSION_DEFAULT);
                 cg::CGDisplayShowCursor(cg::CGMainDisplayID());
             } else {
+                // Captured, the cursor is warped back every frame it moves;
+                // with the default interval each warp would swallow the
+                // next quarter second of the hand's movement, so the
+                // pointer never moved (2026-10-25). No suppression.
+                cg::CGSetLocalEventsSuppressionInterval(0.0);
                 self.rel.begin(&mut Host);
                 cg::CGDisplayHideCursor(cg::CGMainDisplayID());
             }
@@ -127,3 +145,4 @@ impl Drop for Capture {
         if self.active() { self.toggle(); }
     }
 }
+
