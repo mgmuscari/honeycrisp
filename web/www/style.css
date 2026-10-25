@@ -368,3 +368,15 @@ body:not(.mobile) .phone-only { display: none !important; }
 #win-library .disk p { margin: 0 0 calc(2 * var(--u)); }
 #win-library .disk .row { flex-wrap: wrap; }
 body.mobile #win-library { width: auto; height: auto; }
+
+/* Activity lights (crate::leds): a lit lamp in its colour; dark ones cost nothing. */
+.icon svg .disk-led { display: none; }
+.icon.lit525 svg .disk-led { display: inline; fill: #e22; }
+.icon.lit35 svg .disk-led { display: inline; fill: #3c3; }
+.icon.lit svg .hd-led { fill: #3c3; }
+.led { display: inline-block; width: calc(4 * var(--u)); height: calc(3 * var(--u)); border: var(--u) solid #000; background: #fff; vertical-align: middle; margin-right: calc(2 * var(--u)); }
+.led.lit { background: #3c3; }
+.modem-panel { display: flex; gap: calc(3 * var(--u)); align-items: center; }
+.modem-panel .lamp { display: flex; align-items: center; }
+.modem-panel .led { margin-right: var(--u); }
+.modem-panel .led.lit { background: #e22; }

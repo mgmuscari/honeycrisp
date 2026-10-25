@@ -178,6 +178,10 @@ check("remembered as hd0, with its format", kept?.name === "P8BOOT.hdv" && kept?
 await load();
 check("it survives a reload", (await label()) === "1 Hard Disk", await label());
 
+// The drive's light ([QPM] 2.4.6: lit while a command runs): watched
+// from power on, the HD icon's class should go lit and back while it boots.
+await page$(`() => { window.__hdLed = []; new MutationObserver(() => window.__hdLed.push(document.getElementById("icon-hd").classList.contains("lit")))
+  .observe(document.getElementById("icon-hd"), { attributes: true, attributeFilter: ["class"] }); return true; }`);
 // Power on: no floppy, so the slot scan boots the hard disk.
 await act("power");
 await until("the machine running", `() => window.honeycrisp.running`, 60_000);
@@ -185,6 +189,9 @@ await sleep(8000);
 check("the core has the card with the disk at ID 0", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0]",
   JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)));
 console.log(`     ${await shot("hd-booted")}`);
+const hdLed = await page$(`() => window.__hdLed`);
+check("the HD light went on and off as the boot read the disk", hdLed.includes(true) && hdLed.lastIndexOf(false) > hdLed.indexOf(true), JSON.stringify(hdLed.slice(0, 12)));
+check("and is dark once the machine waits", !(await page$(`() => document.getElementById("icon-hd").classList.contains("lit")`)));
 
 // Preferences > Drive Sound: 50% by default; a slider, saved in settings,
 // reaching the running card.

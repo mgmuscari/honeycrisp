@@ -105,6 +105,17 @@ pub fn hd_presets() -> String {
     serde_json::Value::Array(v).to_string()
 }
 
+/// The activity lights' bits (crate::leds::Leds), as JSON: {disk525,
+/// disk35, hd_shift, modem, panel: [[name, bit], ...] left to right}.
+#[wasm_bindgen]
+pub fn led_layout() -> String {
+    use honeycrisp::leds::Leds;
+    serde_json::json!({
+        "disk525": Leds::DISK525, "disk35": Leds::DISK35, "hd_shift": Leds::HD_SHIFT, "modem": Leds::MODEM,
+        "panel": Leds::PANEL.iter().map(|(b, n)| serde_json::json!([n, b])).collect::<Vec<_>>(),
+    }).to_string()
+}
+
 /// Preferences > Drive Sound's places, as JSON: [{name, label, default}].
 #[wasm_bindgen]
 pub fn drive_places() -> String {
@@ -187,6 +198,9 @@ pub struct Emulator {
     drive_volume: u8,
     /// Where they're heard from (`set_drive_place`), kept the same way.
     drive_place: honeycrisp::scsi::room::Place,
+    /// The activity lights of every frame run since the page last asked
+    /// (`leds`), OR'd: crate::leds::Leds bits.
+    leds: u32,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -224,7 +238,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME, drive_place: Default::default(),
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME, drive_place: Default::default(), leds: 0,
         })
     }
 
@@ -569,12 +583,19 @@ impl Emulator {
         if queued >= 0 { Pacer::by_audio(queued as usize) } else { self.pacer.by_clock(elapsed_ms) }
     }
 
+    /// The activity lights lit in any frame since the last call (the
+    /// layout: `led_layout`), then cleared.
+    pub fn leds(&mut self) -> u32 {
+        std::mem::take(&mut self.leds)
+    }
+
     pub fn run(&mut self, frames: u32) {
         for _ in 0..frames {
             self.m.sys.adb.modifiers = self.mods;
             self.self_test.tick(&mut self.m);
             if let Some(s) = self.session.as_mut() { s.before_frame(&mut self.m); }
             self.m.run_frame();
+            self.leds |= self.m.leds.0;
             // The agent's clock is the machine's: one poll a frame.
             if let Some(d) = self.pythia.as_mut() { d.frame(); }
             self.agent_tick();
@@ -587,6 +608,7 @@ impl Emulator {
             for _ in 0..BOOT_FRAMES_PER_TICK {
                 if !self.session.as_ref().is_some_and(|s| s.booting()) { break; }
                 self.m.run_frame();
+                self.leds |= self.m.leds.0;
                 if let Some(d) = self.pythia.as_mut() { d.frame(); }
                 self.agent_tick();
             }
@@ -933,6 +955,30 @@ mod tests {
         e.set_drive_place("bare").unwrap();
         assert_eq!(e.m.scsi_mut().unwrap().drive_place(), Place::Bare, "and live");
         assert_eq!(e.drive_place(), "bare");
+    }
+
+    /// The page's lights: every frame's lights since it last asked, OR'd
+    /// (it runs several frames a display tick, and a blink in any of them
+    /// shows), then cleared; the layout comes from the core.
+    #[test]
+    fn the_lights_gather_over_the_frames_run_and_clear_when_taken() {
+        use honeycrisp::leds::Leds;
+        let mut e = palimpsest();
+        e.run(2);
+        assert_eq!(e.leds() & Leds::MODEM, 0, "no modem, no panel");
+        e.set_modem(true);
+        e.m.sys.iwm.access(0xC0E9, None, 0);
+        e.run(1);
+        e.m.sys.iwm.access(0xC0E8, None, 0);
+        e.m.sys.iwm.advance(honeycrisp::timing::MOTOR_OFF_TICKS * 2);
+        e.run(1);
+        let l = e.leds();
+        assert!(l & Leds::DISK525[0] != 0, "lit in the first frame: shown {l:#x}");
+        assert!(l & (Leds::MODEM | Leds::MR) == Leds::MODEM | Leds::MR, "{l:#x}");
+        assert_eq!(e.leds(), 0, "taken");
+        let lay: serde_json::Value = serde_json::from_str(&led_layout()).unwrap();
+        assert_eq!(lay["hd_shift"], 8);
+        assert_eq!(lay["panel"][0], serde_json::json!(["HS", Leds::HS]));
     }
 
     #[test]

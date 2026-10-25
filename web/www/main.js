@@ -1,7 +1,7 @@
 // Honeycrisp in the browser: the desktop is the launcher, the machine runs
 // in a window on it. Files are read locally and never leave the browser.
 
-import init, { Emulator, blank_hd, blank_volume, board_catalog, board_describe, board_random, catalog, drive_places, font, hd_format, hd_presets, keyEvent } from "./pkg/honeycrisp_web.js";
+import init, { Emulator, blank_hd, blank_volume, board_catalog, board_describe, board_random, catalog, drive_places, font, led_layout, hd_format, hd_presets, keyEvent } from "./pkg/honeycrisp_web.js";
 import * as ui from "./ui.js";
 import * as store from "./store.js";
 import * as softkb from "./softkb.js";
@@ -16,6 +16,8 @@ import * as accel from "./accel.js";
 import * as hd from "./harddisk.js";
 
 const $ = (id) => document.getElementById(id);
+// The activity lights shown now, and every light shown since load (showLeds).
+let ledsShown = -1, ledsSeen = 0;
 const wasm = await init();
 ui.setFont(font());
 ui.drawText();
@@ -53,7 +55,7 @@ let card = false;
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get leds() { return ledsShown; }, get ledsSeen() { return ledsSeen; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -553,6 +555,7 @@ function tick(t) {
     emu.run(n);
     const s = emu.samples();
     if (live) audio.push(s);
+    showLeds(emu.leds());
     const ptr = emu.render();
     ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, 704 * 464 * 4), 704, 464), 0, 0);
   }
@@ -956,6 +959,7 @@ function itemFill(slot) {
       const g = files[hd.slotFor(id)];
       rows.push(ui.el("p", {}, ui.t(`ID ${id}: ${g.name}, ${(g.bytes.length / 1_048_576).toFixed(1)} MB ${hd.words(g.format)}`)),
         ui.el("div", { class: "buttons" }, act("Remove", () => removeHd(id)), act("Save a Copy", () => saveHd(id))));
+      rows[rows.length - 2].prepend(ui.el("span", { class: "led", "data-hdled": String(id), "aria-hidden": "true" }));
     }
     // #54.1: what waits for the restart; a disk coming off stays saveable.
     const waiting = hd.changes(files, live);
@@ -984,6 +988,32 @@ function itemFill(slot) {
       act(f ? "Other Disk..." : "Choose Disk...", async () => load(slot, await pick(".po,.2mg,.2img,.dsk,.do,.hdv,*")), "default")));
   }
   body.replaceChildren(...rows);
+  ledsShown = -1; // the window's lamps are new: show the lights again
+}
+
+// ---------- Activity lights (crate::leds) --------------------------------
+
+// The bits, from the core. Each display tick shows the lights lit in any
+// frame it ran; nothing changes in the page while they don't.
+const LED = JSON.parse(led_layout());
+for (const [name] of LED.panel) {
+  $("modem-panel").append(ui.el("span", { class: "lamp", "data-lamp": name }, ui.el("span", { class: "led", "aria-hidden": "true" }), ui.t(name)));
+}
+
+function showLeds(l) {
+  if (l === ledsShown) return;
+  ledsShown = l;
+  ledsSeen |= l;
+  for (const d of [0, 1]) {
+    const icon = $(`icon-disk${d}`);
+    icon.classList.toggle("lit525", !!(l & LED.disk525[d]));
+    icon.classList.toggle("lit35", !!(l & LED.disk35[d]));
+  }
+  $("icon-hd").classList.toggle("lit", !!((l >> LED.hd_shift) & 0x7F));
+  for (const el of document.querySelectorAll("[data-hdled]")) el.classList.toggle("lit", !!((l >> (LED.hd_shift + Number(el.dataset.hdled))) & 1));
+  const panel = $("modem-panel");
+  panel.classList.toggle("hidden", !(l & LED.modem));
+  if (l & LED.modem) for (const [name, bit] of LED.panel) panel.querySelector(`[data-lamp="${name}"] .led`).classList.toggle("lit", !!(l & bit));
 }
 
 // ---------- The board editor --------------------------------------------
