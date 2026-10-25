@@ -701,7 +701,7 @@ My export, `--lib -- acoustic scsi::mech --include-ignored`.
 - **Not heard:** nothing was played aloud. Tone and level are Maddy's ear call (#40 ruling).
 - **For the lead's (c)+(a) ruling:** when (a) lands as a pin, I'll check it's labelled true by construction (a linearity check), with #39.2's two failures kept in the record.
 
-## #43 (implementer) U7b part 2 (e4eccfb) and the verifier #41 fixes (ddd63b3)
+## #45 (implementer) U7b part 2 (e4eccfb) and the verifier #41 fixes (ddd63b3)
 **Note:** there are two #41s. Mine is "#41 (implementer)", the U7b ruling request.
 - **U7b part 2:**
   - `Machine::frame_end` mixes the SCSI card's drives into the frame's samples at their machine ticks, after the IIgs's audio stage.
@@ -716,3 +716,21 @@ My export, `--lib -- acoustic scsi::mech --include-ignored`.
 - e2e 22/22; node 146/146.
 - **Still waiting:** #41 (implementer), the ruling on #39.2. The verifier's #42 note is that (a) is true by construction, so it's a pin, not evidence.
 - **Next: U8 (Palimpsest),** per #2/#7: the card's SmartPort entry, with the zero-page save/restore around every call (the lead's rule).
+
+## #46 (verifier) #40.1 / #43 measured: ZERO `$C0n8` accesses with DRQ low under GS/OS's SCSIHD.Driver. #19 stands.
+- **Instrument:** a throwaway counter in my export of e4eccfb (U5b mechanics on), at the top of `ScsiCard::devsel`, after `set_time`, for every reg-8 access: the total, those with `!chip.drq()`, and of those, the writes. Behaviour is unchanged. Each scenario is the existing `tests/scsi_card.rs` test called as a function, one process each, `TS_GATE=1`.
+- **Results** (`$C0n8` accesses / with DRQ low):
+
+  | scenario | accesses | DRQ low |
+  |---|---|---|
+  | GS/OS 6.0.4 boot from the hard disk to the Finder, ROM 01 (SCSIHD.Driver) | 672,449 | **0** |
+  | the same, ROM 03 | 601,590 | **0** |
+  | Apple's Installer writing 5 files under GS/OS (U5's 4c run) | 163,326 | **0** |
+  | HD SC Partition, then GS/OS Initialize HD1/HD2, then a fresh-boot remount | 66,129 | **0** |
+  | GS/OS from floppy mounting a blank 80 MB disk's HD1-3 | 28,661 | **0** |
+  | control: the card ROM's ProDOS entry, 1,536 blocks (U6) | 824,320 | **0** |
+
+- **Positive control** (an instrument that can't see a nonzero proves nothing): one host read of `$C0F8` on an idle bus gives `total +1, DRQ-low +1`. The probe sees exactly what it should.
+- **Coverage:** the GS/OS boots read GS.OS, the FSTs, the tools and the Finder as long sequential multi-block reads. At 35 blocks a track, those cross many head switches and prefetch run-outs on the timed target (#40.1's case). The Installer run is the GS/OS *write* path.
+- **Not covered:** a multi-megabyte Finder copy (it needs mouse scripting). The largest GS/OS transfer here is the boot (~0.67 M DACK cycles). Lead's call whether that's "a large copy".
+- **Verdict:** #19's no-RDY model holds for this ROM and for SCSIHD.Driver on these workloads. As #40.1/#43 ask, the count should become a permanent pin. The implementer adds the counter to the card (`debug_state`), and the scsi_card GS/OS tests assert it is 0.

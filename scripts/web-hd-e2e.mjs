@@ -92,6 +92,14 @@ const send = (method, params = {}, sessionId) => new Promise((resolve, reject) =
   pending.set(id, { resolve, reject });
   ws.send(JSON.stringify({ id, method, params, sessionId }));
 });
+// Leave-page prompts: recorded, and answered by `stay` (true: stay).
+const dialogs = [];
+let stay = false;
+listeners.push((m) => {
+  if (m.method !== "Page.javascriptDialogOpening") return;
+  dialogs.push(m.params.type);
+  cdp("Page.handleJavaScriptDialog", { accept: !stay }).catch(() => {});
+});
 const { targetId } = await send("Target.createTarget", { url: "about:blank" });
 const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
 const cdp = (method, params) => send(method, params, sessionId);
@@ -174,6 +182,27 @@ await sleep(8000);
 check("the core has the card with the disk at ID 0", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0]",
   JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)));
 console.log(`     ${await shot("hd-booted")}`);
+
+// #40.2: the guest writes the disk (BASIC SAVEs a file at the hard disk's
+// prompt); a reload then asks first, and staying keeps the machine.
+async function type(text) {
+  for (const ch of text) {
+    const p = ch === "\n" ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" } : { key: ch, text: ch };
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...p });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...p });
+    await sleep(80);
+  }
+}
+await page$(`() => { document.getElementById("canvas").focus(); return true; }`);
+await type("SAVE /SYSTEM.DISK/DIRTY\n");
+await sleep(4000);
+stay = true;
+await cdp("Page.reload").catch(() => {});
+const tw = Date.now();
+while (Date.now() - tw < 5000 && !dialogs.includes("beforeunload")) await sleep(100);
+stay = false;
+check("with a changed hard disk, a reload asks first (#40.2)", dialogs.includes("beforeunload"), JSON.stringify(dialogs));
+check("and staying keeps the machine", await page$(`() => window.honeycrisp.running`));
 
 // Save a Copy (the Hard Disks window): the same-size .hdv. (The Getting
 // Started coach out of the way first, as a visitor would.)

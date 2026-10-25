@@ -136,8 +136,49 @@ impl CursorLatch {
     }
 }
 
+/// Save `bytes` over `path` without ever leaving it half-written (scsi
+/// reviewer #40.3): the bytes go to a temporary file beside it, are synced
+/// to the disk, and only then renamed over the original. If anything fails
+/// (a full disk, a kill, sleep), the original is as it was.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let name = path.file_name().ok_or_else(|| format!("{}: not a file", path.display()))?;
+    let tmp = path.with_file_name(format!(".{}.saving-{}", name.to_string_lossy(), std::process::id()));
+    let r = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    r.map_err(|e| format!("{}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_save_is_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("hc-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("disk.hdv");
+        std::fs::write(&p, b"the user's only copy").unwrap();
+        write_atomic(&p, b"the new bytes").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"the new bytes");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary left behind");
+        // A save that can't finish (the folder won't take the temporary)
+        // leaves the original whole.
+        let mut perm = std::fs::metadata(&dir).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&dir, perm.clone()).unwrap();
+        let r = write_atomic(&p, b"half a disk");
+        perm.set_readonly(false);
+        std::fs::set_permissions(&dir, perm).unwrap();
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"the new bytes", "untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

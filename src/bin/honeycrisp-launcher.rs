@@ -464,7 +464,7 @@ fn make_blank(path: &Path, kb: u32) -> Result<(), String> {
     let blocks = if kb == 140 { BLOCKS_140K } else { BLOCKS_800K };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let img = blank_at(&volume_for(path), blocks, prodos_stamp(now))?;
-    std::fs::write(path, img).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+    honeycrisp::frontend::write_atomic(path, &img).map_err(|e| format!("couldn't write {e}"))
 }
 
 fn default_scsi_slot() -> usize {
@@ -501,7 +501,7 @@ fn make_blank_hd(path: &Path, blocks: u32) -> Result<Vec<String>, String> {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let img = blank(blocks, &refs, honeycrisp::prodos::prodos_stamp(now))?;
-    std::fs::write(path, img).map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
+    honeycrisp::frontend::write_atomic(path, &img).map_err(|e| format!("couldn't write {e}"))?;
     Ok(names)
 }
 

@@ -307,6 +307,9 @@ fn gsos_from_the_hard_disk(rom: &str) {
     let f = reach_finder(&mut m, 12000);
     assert!(f.is_some(), "no Finder:\n{}", text_screen(&m));
     eprintln!("{rom}: Finder from the hard disk in {} frames", f.unwrap());
+    // #40.1: SCSIHD.Driver never touches $C0n8 with DRQ low (the real
+    // card's RDY hold isn't modelled; a stale byte must never ship).
+    assert_eq!(card(&mut m).stale_dacks(), 0, "{}", m.sys.slots[DEFAULT_SLOT].as_ref().unwrap().debug_state());
 }
 
 #[test]
@@ -532,6 +535,7 @@ fn apples_installer_writes_the_scsi_drivers_onto_the_hard_disk_under_gsos() {
     gui(&mut m, "c:318,112;w:120;c:325,133;w:1200");
     assert!(finder_is_up(&m), "back at the Finder");
 
+    assert_eq!(card(&mut m).stale_dacks(), 0, "#40.1: GS/OS's writes never touch $C0n8 with DRQ low");
     let img = card(&mut m).save(0).unwrap().unwrap();
     assert_eq!(img.len(), hd.len(), "an .hdv in is an .hdv out");
     let r = honeycrisp::prodos::check(&img);
@@ -586,6 +590,7 @@ fn hd_sc_partition_then_gsos_initializes_and_mounts_the_partitions() {
     // Initialize. Coordinates read off screenshots.
     gui(&mut m, "c:507,119;w:300;k:HD1;c:401,165;w:1800;c:507,119;w:300;k:HD2;c:401,165;w:2400");
     write_png("target/scsi_hdsc_partitioned.png", &m);
+    assert_eq!(card(&mut m).stale_dacks(), 0, "#40.1: GS/OS's Initialize never touches $C0n8 with DRQ low");
     let saved = card(&mut m).save(0).unwrap().unwrap();
     let parts: Vec<_> = honeycrisp::scsi::apm::partitions(&saved).into_iter()
         .filter(|p| honeycrisp::scsi::apm::rom_takes_as_prodos(&p.kind)).collect();

@@ -1359,7 +1359,7 @@ fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
             if !card.dirty(*id) { continue; }
             // In the form it came in: an .hdv stays an .hdv (scsi apm).
             let bytes = card.save(*id).ok_or(format!("{path}: no disk at SCSI ID {id}"))??;
-            std::fs::write(path, &bytes).map_err(|e| format!("{path}: {e}"))?;
+            honeycrisp::frontend::write_atomic(std::path::Path::new(path), &bytes)?;
             eprintln!("saved {path}");
         }
     }
@@ -1370,7 +1370,7 @@ fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
         // Keep a 2IMG header and trailer: splice the data back in place.
         let new = honeycrisp::machine::splice_image(&old, img)?;
         if old != new {
-            std::fs::write(path, &new).map_err(|e| format!("{path}: {e}"))?;
+            honeycrisp::frontend::write_atomic(std::path::Path::new(path), &new)?;
             eprintln!("saved {path}");
         }
     }

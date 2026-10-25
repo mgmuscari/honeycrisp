@@ -53,6 +53,11 @@ pub struct ScsiCard {
     /// What the drives sound like (U7b): one box beside the computer.
     acoustic: crate::scsi::acoustic::Acoustic,
     sound_on: bool,
+    /// `$C0n8` accesses made while DRQ was low: on the real card U16A holds
+    /// RDY until DRQ rises; here nothing moves (#6, #19). A driver that
+    /// relies on that hold would read a stale byte, so these are counted
+    /// (reviewer #40.1) and pinned at zero.
+    stale_dacks: u64,
 }
 
 impl ScsiCard {
@@ -61,7 +66,7 @@ impl ScsiCard {
         if rom.len() != ROM_SIZE {
             return Err(format!("the SCSI card ROM is {ROM_SIZE} bytes, not {}", rom.len()));
         }
-        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, acoustic: Default::default(), sound_on: true })
+        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, acoustic: Default::default(), sound_on: true, stale_dacks: 0 })
     }
 
     /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6).
@@ -140,6 +145,12 @@ impl ScsiCard {
         }
     }
 
+    /// How many `$C0n8` accesses came with DRQ low (each would have been
+    /// held by RDY on the real card; reviewer #40.1).
+    pub fn stale_dacks(&self) -> u64 {
+        self.stale_dacks
+    }
+
     /// Start (or stop) timestamping the `$C0n8` reads that move a byte.
     pub fn log_dacks(&mut self, on: bool) {
         self.dack_log = on.then(Vec::new);
@@ -161,8 +172,13 @@ impl SlotCard for ScsiCard {
         match (reg, write) {
             (0..=7, Some(v)) => { self.chip.write(reg, v); 0 }
             (0..=7, None) => self.chip.read(reg),
-            (8, Some(v)) => { self.chip.dack_write(v, false); 0 }
+            (8, Some(v)) => {
+                if !self.chip.drq() { self.stale_dacks += 1; }
+                self.chip.dack_write(v, false);
+                0
+            }
             (8, None) => {
+                if !self.chip.drq() { self.stale_dacks += 1; }
                 if let (true, Some(l)) = (self.chip.drq(), &mut self.dack_log) { l.push(now); }
                 self.chip.dack_read(false)
             }
@@ -199,7 +215,7 @@ impl SlotCard for ScsiCard {
     }
 
     fn debug_state(&self) -> String {
-        format!("scsi bank={:02X} drq={}", self.bank, self.chip.drq())
+        format!("scsi bank={:02X} drq={} stale_dacks={}", self.bank, self.chip.drq(), self.stale_dacks)
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -344,6 +360,7 @@ mod tests {
         command(&mut c, 0, &[0x08, 0, 0, 8, 1, 0]);
         assert_eq!(c.devsel(0xE, None, 0), 0, "no DMA yet: DRQ low");
         assert_eq!(c.devsel(8, None, 0), 0, "#6: DRQ low moves nothing");
+        assert_eq!(c.stale_dacks(), 1, "and it's counted (#40.1)");
         // [ROM bank 1 FN_61] TCR = DATA IN, DMA mode, start initiator receive.
         c.devsel(3, Some(Phase::DataIn as u8), 0);
         c.devsel(0xD, Some(2), 0);

@@ -1202,10 +1202,12 @@ function pythiaKill() {
 }
 
 // Leaving the page (a reload, a stray F5 off the screen) asks first while
-// runs aren't saved or an agent is running: the runs live only in this tab.
+// runs aren't saved or an agent is running: the runs live only in this tab;
+// and while a hard disk has changes (reviewer #40.2: they'd be lost, and a
+// remembered copy would quietly stay at its old bytes).
 addEventListener("beforeunload", (e) => {
   if (emu && card) pythiaDrain();
-  if (runs.unsaved() || emu?.agent_running?.()) e.preventDefault();
+  if (runs.unsaved() || emu?.agent_running?.() || hd.attached(files).some((id) => emu?.hd_dirty(id))) e.preventDefault();
 });
 
 function pythiaSave() {
