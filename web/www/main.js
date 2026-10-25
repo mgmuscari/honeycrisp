@@ -1136,10 +1136,22 @@ const MODEM = { on: false, relay: modem.loadRelay(), deny: "" };
 const relayToken = new modem.Token();
 const link = new modem.ModemLink(() => MODEM.relay, () => relayToken.value);
 
-/** Once a frame: the modem's sockets, and its log lines to the info bar. */
+/** Once a frame: the modem's sockets, and its log lines to the Modem Log
+ *  window (Machine > Modem Log), never across the info bar (Maddy,
+ *  2026-10-25: the site a call opened, flashing in the bar, distracted). */
+const MODEM_LOG_LINES = 200;
 function modemTick() {
   link.tick(() => emu);
-  for (const line of emu.modem_notes().split("\n")) if (line) note(line);
+  const log = $("modem-log");
+  let added = false;
+  for (const line of emu.modem_notes().split("\n")) {
+    if (!line) continue;
+    log.append(ui.el("div", { class: "line" }, ui.t(line)));
+    added = true;
+  }
+  if (!added) return;
+  while (log.childElementCount > MODEM_LOG_LINES) log.firstElementChild.remove();
+  log.scrollTop = log.scrollHeight;
 }
 
 /** The modem's log, a line a call: where it went (the address reached),
@@ -1467,6 +1479,7 @@ async function action(act) {
     case "cycle-age": return setLook({ age: cycle(CAT.ages, S.age) });
     case "prefs": return preferences();
     case "modem": return modemSettings();
+    case "modem-log": return show("modemlog");
     case "tutorial": return tutorial();
     case "coach": return coachOpen();
     case "pythia-settings": return pythiaSettings();
