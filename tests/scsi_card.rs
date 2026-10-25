@@ -732,13 +732,18 @@ fn the_cli_boots_a_hard_disk_and_writes_it_back_as_an_hdv() {
 /// The same boot from the hard disk with the drive's sound on and off: the
 /// difference is the drive alone, mixed into the machine's own output in
 /// machine time: the spindle at its idle level, and seek clicks well above
-/// it; off, the output is the stock machine's.
+/// it; off, the output is the stock machine's. Heard bare (the level the
+/// sound was tuned at); from the default place, under the desk, the hum
+/// is its own pinned level, ~5 dB over (scsi::acoustic: the places are
+/// matched on the clicks).
 #[test]
 fn the_drives_sound_reaches_the_output_and_can_be_turned_off() {
+    use honeycrisp::scsi::room::Place;
     let Some(sys) = read(&[SYSTEM]) else { return };
-    let run = |on: bool| -> Option<Vec<f32>> {
+    let run = |on: bool, place: Place| -> Option<Vec<f32>> {
         let mut m = machine("roms/rom01.bin", vec![p8_disk(&sys[0])])?;
         m.scsi_mut().unwrap().set_drive_sound(on);
+        m.scsi_mut().unwrap().set_drive_place(place);
         let mut all = Vec::new();
         for _ in 0..600 {
             m.run_frame();
@@ -746,15 +751,23 @@ fn the_drives_sound_reaches_the_output_and_can_be_turned_off() {
         }
         Some(all)
     };
-    let (Some(on), Some(off)) = (run(true), run(false)) else { return };
-    assert_eq!(on.len(), off.len());
-    let diff: Vec<f64> = on.iter().zip(&off).map(|(a, b)| (a - b) as f64).collect();
-    let rms = (diff.iter().map(|d| d * d).sum::<f64>() / diff.len() as f64).sqrt();
-    let peak = diff.iter().fold(0f64, |m, d| m.max(d.abs()));
+    let drive = |on: &[f32], off: &[f32]| -> (f64, f64) {
+        assert_eq!(on.len(), off.len());
+        let diff: Vec<f64> = on.iter().zip(off).map(|(a, b)| (a - b) as f64).collect();
+        let rms = (diff.iter().map(|d| d * d).sum::<f64>() / diff.len() as f64).sqrt();
+        (rms, diff.iter().fold(0f64, |m, d| m.max(d.abs())))
+    };
+    let (Some(on), Some(off)) = (run(true, Place::Bare), run(false, Place::Bare)) else { return };
+    let (rms, peak) = drive(&on, &off);
     let idle = honeycrisp::scsi::acoustic::IDLE_RMS;
-    eprintln!("drive sound: rms {rms:.4} (idle {idle}), peak {peak:.3}");
+    eprintln!("drive sound, bare: rms {rms:.4} (idle {idle}), peak {peak:.3}");
     assert!((rms - idle).abs() < 0.3 * idle, "the spindle, about its idle level: {rms}");
     assert!(peak > 3.0 * idle, "and seek clicks above it: {peak}");
+    assert_eq!(Place::default(), Place::UnderDesk);
+    let Some(under) = run(true, Place::default()) else { return };
+    let (rms, _) = drive(&under, &off);
+    eprintln!("drive sound, under the desk: rms {rms:.4}");
+    assert!((rms - 0.0044).abs() < 0.3 * 0.0044, "under the desk, its own pinned hum (~0.0044): {rms}");
 }
 
 // ---- #54.1: a drive changes only with the power off ----
