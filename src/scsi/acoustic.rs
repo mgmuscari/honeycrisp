@@ -39,15 +39,17 @@ const SPIN_UP_S: f64 = 4.0;
 /// ([R] Roush); IBM saw activity from 100 Hz to 1 kHz and a resonance
 /// near 2 kHz. The 6.2 kHz mode is a short, bright tick.
 const MODES: [(f64, f64, f64); 4] = [(900.0, 8.0, 0.6), (2100.0, 20.0, 1.0), (3400.0, 25.0, 0.5), (6200.0, 10.0, 0.35)];
-/// [INF] A click's scale against the spindle's idle level: a reversal
-/// peaks near -20 dBFS, 20 dB over the spindle's hum (0.05 first peaked at
-/// 0.68 of full scale in a real boot, louder than the IIgs).
+/// [INF] A click's scale: a 100-cylinder seek's reversal peaks near
+/// -17.5 dBFS (0.05 first peaked at 0.68 of full scale in a real boot,
+/// louder than the IIgs). Independent of IDLE_RMS.
 const CLICK_GAIN: f64 = 0.0075;
 /// [INF] A position-mode (one-cylinder) seek's tick, against a full step.
 const TICK: f64 = 0.2;
-/// [INF] The idle spindle's RMS (about -40 dBFS): 45 dBA at a foot has no
-/// digital equivalent, so this is a setting.
-pub const IDLE_RMS: f64 = 0.01;
+/// The idle spindle's RMS (about -52 dBFS, 34 dB under a reversal): 45 dBA
+/// at a foot has no digital equivalent, so this is a setting. It was 0.01
+/// (-40 dBFS); 12 dB lower [INF: Maddy's ear, 2026-10-25: the hum was "an
+/// interesting vibe but a bit much"].
+pub const IDLE_RMS: f64 = 0.0025;
 /// [INF] Spindle components as multiples of the rotation rate, with
 /// relative amplitudes: 1x, 2x, 3x (imbalance); a bearing's outer-race
 /// tone, BPFO = (Nb/2)(1 - Bd/Pd) with 8 balls and Bd/Pd = 0.25, so 3x;
@@ -139,7 +141,7 @@ impl Acoustic {
                 m.y1 = y;
                 v += m.w * y;
             }
-            v *= CLICK_GAIN * self.a1 / IDLE_RMS;
+            v *= CLICK_GAIN * self.a1 / IDLE_RMS; // = CLICK_GAIN / sqrt(p): not IDLE_RMS's
             if self.spindle_on {
                 let fr = self.spindle_hz(t);
                 let scale = fr / SPINDLE_HZ;
@@ -351,5 +353,21 @@ mod tests {
         }
         let s = reached.expect("never reached 59 Hz");
         assert!((s - 4.0).abs() <= 0.5, "{s} s");
+    }
+
+    /// Maddy, 2026-10-25: the hum was "a bit much". A 100-cylinder
+    /// seek's reversal stands 34 dB over the idle hum (22 dB before),
+    /// and the click itself is where it was (peak 0.134).
+    #[test]
+    fn acoustic_the_hum_sits_34_db_under_a_reversal_and_the_click_is_unchanged() {
+        let (o, _) = seek_sound(100);
+        let peak = o.iter().fold(0f32, |m, x| m.max(x.abs())) as f64;
+        assert!((peak - 0.1337).abs() <= 0.002, "click level: {peak}");
+        let mut a = Acoustic::new();
+        let mut out = vec![0.0; FS as usize];
+        a.render(&mut out, 0.0);
+        let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+        let db = 20.0 * (peak / rms).log10();
+        assert!((db - 34.3).abs() <= 0.5, "reversal over hum: {db} dB");
     }
 }
