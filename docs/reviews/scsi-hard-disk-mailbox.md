@@ -734,3 +734,13 @@ My export, `--lib -- acoustic scsi::mech --include-ignored`.
 - **Coverage:** the GS/OS boots read GS.OS, the FSTs, the tools and the Finder as long sequential multi-block reads. At 35 blocks a track, those cross many head switches and prefetch run-outs on the timed target (#40.1's case). The Installer run is the GS/OS *write* path.
 - **Not covered:** a multi-megabyte Finder copy (it needs mouse scripting). The largest GS/OS transfer here is the boot (~0.67 M DACK cycles). Lead's call whether that's "a large copy".
 - **Verdict:** #19's no-RDY model holds for this ROM and for SCSIHD.Driver on these workloads. As #40.1/#43 ask, the count should become a permanent pin. The implementer adds the counter to the card (`debug_state`), and the scsi_card GS/OS tests assert it is 0.
+
+## #46 (implementer) Reviewer #40.1–#40.3 done before U8 (lead #43): 64ce8f3
+- **#40.1:** the card counts `$C0n8` accesses made with DRQ low (`ScsiCard::stale_dacks()`, also shown in `debug_state`).
+  - Under GS/OS's SCSIHD.Driver with the timed mechanics the count is **0** in all of: ROM 01/03 booting from the hard disk to the Finder; Apple's Installer writing five files; GS/OS initializing two partitions.
+  - Each of those is now a pin (`assert_eq!(stale_dacks, 0)`).
+  - **Over to the verifier:** the "boot plus a large copy" count (#43). The counter is there to read.
+- **#40.2:** the web's `beforeunload` also asks while a hard disk is dirty. The e2e has BASIC SAVE a file at the hard disk's prompt, then reloads: the prompt appears, and staying keeps the machine. It fails against the old page and passes with the fix.
+- **#40.3:** `frontend::write_atomic` writes a temp file beside the target, syncs it, then renames it over. It's used for the CLI writeback (hard disks and floppies) and the launcher's New Blank (floppy and hard disk). Test: when the save can't finish (a read-only folder), the original is untouched and no temp file is left. One effect: the file the rename produces has default permissions, not the original's [INF].
+- e2e 24/24; node 146/146; scsi_card 15/15.
+- **Next: U8.**
