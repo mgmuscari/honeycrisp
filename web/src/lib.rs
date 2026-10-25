@@ -94,6 +94,33 @@ pub fn blank_volume(name: &str, kb: u32, unix_secs: f64) -> Result<Vec<u8>, Stri
     blank_at(name, blocks, prodos_stamp(unix_secs as i64))
 }
 
+/// New Blank Hard Disk's sizes, as JSON: [{label, blocks, parts}], the
+/// default first-class (`default: true`). The core's presets (scsi::apm).
+#[wasm_bindgen]
+pub fn hd_presets() -> String {
+    use honeycrisp::scsi::apm::{blank_layout, DEFAULT_PRESET, PRESETS};
+    let v: Vec<serde_json::Value> = PRESETS.iter().enumerate().map(|(i, (label, blocks))| serde_json::json!({
+        "label": label, "blocks": blocks, "parts": blank_layout(*blocks).len(), "default": i == DEFAULT_PRESET,
+    })).collect();
+    serde_json::Value::Array(v).to_string()
+}
+
+/// New Blank Hard Disk: an .hda of `blocks` (Apple Partition Map, ProDOS
+/// partitions of at most 65,535 blocks), the partitions named `names`
+/// (comma-separated, one per partition), dated `unix_secs`.
+#[wasm_bindgen]
+pub fn blank_hd(blocks: u32, names: &str, unix_secs: f64) -> Result<Vec<u8>, String> {
+    let names: Vec<&str> = names.split(',').map(str::trim).collect();
+    honeycrisp::scsi::apm::blank(blocks, &names, honeycrisp::prodos::prodos_stamp(unix_secs as i64))
+}
+
+/// What a hard-disk file is ("hda", "hdv" or "2mg"), or why it can't be one.
+#[wasm_bindgen]
+pub fn hd_format(bytes: Vec<u8>) -> Result<String, String> {
+    use honeycrisp::scsi::apm::{open, Kind};
+    Ok(match open(bytes)?.1.kind { Kind::Hda => "hda", Kind::Volume => "hdv", Kind::TwoImg => "2mg" }.into())
+}
+
 /// One machine and its monitor. Errors reach JS as thrown strings.
 #[wasm_bindgen]
 pub struct Emulator {
@@ -141,6 +168,9 @@ pub struct Emulator {
     /// The destination policy's deny list for this visit (`modem_deny`),
     /// as the desktop's --modem-deny; empty by default; never saved.
     policy: honeycrisp::modem::policy::Policy,
+    /// The SCSI card's ROM, once chosen (`set_scsi_rom`): the card itself
+    /// goes in with the first hard disk (mailbox #24.2).
+    scsi_rom: Option<Vec<u8>>,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -178,7 +208,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(),
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None,
         })
     }
 
@@ -188,6 +218,46 @@ impl Emulator {
         self.m.insert_disk(drive, &bytes, name)?;
         self.files[drive] = Some(bytes);
         Ok(())
+    }
+
+    /// The Apple II SCSI Card's ROM (341-0437-A, 16K): kept for the card,
+    /// which goes in with the first hard disk.
+    pub fn set_scsi_rom(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        if bytes.len() != honeycrisp::slot::scsi::ROM_SIZE {
+            return Err(format!("the SCSI card's ROM is 16K; this is {} bytes", bytes.len()));
+        }
+        self.scsi_rom = Some(bytes);
+        Ok(())
+    }
+
+    /// A hard disk at SCSI ID `id` (0-6): the card goes into slot 7 with
+    /// the first one. The boot scan sees it at the next restart.
+    pub fn attach_hd(&mut self, id: u8, bytes: Vec<u8>) -> Result<(), String> {
+        if let Some(card) = self.m.scsi_mut() { return card.attach(id, bytes); }
+        let rom = self.scsi_rom.clone().ok_or("choose the SCSI card's ROM (341-0437-A) first")?;
+        self.m.fit_scsi(honeycrisp::slot::scsi::DEFAULT_SLOT, rom, vec![(id, bytes)])
+    }
+
+    /// The SCSI IDs holding a disk, in order (none: no card).
+    pub fn hd_ids(&mut self) -> Vec<u8> {
+        self.m.scsi_mut().map_or(Vec::new(), |c| c.ids())
+    }
+
+    /// Take the hard disk at `id` off the card (refused mid-transfer).
+    pub fn detach_hd(&mut self, id: u8) -> Result<(), String> {
+        self.m.scsi_mut().ok_or("no hard disk is attached")?.detach(id)
+    }
+
+    /// Whether the guest has changed the hard disk at `id` since it was
+    /// attached or last saved.
+    pub fn hd_dirty(&mut self, id: u8) -> bool {
+        self.m.scsi_mut().is_some_and(|c| c.dirty(id))
+    }
+
+    /// The hard disk at `id` as a file to save, in the form it came in (an
+    /// .hdv stays an .hdv); it's clean from here.
+    pub fn hd_image(&mut self, id: u8) -> Option<Vec<u8>> {
+        self.m.scsi_mut()?.save(id)?.ok()
     }
 
     pub fn eject(&mut self, drive: usize) {
@@ -759,6 +829,37 @@ mod tests {
 
     fn palimpsest() -> Emulator {
         Emulator::new(None, 1152, 0.0).unwrap()
+    }
+
+    #[test]
+    fn hard_disks_need_the_cards_rom_then_keep_their_ids_and_form() {
+        let mut e = palimpsest();
+        let vol = honeycrisp::prodos::build(&[], "WEB", 280).unwrap();
+        assert!(e.attach_hd(0, vol.clone()).unwrap_err().contains("ROM"), "no ROM, no card");
+        assert!(e.set_scsi_rom(vec![0; 100]).is_err());
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        assert!(e.m.scsi_mut().is_none(), "#24.2: a ROM alone fits nothing");
+        e.attach_hd(2, vol.clone()).unwrap();
+        e.attach_hd(0, vol.clone()).unwrap();
+        assert!(e.attach_hd(2, vol.clone()).is_err(), "ID 2 is taken");
+        assert_eq!(e.hd_ids(), [0, 2]);
+        assert!(!e.hd_dirty(2));
+        assert_eq!(e.hd_image(2).unwrap(), vol, "an .hdv comes back an .hdv");
+        e.detach_hd(0).unwrap();
+        assert!(e.hd_image(0).is_none());
+        assert_eq!(hd_format(vol).unwrap(), "hdv");
+    }
+
+    #[test]
+    fn new_blank_hard_disk_offers_apples_40sc_first() {
+        let p: serde_json::Value = serde_json::from_str(&hd_presets()).unwrap();
+        let def: Vec<&serde_json::Value> = p.as_array().unwrap().iter().filter(|x| x["default"] == true).collect();
+        assert_eq!(def.len(), 1);
+        assert_eq!((def[0]["blocks"].as_u64(), def[0]["parts"].as_u64()), (Some(82_020), Some(2)));
+        let img = blank_hd(82_020, "WORK1, WORK2", 0.0).unwrap();
+        assert_eq!(hd_format(img.clone()).unwrap(), "hda");
+        assert_eq!(honeycrisp::scsi::apm::partitions(&img).len(), 3);
+        assert!(blank_hd(82_020, "ONLY", 0.0).is_err(), "one name per partition");
     }
 
     /// The page's typing: each key once the guest has read the last.

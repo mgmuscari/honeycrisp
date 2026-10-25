@@ -41,10 +41,13 @@ stamp dist/web/main.js "s|\"\./blank.js\"|\"./blank.js?v=$V\"|g" "blank.js"
 stamp dist/web/main.js "s|\"\./library.js\"|\"./library.js?v=$V\"|g" "library.js"
 stamp dist/web/main.js "s|\"\./coach.js\"|\"./coach.js?v=$V\"|g" "coach.js"
 stamp dist/web/main.js "s|\"\./accel.js\"|\"./accel.js?v=$V\"|g" "accel.js"
+stamp dist/web/main.js "s|\"\./harddisk.js\"|\"./harddisk.js?v=$V\"|g" "harddisk.js"
+stamp dist/web/harddisk.js "s|\"\./blank.js\"|\"./blank.js?v=$V\"|g" "harddisk.js's blank.js"
 stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
 stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
-# No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file.
-ROMS=$(find dist/web -type f \( -size 131072c -o -size 262144c \))
+# No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file, or
+# 16 KB (the SCSI card's 341-0437-A).
+ROMS=$(find dist/web -type f \( -size 131072c -o -size 262144c -o -size 16384c \))
 if [ -n "$ROMS" ]; then
     echo "dist/web holds a ROM-sized file, refusing: $ROMS" >&2
     exit 1

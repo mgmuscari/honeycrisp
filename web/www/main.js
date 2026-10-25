@@ -1,7 +1,7 @@
 // Honeycrisp in the browser: the desktop is the launcher, the machine runs
 // in a window on it. Files are read locally and never leave the browser.
 
-import init, { Emulator, blank_volume, board_catalog, board_describe, board_random, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
+import init, { Emulator, blank_hd, blank_volume, board_catalog, board_describe, board_random, catalog, font, hd_format, hd_presets, keyEvent } from "./pkg/honeycrisp_web.js";
 import * as ui from "./ui.js";
 import * as store from "./store.js";
 import * as softkb from "./softkb.js";
@@ -13,6 +13,7 @@ import * as blank from "./blank.js";
 import * as library from "./library.js";
 import * as coach from "./coach.js";
 import * as accel from "./accel.js";
+import * as hd from "./harddisk.js";
 
 const $ = (id) => document.getElementById(id);
 const wasm = await init();
@@ -49,7 +50,7 @@ let card = false;
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -68,6 +69,9 @@ function refresh() {
     ui.setText($(`label-${slot}`), label.length > 12 ? label.slice(0, 9) + "..." : label);
     $(`icon-${slot}`).classList.toggle("empty", !files[slot] && slot !== "rom");
   }
+  const hds = hd.attached(files).length;
+  ui.setText($("label-hd"), hds ? `${hds} Hard Disk${hds > 1 ? "s" : ""}` : "Hard Disks");
+  $("icon-hd").classList.toggle("empty", !hds);
   ui.setText($("label-monitor"), S.monitor === "rgb" ? "RGB" : S.monitor.replace(/^./, (c) => c.toUpperCase()));
   ui.setText($("info-rom"), slotLabel("rom"));
   ui.setText($("info-ram"), ramLabel(S.ram));
@@ -82,6 +86,7 @@ function refresh() {
     ui.t("Accelerator"), ui.t(accelLabel() || "none"),
     ui.t("Disk 1"), ui.t(files.disk0?.name ?? "none"), ui.t("Disk 2"), ui.t(files.disk1?.name ?? "none"),
     ui.t("Board"), ui.t(slotLabel("board")),
+    ui.t("Hard disks"), ui.t(hd.attached(files).map((id) => `${id}: ${files[hd.slotFor(id)].name}`).join(", ") || "none"),
   );
 }
 
@@ -99,11 +104,15 @@ function pick(accept) {
 function guess(file) {
   if (/\.json$/i.test(file.name)) return "board";
   if (file.size === 0x20000 || file.size === 0x40000) return "rom";
+  if (file.size === 0x4000) return "scsirom";
+  if (hd.looksLikeHd(file.name, file.size)) return "hd";
   return !files.disk0 ? "disk0" : !files.disk1 ? "disk1" : "disk0";
 }
 
 async function load(slot, file) {
   if (!file) return;
+  if (slot === "hd") return attachHd(file);
+  if (slot === "scsirom") return chooseScsiRom(file);
   try {
     if (slot === "board") {
       const text = await file.text();
@@ -174,6 +183,118 @@ async function trash(slot) {
     refresh();
     if (emu) note(`Back to the ${slot === "rom" ? "built-in ROM" : "stock board"} at the next power on.`);
   }
+}
+
+// ---------- Hard disks (the Apple II SCSI Card) ---------------------------
+
+/** Keep a hard disk (or the card's ROM) in this browser when files are
+ * remembered; a big one is announced, a failure (a full quota) said (#9a). */
+async function rememberHd(slot) {
+  const f = files[slot];
+  if (!S.remember || !f) return;
+  const n = hd.storingNote(f.name, f.bytes.length);
+  if (n) note(n);
+  try { await store.putHd(slot, f); } catch (e) { note(hd.failedNote(f.name, f.bytes.length, e)); }
+}
+
+async function chooseScsiRom(file) {
+  if (!file) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length !== 0x4000) { await ui.alertBox(`Can't use ${file.name}`, `The SCSI card's ROM (341-0437-A) is 16K; ${file.name} is ${bytes.length} bytes.`); return; }
+  files.scsirom = { name: file.name, format: "rom", bytes };
+  if (emu) try { emu.set_scsi_rom(bytes); } catch (e) { await ui.alertBox(`Can't use ${file.name}`, String(e)); return; }
+  await rememberHd("scsirom");
+  refresh();
+}
+
+/** Attach a hard-disk file at the lowest free SCSI ID (or `id`). */
+async function attachHd(file, id = hd.freeId(files)) {
+  if (!file) return;
+  if (id === null) { await ui.alertBox("No free SCSI ID", "All seven IDs (0-6) hold a hard disk. Remove one first."); return; }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let format;
+  try { format = hd_format(bytes); } catch (e) { await ui.alertBox(`Can't use ${file.name}`, String(e)); return; }
+  if (emu) {
+    try { emu.attach_hd(id, bytes); } catch (e) { await ui.alertBox(`Can't attach ${file.name}`, String(e)); return; }
+    note(`${file.name} is at SCSI ID ${id}; the boot scan sees it at the next restart.`);
+  } else if (!files.scsirom) {
+    note("Choose the SCSI card's ROM (File > Choose SCSI ROM...) before power on.");
+  }
+  files[hd.slotFor(id)] = { name: file.name, format, bytes };
+  await rememberHd(hd.slotFor(id));
+  refresh();
+}
+
+/** The disk at `id` as a file to download, in the form it came in; what's
+ * remembered becomes this copy too. */
+async function saveHd(id) {
+  const slot = hd.slotFor(id), f = files[slot];
+  if (!f) return;
+  const now = emu ? emu.hd_image(id) : null;
+  if (now) { f.bytes = now; await rememberHd(slot); }
+  download(f.name, f.bytes);
+}
+
+/** Before a disk goes, or the machine stops: save its changes? false if
+ * cancelled. */
+async function offerSaveHd(id, why) {
+  if (!emu || !emu.hd_dirty(id)) return true;
+  const f = files[hd.slotFor(id)];
+  const v = await ui.ask(`Save changes to ${f.name}?`, [why], [["Cancel", null], ["Don't Save", "drop"], ["Save", "save"]]);
+  if (v === null) return false;
+  if (v === "save") await saveHd(id);
+  return true;
+}
+
+/** Take the disk at `id` off the card; the other disks keep their IDs. */
+async function removeHd(id) {
+  const slot = hd.slotFor(id), f = files[slot];
+  if (!f) return true;
+  if (emu) {
+    if (!(await offerSaveHd(id, "The disk was written to since it was attached."))) return false;
+    try { emu.detach_hd(id); } catch (e) { await ui.alertBox(`Can't remove ${f.name} now`, String(e)); return false; }
+  }
+  files[slot] = null;
+  store.dropFile(slot);
+  refresh();
+  return true;
+}
+
+/** New Blank Hard Disk: a size (Apple's 40SC first) and a name its
+ * partitions are named from, formatted by the core and attached. */
+async function newBlankHd() {
+  const presets = JSON.parse(hd_presets());
+  const made = await ui.dialog((inner, done) => {
+    let pick = presets.find((p) => p.default) ?? presets[0];
+    const name = textField("Volume name", "HD", { autocapitalize: "characters", "aria-describedby": "hd-problem" });
+    const problem = ui.el("p", { class: "note problem", id: "hd-problem", role: "alert" });
+    const say = (text) => ui.setText(problem, text);
+    const check = () => say(hd.namesProblem(name.input.value, pick.parts));
+    name.input.addEventListener("input", () => {
+      const at = name.input.selectionStart;
+      name.input.value = name.input.value.toUpperCase();
+      name.input.setSelectionRange(at, at);
+      check();
+    });
+    const accept = () => {
+      const v = name.input.value, p = hd.namesProblem(v, pick.parts);
+      if (p) { say(p); name.input.focus(); return; }
+      const names = hd.partitionNames(v, pick.parts);
+      try { done({ name: hd.fileName(v), bytes: blank_hd(pick.blocks, names.join(","), Date.now() / 1000) }); } catch (e) { say(String(e)); }
+    };
+    name.input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); accept(); } });
+    inner.append(
+      ui.el("h2", {}, ui.t("New Blank Hard Disk", "b")),
+      ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Size")),
+        presets.map((p) => ui.radio("hd-size", `${p.label}${p.parts > 1 ? `, ${p.parts} volumes` : ""}`, p === pick, () => { pick = p; check(); }))),
+      name.row, problem,
+      ui.el("p", { class: "note" }, ui.t("Up to 32 MB a volume; several are numbered (HD1, HD2...).")),
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Create", accept, "default")),
+    );
+    setTimeout(() => name.input.select());
+    return { cancelValue: null };
+  });
+  if (made) await attachHd(new File([made.bytes], made.name));
 }
 
 /** New Blank Disk: a size and a ProDOS volume name (checked as it is
@@ -339,6 +460,12 @@ async function powerOn() {
     if (!f) continue;
     try { emu.insert_disk(d, f.bytes, f.name); } catch (e) { files[`disk${d}`] = null; await ui.alertBox(`Can't use ${f.name}`, String(e)); }
   }
+  // The SCSI card goes in with its first hard disk (none: no card, #24.2).
+  if (files.scsirom) try { emu.set_scsi_rom(files.scsirom.bytes); } catch (e) { await ui.alertBox(`Can't use ${files.scsirom.name}`, String(e)); }
+  for (const id of hd.attached(files)) {
+    const f = files[hd.slotFor(id)];
+    try { emu.attach_hd(id, f.bytes); } catch (e) { await ui.alertBox(`Can't attach ${f.name}`, String(e)); }
+  }
   audio = ac ? await startAudio(ac) : null;
   if (!audio) note("No sound: running on the clock.");
   last = null;
@@ -353,6 +480,7 @@ async function powerOff() {
   keys.clear();
   if (!emu) return;
   for (const d of [0, 1]) if (!(await offerSave(d))) return;
+  for (const id of hd.attached(files)) if (!(await offerSaveHd(id, "Turning the machine off loses them."))) return;
   cancelAnimationFrame(raf);
   if (document.pointerLockElement) document.exitPointerLock();
   if (document.fullscreenElement) document.exitFullscreen();
@@ -703,8 +831,11 @@ async function preferences() {
   });
   if (!applied) return;
   if (!applied.remember && S.remember) await forget();
-  if (applied.remember && !S.remember) for (const [slot, f] of Object.entries(files)) if (f) store.putFile(slot, f);
+  const rememberHdsNow = applied.remember && !S.remember;
+  if (applied.remember && !S.remember) for (const [slot, f] of Object.entries(files)) if (f && !slot.startsWith("hd") && slot !== "scsirom") store.putFile(slot, f);
   setLook(applied);
+  // Hard disks through putHd, whose failure (a full quota) is said.
+  if (rememberHdsNow) for (const slot of ["scsirom", ...store.HD_SLOTS]) await rememberHd(slot);
 }
 
 /** Saved setups: settings by name, as the desktop launcher keeps them. */
@@ -762,6 +893,21 @@ function itemWindow(slot) {
         ui.el("p", {}, ui.el("a", { href: "#", class: "linkish", onclick: (e) => { e.preventDefault(); show("links"); } }, ui.t("Where to Get ROMs and Software"))));
     }
     rows.push(ui.el("div", { class: "buttons" }, f ? act("Use Palimpsest", () => trash("rom")) : null, act("Choose ROM...", async () => load("rom", await pick(".bin,.rom,*")), "default")));
+  } else if (slot === "hd") {
+    ui.setText($("item-title"), "Hard Disks");
+    const ids = hd.attached(files);
+    if (!ids.length) rows.push(ui.el("p", {}, ui.t("None: drop a hard disk image here (.hda, .hdv, .po, .2mg),")), ui.el("p", {}, ui.t("or make a blank one.")));
+    for (const id of ids) {
+      const g = files[hd.slotFor(id)];
+      rows.push(ui.el("p", {}, ui.t(`ID ${id}: ${g.name}, ${(g.bytes.length / 1_048_576).toFixed(1)} MB`)),
+        ui.el("div", { class: "buttons" }, act("Remove", () => removeHd(id)), act("Save a Copy", () => saveHd(id))));
+    }
+    rows.push(ui.el("p", {}, ui.t("Apple II SCSI Card, slot 7. Its ROM:")),
+      ui.el("p", {}, ui.t(files.scsirom ? files.scsirom.name : "not chosen (341-0437-A, 16K)")));
+    rows.push(ui.el("p", { class: "note" }, ui.t("GS/OS needs Apple's SCSI drivers")), ui.el("p", { class: "note" }, ui.t("on its startup disk; ProDOS 8 doesn't.")));
+    rows.push(ui.el("div", { class: "buttons" }, act("Choose SCSI ROM...", async () => chooseScsiRom(await pick(".bin,.rom,*")))),
+      ui.el("div", { class: "buttons" }, act("New Blank...", () => newBlankHd()),
+        hd.freeId(files) !== null ? act("Attach...", async () => attachHd(await pick(".hda,.hdv,.po,.2mg,.2img,.img,*")), "default") : null));
   } else if (slot === "monitor") {
     ui.setText($("item-title"), "Monitor");
     rows.push(...CAT.monitors.map((m) => ui.radio("mon-win", monitorLabel(m), S.monitor === m[0], () => setLook({ monitor: m[0] }))));
@@ -1195,6 +1341,10 @@ async function action(act) {
     case "library": return libraryWindow();
     case "window-reset": return resetWindow();
     case "open-rom": return load("rom", await pick(".bin,.rom,*"));
+    case "open-hd": return attachHd(await pick(".hda,.hdv,.po,.2mg,.2img,.img,*"));
+    case "blank-hd": return newBlankHd();
+    case "open-scsi-rom": return chooseScsiRom(await pick(".bin,.rom,*"));
+    case "hard-disks": return itemWindow("hd");
     case "open-board": return load("board", await pick(".json"));
     case "save-disk-0": return saveDisk(0);
     case "save-disk-1": return saveDisk(1);

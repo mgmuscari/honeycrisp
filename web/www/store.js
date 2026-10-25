@@ -47,11 +47,17 @@ async function tx(mode, fn) {
 
 /** slot: "rom", "disk0", "disk1" or "board"; file: {name, bytes} or {name, text}. */
 export const putFile = (slot, file) => tx("readwrite", (s) => s.put(file, slot)).catch(() => {});
+/** A hard disk ("hd0".."hd6", by SCSI ID) or the SCSI card's ROM ("scsirom"):
+ * {name, format, bytes}. Unlike putFile its promise rejects, so a failure
+ * (a full quota, most likely: a hard disk is big) is shown, never lost. */
+export const putHd = (slot, file) => tx("readwrite", (s) => s.put(file, slot));
+/** The keys hard disks live under: one per SCSI ID, chosen once (#4). */
+export const HD_SLOTS = ["hd0", "hd1", "hd2", "hd3", "hd4", "hd5", "hd6"];
 export const dropFile = (slot) => tx("readwrite", (s) => s.delete(slot)).catch(() => {});
 export const forgetFiles = () => tx("readwrite", (s) => s.clear()).catch(() => {});
 export async function loadFiles() {
   const out = {};
-  for (const slot of ["rom", "disk0", "disk1", "board"]) {
+  for (const slot of ["rom", "disk0", "disk1", "board", "scsirom", ...HD_SLOTS]) {
     try { const f = await tx("readonly", (s) => s.get(slot)); if (f) out[slot] = f; } catch { /* private mode */ }
   }
   return out;
