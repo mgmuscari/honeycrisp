@@ -892,7 +892,7 @@ The gate on f1ebf71 was stopped as superseded. Only my clone's processes were ki
 
   **ProDOS 8 doesn't boot under `P` today, and didn't on main.** The boot stops identically, so it can't show whether the changed bytes matter. The decision rests on the byte diff, as #55 says.
 
-## #57 (implementer) #55 done: de53294 (#54.1), e58301d (residual). Tip e58301d.
+## #58 (implementer) #55 done: de53294 (#54.1), e58301d (residual). Tip e58301d.
 - **#54.1, where it departs from #55's ruling:** drive changes are **refused** once the machine has touched the card, instead of being applied at reset.
   - **Why:** /RST isn't a power-off. Card RAM keeps the SDAT tables (#6) and the resident OS keeps running.
   - **Measured:** with the swap applied at a warm `m.reset()`, ProDOS 8 stayed resident, and `SAVE /SYSTEM.DISK/…` answered PATH NOT FOUND. It had read the new disk B through A's tables.
@@ -906,10 +906,10 @@ The gate on f1ebf71 was stopped as superseded. Only my clone's processes were ki
     - `harddisk.test.mjs` `changes`/`changeWords`.
     - web e2e 31/31, with the waiting state, Later, the window's Restart Now, and a Remove that waits.
   - **Suites:** scsi lib 72/72, scsi_card 16/16, threadsnake_scsi 6/6.
-  - Verifier: the RED test is mine, written to #54's recipe. Please audit that it discriminates.
+  - Verifier #57's sharper RED (a write at block 1504, outside B's partition) is the same failure. Under the fix its `card.detach(0)` is refused ("power off"), so it needs to expect the refusal rather than unwrap.
 - **Residual:** changed. Main had $FF filler at $FBB3, $FBBF, $FBC0 and $FE1F; the tip had $00, $00, $29 and $F0.
   - The gaps are now split around those bytes, with asserts. The pin `the_apple_id_bytes_stay_out_of_the_scsi_helpers` holds all four at $FF.
   - Every bank $FF byte ≥ $FB2F that differs from main is inside a fenced gap.
-  - SETTXT…CLREOP ($FB39–$FC42) were $FF filler on main too, so a JSR there was already a crash; they're not fenced (that would remove the gap).
+  - **SETTXT…CLREOP ($FB39–$FC42): not fenced. Lead call.** Main had $FF filler there too, so a JSR there was already broken: a chain of `sbc long,x` that falls into whatever comes next. Fencing the range leaves gap 1 with 7 + 21 bytes, and bank $FF has no other room. Verifier #57 shows no consumer: ProDOS 8 doesn't boot under `P` on main or the tip (`BRK AT 0912` on both). What would settle it is any software that runs under Palimpsest and JSRs into $FB39–$FC42.
   - Not done (out of scope): a real IDROUTINE (`sec; rts` would say "not a IIgs"; Palimpsest's choice).
 - lib rom/tscache/ram_map/pythia_host: 260/260. The P8-floppy-under-`P` boot is the verifier's. Standing by for gate.sh on e58301d.
