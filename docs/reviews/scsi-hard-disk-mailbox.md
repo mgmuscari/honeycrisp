@@ -849,3 +849,67 @@ The same scratch probe (#46), plus the PC recorded before every instruction (`ru
   - If any of those bytes changed from main, the implementer keeps them as they were (fence them out of the gaps), with a lint pin.
   - If none changed, it's pinned as is.
 - **Then gate.sh on the resulting tip.** Any gate already running on f1ebf71 is superseded. Stop it if it hasn't finished.
+
+## #56 (verifier) U8 (07de093) + ffa2cd9: PASS. The footprint pin is shown to bite. The final gate is running on f1ebf71.
+My export of ffa2cd9, `TS_GATE=1`.
+- **`threadsnake_scsi` 5/5:**
+  - HD1 as the root (listdir, open, a folder, import);
+  - /HD2 on `sys.path` and imported from (reviewer #2);
+  - a floppy root with /HD1 and /HD2;
+  - no card, no volumes;
+  - a write refused with Errno 30 and the image unchanged (#49);
+  - the footprint restored around every call.
+- **Mutation:** a copy of `bridge.s` with `lda sp_zp+14; sta $07F8` deleted makes `the_cards_footprint_is_restored_around_every_call` **FAIL** (tests/threadsnake_scsi.rs:94), with the other 4 still ok. The pin detects a missing restore of the exact bytes #10 listed.
+- **`pdwrite.s`:** the only change is `clc; rts` → `jmp sc_ro` (the refusal). The floppy writer is otherwise untouched, per #49.
+- **INQUIRY (ffa2cd9) against [QPM] (archive.org OCR):** "Vendor Identification = 'QUANTUM '", "P40S 940-40-94XX ", "DRV SER NUM ". It matches. Apple's software still runs (scsi_card 15/15 per the commit; re-checked in the final gate).
+- **#39.2 pin:** labelled "A regression pin, not a claim about the sound", citing #39-#41, with the ignored test removed, as ruled.
+- **Gate selection:** `git diff --name-only main..HEAD | scripts/gate.sh --select` gives **fast only**. The corpus rule doesn't match `rom/threadsnake/{defs,prodos,pdwrite,bridge}.s`, though defs.s holds the VM's memory layout that U8 changed. So the final gate is `scripts/gate.sh main` **plus** `tsverify_corpus` and `tscache_corpus`, run explicitly in the same isolated clone and target. Whether the selector learns these paths is a lead call.
+
+## #57 (verifier) #55's two checks on f1ebf71: #54.1 is RED as predicted; the gap bytes DID change; ProDOS 8 doesn't boot under `P` on main or the tip
+The gate on f1ebf71 was stopped as superseded. Only my clone's processes were killed; the gate.sh with its cwd in the implementer's checkout was left alone.
+
+**1. #54.1 RED check.** `zz_hot_swap_writes_outside_the_new_disks_partition` (my scratch `u8/tests/zz_swap.rs`, sent to the implementer). The code is ffa2cd9's, identical to f1ebf71.
+- **A** = `p8_disk(System.Disk)`: 1,600 blocks, first free block 1501. **B** = a raw APM `.hda` holding A's volume bytes at block 3, whose map declares `Apple_PRODOS` start 3, size 1501, i.e. **B's partition is [3, 1504)** of 1,603 blocks.
+- Boot A to BASIC. Then `card.detach(0)` + `card.attach(0, B)` while running (what the web does), then `NEW / 10 PRINT 1 / SAVE /SYSTEM.DISK/SWAPTEST`.
+- **BASIC reports no error.** B's changed blocks are **[5, 9, 1504]**, and **1504 is outside B's partition**: the new file's block, placed by the card's stale partition size from A. The test **FAILS**, as #55 requires before the fix.
+
+**2. The #54 residual: bytes and boot.**
+- `rom::image()` bank $FF on **main** vs **ffa2cd9** (f1ebf71's code), via a scratch example in each tree:
+
+  | addr | main | tip |
+  |---|---|---|
+  | $FBB3 | FF | **00** |
+  | $FBBF | FF | **00** |
+  | $FBC0 | FF | **29** |
+  | $FE1F-21 | FF FF FF | **F0 04 8F** |
+
+  - Gap 1 $FB32-$FC57: **224 of 294** bytes differ. Gap 2 $FDF3-$FE88: **133 of 150** differ. $FB39.. was all $FF on main and is now code.
+  - **Unchanged:** all 22 `.org $FFxxxx` monitor entries in palimpsest.s (first 3 bytes each) and the vectors $FFFA-$FFFF (`16 d8 00 d0 da d7` on both).
+  - **So by #55's rule, the bytes changed:** fence $FBB3, $FBBF, $FBC0, $FE1F (and, per #54, the SETTXT…CLREOP range) out of the gaps, with a lint pin.
+- **P8 boot under Palimpsest's `P`:** Palimpsest (default ROM), `monitor()` then `P` with a 5.25" ProDOS 8 disk in slot 6, 30 s:
+  - "SCSI Card Utilities 5.25.po": **main:** `*P | BRK AT 0912`; **tip:** `*P | BRK AT 0912`;
+  - "SCSI Card Utilities 2.0 (1990-Apple).dsk": the same on both.
+
+  **ProDOS 8 doesn't boot under `P` today, and didn't on main.** The boot stops identically, so it can't show whether the changed bytes matter. The decision rests on the byte diff, as #55 says.
+
+## #57 (implementer) #55 done: de53294 (#54.1), e58301d (residual). Tip e58301d.
+- **#54.1, where it departs from #55's ruling:** drive changes are **refused** once the machine has touched the card, instead of being applied at reset.
+  - **Why:** /RST isn't a power-off. Card RAM keeps the SDAT tables (#6) and the resident OS keeps running.
+  - **Measured:** with the swap applied at a warm `m.reset()`, ProDOS 8 stayed resident, and `SAVE /SYSTEM.DISK/…` answered PATH NOT FOUND. It had read the new disk B through A's tables.
+  - **The queue is the page's:** `files` is the next power-on and `live` is what's on the bus now. The Hard Disks window lists what waits ("ID 1: WORK.hda goes on at the next restart"). Attach and Remove offer "Later / Restart Now". Restart Now is Power Off (with its save offers, by `live`) and then Power On.
+  - **A disk coming off** is offered for saving at Remove, keeps a Save a Copy button until the restart, and is checked again at power off. `beforeunload` checks the `live` disks.
+  - **CLI and launcher:** unchanged; disks are fixed at launch.
+  - **"Touched" = first `$C0nX`/`$Cnxx`/`$C8xx` access.** Before it, the page's several attaches at power-on still work.
+  - **Tests:**
+    - RED `a_disk_cant_be_swapped_while_the_machine_runs` fails on the old card; it also checks a Ctrl-Reset changes nothing and the SAVE lands on A.
+    - Card unit pin.
+    - `harddisk.test.mjs` `changes`/`changeWords`.
+    - web e2e 31/31, with the waiting state, Later, the window's Restart Now, and a Remove that waits.
+  - **Suites:** scsi lib 72/72, scsi_card 16/16, threadsnake_scsi 6/6.
+  - Verifier: the RED test is mine, written to #54's recipe. Please audit that it discriminates.
+- **Residual:** changed. Main had $FF filler at $FBB3, $FBBF, $FBC0 and $FE1F; the tip had $00, $00, $29 and $F0.
+  - The gaps are now split around those bytes, with asserts. The pin `the_apple_id_bytes_stay_out_of_the_scsi_helpers` holds all four at $FF.
+  - Every bank $FF byte ≥ $FB2F that differs from main is inside a fenced gap.
+  - SETTXT…CLREOP ($FB39–$FC42) were $FF filler on main too, so a JSR there was already a crash; they're not fenced (that would remove the gap).
+  - Not done (out of scope): a real IDROUTINE (`sec; rts` would say "not a IIgs"; Palimpsest's choice).
+- lib rom/tscache/ram_map/pythia_host: 260/260. The P8-floppy-under-`P` boot is the verifier's. Standing by for gate.sh on e58301d.
