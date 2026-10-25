@@ -122,6 +122,12 @@ impl ScsiCard {
         self.chip.ids()
     }
 
+    /// The drives' activity lights lit since the last call, a bit per
+    /// SCSI ID (scsi::Target: [QPM] §2.4.6).
+    pub fn take_leds(&mut self) -> u8 {
+        self.chip.take_leds()
+    }
+
     fn disk_mut(&mut self, id: u8) -> Option<&mut Disk> {
         let t = self.chip.target_mut(id)?.as_any_mut()?;
         t.downcast_mut::<Target<Disk>>().map(|t| &mut t.dev)
@@ -625,5 +631,43 @@ mod tests {
         assert!(matches!(c.event_log().first(), Some(crate::scsi::mech::Event::Seek(s)) if s.cylinders == 2), "{:?}", c.event_log());
         c.log_events(false);
         assert!(c.event_log().is_empty());
+    }
+
+    /// [QPM] §2.4.6 p.2-8: the ProDrive's faceplate LED "illuminates
+    /// when the drive is executing a command. It lights at the beginning
+    /// of a command and does not go off until the command is completed or
+    /// aborted." Each frame takes whether it was lit at any time since.
+    #[test]
+    fn scsi_card_the_drive_light_is_lit_while_a_command_runs() {
+        let mut c = card();
+        let vol = crate::prodos::build(&[], "LED", 280).unwrap();
+        c.attach(2, vol).unwrap();
+        assert_eq!(c.take_leds(), 0, "dark");
+        // READ(6) of one block: the mechanism has to seek first.
+        command(&mut c, 2, &[0x08, 0, 0, 200, 1, 0]);
+        assert_eq!(c.take_leds(), 1 << 2, "lit from the command");
+        c.devsel(3, Some(Phase::DataIn as u8), 0);
+        c.devsel(0xD, Some(2), 0);
+        c.devsel(2, Some(mode::DMA), 0);
+        c.devsel(7, Some(0), 0);
+        let t = wait_drq(&mut c);
+        assert_eq!(c.take_leds(), 1 << 2, "still lit while the drive works");
+        for _ in 0..BLOCK { c.devsel(8, None, t); }
+        c.devsel(2, Some(0), t);
+        c.devsel(3, Some(Phase::Status as u8), t);
+        pio_in_at(&mut c, t);
+        assert_eq!(c.take_leds(), 1 << 2, "STATUS: not done yet");
+        c.devsel(3, Some(Phase::MsgIn as u8), t);
+        pio_in_at(&mut c, t);
+        assert_eq!(c.take_leds(), 1 << 2, "done this frame: it was lit");
+        assert_eq!(c.take_leds(), 0, "and out after");
+        // A short command lights it within one frame.
+        command(&mut c, 2, &[0x00, 0, 0, 0, 0, 0]);
+        c.devsel(3, Some(Phase::Status as u8), t);
+        pio_in_at(&mut c, t);
+        c.devsel(3, Some(Phase::MsgIn as u8), t);
+        pio_in_at(&mut c, t);
+        assert_eq!(c.take_leds(), 1 << 2, "a flicker");
+        assert_eq!(c.take_leds(), 0);
     }
 }

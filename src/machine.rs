@@ -94,12 +94,14 @@ pub struct Machine {
     /// Steering the first toward its target: the closest it has come
     /// (guest pixels, x + y), and reports since it came closer.
     pub agent_mouse_steer: (u32, u32),
+    /// The last frame's activity lights: lit at any time during it.
+    pub leds: crate::leds::Leds,
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0), sound_mark: 0 };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0), sound_mark: 0, leds: Default::default() };
         m.reset();
         m
     }
@@ -159,7 +161,17 @@ impl Machine {
         self.frame_end();
     }
 
+    /// Take every device's lights lit since the last call into `leds`.
+    pub fn collect_leds(&mut self) {
+        use crate::leds::Leds;
+        let mut l = self.sys.iwm.take_leds();
+        if let Some(c) = self.scsi_mut() { l |= (c.take_leds() as u32) << Leds::HD_SHIFT; }
+        if let Some(m) = self.sys.modem.as_mut() { l |= m.take_leds(); }
+        self.leds = Leds(l);
+    }
+
     fn frame_end(&mut self) {
+        self.collect_leds();
         // The hard disks' sound (an external box: after the IIgs's own
         // audio stage), into this frame's samples at their machine ticks.
         let n = self.sys.sound.samples.len().saturating_sub(self.sound_mark);
@@ -483,5 +495,19 @@ mod speed_tests {
     fn diagnostic_speed_window_slow() {
         let x = measure(false);
         assert!((0x0E..=0x0F).contains(&x), "slow count ${x:02X}");
+    }
+
+    /// The frame's activity lights, collected at its end from each
+    /// device (crate::leds): drives, hard disks by ID, the modem's panel.
+    #[test]
+    fn the_frame_collects_every_devices_lights() {
+        use crate::leds::Leds;
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        m.collect_leds();
+        assert_eq!(m.leds, Leds(0), "dark, and no modem");
+        m.sys.iwm.access(0xC0E9, None, 0);
+        m.sys.modem = Some(crate::modem::Modem::new(Box::new(crate::modem::Loopback::default())));
+        m.collect_leds();
+        assert!(m.leds.lit(Leds::DISK525[0]) && m.leds.lit(Leds::MODEM | Leds::MR), "{:?}", m.leds);
     }
 }

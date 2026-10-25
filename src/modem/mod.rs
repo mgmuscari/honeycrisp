@@ -369,6 +369,9 @@ pub struct Modem {
     /// Plaintext dropped at an AT+TLS (held, or arriving while securing):
     /// it must never pass for data from the verified server (mailbox #9 R2).
     discarded: usize,
+    /// The front panel's lights lit since the last `take_leds`
+    /// (crate::leds::Leds bits).
+    lit: u32,
 }
 
 /// The nearest standard rate to the SCC's actual one, for CONNECT.
@@ -407,6 +410,7 @@ impl Modem {
             tx_wait: Vec::new(),
             tx_at: 0,
             policy: None,
+            lit: 0,
         }
     }
 
@@ -484,11 +488,41 @@ impl Modem {
     /// Run the modem up to `now` (ticks): take what the guest sent, poll
     /// the transport, drive DCD, and hand the guest at most a character a
     /// character time.
+    /// The front panel's steady lights now ([HAYES] pp.2-7, 2-8): MR
+    /// "illuminated at all times when the Smartmodem is powered up"; TR,
+    /// the terminal's DTR (pin 20, configuration switch 1 up); OH, "when
+    /// the Smartmodem is using the telephone line" (dialling, securing or
+    /// a call up, in either state); CD, a carrier from the distant modem
+    /// (a call up); AA, auto-answer set (S0 not 0). HS is the Smartmodem
+    /// 1200's: a call at its high speed, 1200 bps and up [INF].
+    fn levels(&self) -> u32 {
+        use crate::leds::Leds;
+        let on_line = self.connected || matches!(self.state, State::Dialing { .. } | State::Securing { .. });
+        let mut l = Leds::MODEM | Leds::MR;
+        if self.dtr { l |= Leds::TR; }
+        if on_line { l |= Leds::OH; }
+        if self.connected { l |= Leds::CD; }
+        if self.cfg.s[0] != 0 { l |= Leds::AA; }
+        if self.connected && self.baud >= 1200 { l |= Leds::HS; }
+        l
+    }
+
+    /// The front panel lit at any time since the last call: the steady
+    /// lights, and SD and RD, which "flash" on each byte from and to the
+    /// RS-232C port ([HAYES] p.2-8). crate::leds::Leds bits.
+    pub fn take_leds(&mut self) -> u32 {
+        let now = self.levels();
+        let r = self.lit | now;
+        self.lit = now;
+        r
+    }
+
     pub fn step(&mut self, ch: &mut Channel, now: u64) {
         self.now = now;
         self.baud = standard_baud(ch.char_ticks());
         // What the guest sent came before any DTR change seen now.
         let sent = std::mem::take(&mut ch.tx);
+        if !sent.is_empty() { self.lit |= crate::leds::Leds::SD; }
         for b in sent { self.from_guest(b); }
         // DTR: the on-to-off edge.
         let dtr = ch.dtr();
@@ -536,11 +570,13 @@ impl Modem {
         while now >= self.next_rx && ch.rx.len() < RX_FIFO {
             let Some(b) = self.out.pop_front() else { break };
             ch.rx.push_back(b);
+            self.lit |= crate::leds::Leds::RD;
             self.draining = self.draining.saturating_sub(1);
             // After an idle spell the line starts again from now.
             let base = if self.next_rx + char_ticks < now { now } else { self.next_rx };
             self.next_rx = base + char_ticks;
         }
+        self.lit |= self.levels();
     }
 
     fn guard(&self) -> u64 {
@@ -1513,5 +1549,47 @@ mod tests {
         r.send("ATE0DT127.0.0.1:23\r");
         r.ms(10);
         assert!(r.got.ends_with(&[IAC, DO, 24]));
+    }
+
+    /// The Hayes front panel, each light from its signal ([HAYES] the
+    /// Stack Smartmodem owner's manual, 3rd ed. 1981, pp.2-7, 2-8; HS is
+    /// the Smartmodem 1200's [INF]).
+    #[test]
+    fn the_front_panel_lights_follow_their_signals() {
+        use crate::leds::Leds;
+        let lit = |r: &mut Rig| r.m.take_leds();
+        let mut r = Rig::new(Box::new(Script::default()));
+        let l = lit(&mut r);
+        assert_eq!(l & (Leds::MODEM | Leds::MR), Leds::MODEM | Leds::MR, "MR: powered up");
+        assert_eq!(l & (Leds::TR | Leds::OH | Leds::CD | Leds::AA | Leds::HS | Leds::SD | Leds::RD), 0, "{l:#x}");
+        r.set_dtr(true);
+        r.ms(1);
+        assert!(lit(&mut r) & Leds::TR != 0, "TR: DTR");
+        r.send("AT\r");
+        let l = lit(&mut r);
+        assert!(l & Leds::SD != 0, "SD: bytes from the port");
+        assert!(l & Leds::RD != 0, "RD: the echo and OK to the port");
+        r.ms(20);
+        assert_eq!(lit(&mut r) & (Leds::SD | Leds::RD), 0, "they flash, not stay");
+        r.send("ATS0=2\r");
+        assert!(lit(&mut r) & Leds::AA != 0, "AA: S0 not 0");
+        r.send("ATS0=0\r");
+        lit(&mut r);
+        assert_eq!(lit(&mut r) & Leds::AA, 0);
+        // A dial that doesn't answer: off hook, no carrier.
+        r.send("ATDT example.org:23\r");
+        let l = lit(&mut r);
+        assert!(l & Leds::OH != 0 && l & Leds::CD == 0, "dialling: OH {l:#x}");
+        r.send("x"); // any byte aborts the dial
+        lit(&mut r);
+        assert_eq!(lit(&mut r) & Leds::OH, 0, "on hook again");
+        // A call: off hook, carrier, high speed at 1200 and up.
+        let mut r = Rig::loopback();
+        r.set_dtr(true);
+        r.send("ATDT example.org:23\r");
+        r.ms(50);
+        let l = lit(&mut r);
+        assert!(l & Leds::OH != 0 && l & Leds::CD != 0, "connected: {l:#x}");
+        assert_eq!(l & Leds::HS != 0, r.m.baud >= 1200, "HS at {} bps", r.m.baud);
     }
 }

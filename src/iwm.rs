@@ -175,6 +175,8 @@ pub struct Iwm {
     motor: bool,
     motor_off_at: Option<u64>,
     drive2: bool,
+    /// The drives' lights lit since the last `take_leds` (crate::leds).
+    lit: u8,
     q6: bool,
     q7: bool,
     mode: u8,
@@ -234,6 +236,7 @@ impl Iwm {
     pub fn set_diskreg(&mut self, val: u8) {
         self.sel35 = val & 0x40 != 0;
         self.head = val & 0x80 != 0;
+        self.lit |= self.enabled();
         self.record(DiskEvent::Diskreg(val));
     }
 
@@ -295,6 +298,22 @@ impl Iwm {
 
     pub fn motor_on(&self) -> bool {
         self.motor
+    }
+
+    /// The drive whose enable line is low now, as a light (crate::leds):
+    /// the IWM's motor-on goes to the selected drive of the selected pair.
+    fn enabled(&self) -> u8 {
+        if !self.motor { return 0; }
+        1 << (2 * self.sel35 as u8 + self.drive2 as u8)
+    }
+
+    /// The drives' lights lit at any time since the last call: bits of
+    /// crate::leds::Leds (DISK525, DISK35).
+    pub fn take_leds(&mut self) -> u32 {
+        let now = self.enabled();
+        let r = self.lit | now;
+        self.lit = now;
+        r as u32
     }
 
     /// The mode register's five bits (Q6H Q7H with the enable off): for
@@ -397,8 +416,12 @@ impl Iwm {
                 } else {
                     self.motor = false;
                 }
+                self.lit |= self.enabled();
             }
-            5 => self.drive2 = on,
+            5 => {
+                self.drive2 = on;
+                self.lit |= self.enabled();
+            }
             6 => self.q6 = on,
             _ => {
                 if on && !self.q7 {
@@ -706,5 +729,38 @@ mod tests {
         assert_eq!(b, 0x7F, "same nibble again: not ready");
         let c = w.access(0xC0EC, None, TICKS_PER_NIBBLE * 48);
         assert_eq!(c, 0xD5);
+    }
+
+    /// The drives' lights (blinkenlights): a drive's light follows its
+    /// enable line, which the IWM drives from its motor-on (with the one
+    /// second motor-off delay) to the selected drive: $C0EA/B pick drive
+    /// 1 or 2, $C031 bit 6 the 3.5" or the 5.25" pair. Each frame takes
+    /// whether it was lit at any time since the last.
+    #[test]
+    fn the_lights_follow_the_drive_enable() {
+        use crate::leds::Leds;
+        let mut w = Iwm::default();
+        assert_eq!(w.take_leds(), 0, "dark");
+        w.access(0xC0E9, None, 0); // motor on, drive 1
+        assert_eq!(w.take_leds(), Leds::DISK525[0]);
+        assert_eq!(w.take_leds(), Leds::DISK525[0], "on: lit every frame");
+        w.access(0xC0EB, None, 0); // drive 2
+        assert_eq!(w.take_leds(), Leds::DISK525[0] | Leds::DISK525[1], "both, this frame");
+        assert_eq!(w.take_leds(), Leds::DISK525[1]);
+        w.access(0xC0E8, None, 0); // motor off: the enable holds a second
+        w.advance(MOTOR_OFF_DELAY / 2);
+        assert_eq!(w.take_leds(), Leds::DISK525[1], "the motor-off delay");
+        w.advance(MOTOR_OFF_DELAY);
+        assert_eq!(w.take_leds(), Leds::DISK525[1], "went out this frame");
+        assert_eq!(w.take_leds(), 0, "out");
+        w.set_diskreg(0x40); // the 3.5" pair
+        w.access(0xC0EA, None, 0);
+        w.access(0xC0E9, None, 0);
+        w.access(0xC0E8, None, 0);
+        w.mode = 0x04; // no motor-off delay
+        w.access(0xC0E9, None, 0);
+        w.access(0xC0E8, None, 0);
+        assert_eq!(w.take_leds(), Leds::DISK35[0], "a blink inside one frame still shows");
+        assert_eq!(w.take_leds(), 0);
     }
 }

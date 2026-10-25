@@ -103,6 +103,11 @@ pub trait ScsiTarget {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
     }
+    /// Its activity light lit at any time since the last call (none by
+    /// default).
+    fn take_led(&mut self) -> bool {
+        false
+    }
 }
 
 /// [SCSI] status byte GOOD.
@@ -178,11 +183,17 @@ pub struct Target<D: Device> {
     cdb: Vec<u8>,
     /// The status a DATA IN reply ends with.
     after_data: u8,
+    /// [QPM] §2.4.6 p.2-8: the faceplate LED "lights at the beginning of
+    /// a command and does not go off until the command is completed or
+    /// aborted": on from the whole CDB to bus free (or RST). `lit`: on at
+    /// any time since the last `take_led`.
+    led: bool,
+    lit: bool,
 }
 
 impl<D: Device> Target<D> {
     pub fn new(id: u8, dev: D) -> Self {
-        Target { id, dev, st: St::Free, cdb: Vec::new(), after_data: GOOD }
+        Target { id, dev, st: St::Free, cdb: Vec::new(), after_data: GOOD, led: false, lit: false }
     }
 
     fn enter(&mut self, phase: Phase, buf: Vec<u8>, want: usize) {
@@ -209,6 +220,8 @@ impl<D: Device> Target<D> {
                     return;
                 }
                 self.cdb = buf;
+                self.led = true;
+                self.lit = true;
                 match self.dev.command(&self.cdb.clone(), now) {
                     Reply::Status(s) => self.status(s),
                     Reply::DataIn(v, s) if v.is_empty() => self.status(s),
@@ -234,7 +247,10 @@ impl<D: Device> Target<D> {
             }
             Phase::Status => self.enter(Phase::MsgIn, vec![COMMAND_COMPLETE], 1),
             // MESSAGE IN done: release BSY, bus free.
-            _ => self.st = St::Free,
+            _ => {
+                self.st = St::Free;
+                self.led = false;
+            }
         }
     }
 }
@@ -246,11 +262,17 @@ impl<D: Device + 'static> ScsiTarget for Target<D> {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
+    fn take_led(&mut self) -> bool {
+        let r = self.lit || self.led;
+        self.lit = self.led;
+        r
+    }
 
     fn react(&mut self, bus: &Lines, now: u64) -> Lines {
         if bus.rst {
             // [SCSI] §5.2.2 hard reset: every device releases the bus.
             if self.st != St::Free { self.st = St::Free; }
+            self.led = false;
             self.dev.reset();
             return Lines::default();
         }

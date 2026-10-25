@@ -169,6 +169,11 @@ impl Ncr5380 {
         Some(self.targets[i].as_mut())
     }
 
+    /// The targets' activity lights lit since the last call, a bit per ID.
+    pub fn take_leds(&mut self) -> u8 {
+        self.targets.iter_mut().fold(0, |m, t| if t.take_led() { m | 1 << t.id() } else { m })
+    }
+
     /// The IDs on the bus, in order.
     pub fn ids(&self) -> Vec<u8> {
         let mut v: Vec<u8> = self.targets.iter().map(|t| t.id()).collect();
