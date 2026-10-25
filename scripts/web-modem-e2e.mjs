@@ -284,10 +284,11 @@ try {
     // The Hayes panel ([HAYES] pp.2-7, 2-8): shown with the modem on; the
     // calls lit TR, SD, RD, OH and CD at some point; MR stays on.
     const seen = await page$(`() => window.honeycrisp.ledsSeen`);
-    check("the modem panel is shown", await page$(`() => !!document.getElementById("modem-panel") && !document.getElementById("modem-panel").classList.contains("hidden")`));
+    const row = await page$(`() => [...document.querySelectorAll("#lamps .lamp")].map((l) => l.dataset.lamp).join(" ")`);
+    check("the lamp row shows the Hayes panel", row.endsWith("HS AA CD OH RD SD TR MR"), row);
     const bits = { MR: 1 << 17, TR: 1 << 18, SD: 1 << 19, RD: 1 << 20, OH: 1 << 21, CD: 1 << 22 };
     for (const [name, bit] of Object.entries(bits)) check(`the panel's ${name} lit during the calls`, (seen & bit) !== 0, `${seen.toString(16)}`);
-    check("MR lit now", await page$(`() => document.querySelector('#modem-panel [data-lamp="MR"] .led').classList.contains("lit")`));
+    check("MR lit now", await page$(`() => document.querySelector('#lamps [data-lamp="MR"] .led').classList.contains("lit")`));
   }
   await act("modem");
   await until("the Modem dialog again", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);

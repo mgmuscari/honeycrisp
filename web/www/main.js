@@ -69,6 +69,7 @@ function slotLabel(slot) {
 }
 
 function refresh() {
+  ledsShown = -1; // what's present may have changed: the lamp row again
   for (const slot of ["rom", "disk0", "disk1", "board"]) {
     const label = slotLabel(slot);
     ui.setText($(`label-${slot}`), label.length > 12 ? label.slice(0, 9) + "..." : label);
@@ -525,6 +526,7 @@ async function powerOff() {
   live = null;
   held.clear();
   ui.setText($("info-fps"), "");
+  showLamps([]);
   refresh();
 }
 
@@ -994,11 +996,11 @@ function itemFill(slot) {
 // ---------- Activity lights (crate::leds) --------------------------------
 
 // The bits, from the core. Each display tick shows the lights lit in any
-// frame it ran; nothing changes in the page while they don't.
+// frame it ran; nothing changes in the page while they don't. The info
+// bar's row is the desktop's (the core's Leds::lamps): a lamp a present
+// drive, the Hayes panel with the modem on; nothing present, nothing.
 const LED = JSON.parse(led_layout());
-for (const [name] of LED.panel) {
-  $("modem-panel").append(ui.el("span", { class: "lamp", "data-lamp": name }, ui.el("span", { class: "led", "aria-hidden": "true" }), ui.t(name)));
-}
+let lampsKey = "";
 
 function showLeds(l) {
   if (l === ledsShown) return;
@@ -1011,9 +1013,22 @@ function showLeds(l) {
   }
   $("icon-hd").classList.toggle("lit", !!((l >> LED.hd_shift) & 0x7F));
   for (const el of document.querySelectorAll("[data-hdled]")) el.classList.toggle("lit", !!((l >> (LED.hd_shift + Number(el.dataset.hdled))) & 1));
-  const panel = $("modem-panel");
-  panel.classList.toggle("hidden", !(l & LED.modem));
-  if (l & LED.modem) for (const [name, bit] of LED.panel) panel.querySelector(`[data-lamp="${name}"] .led`).classList.toggle("lit", !!(l & bit));
+  showLamps(emu ? JSON.parse(emu.lamps(l)) : []);
+}
+
+/** The info bar's lamp row: rebuilt when what's present changes. */
+function showLamps(row) {
+  const bar = $("lamps");
+  const key = row.map((x) => x.label).join(" ");
+  if (key !== lampsKey) {
+    lampsKey = key;
+    bar.replaceChildren(...row.map((x) => ui.el("span", { class: "lamp", "data-lamp": x.label }, ui.el("span", { class: "led", "aria-hidden": "true" }), ui.t(x.label))));
+  }
+  row.forEach((x, i) => {
+    const led = bar.children[i].firstChild;
+    led.classList.toggle("lit", x.lit);
+    led.style.background = x.lit ? x.color : x.dark;
+  });
 }
 
 // ---------- The board editor --------------------------------------------

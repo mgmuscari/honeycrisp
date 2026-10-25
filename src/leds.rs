@@ -101,8 +101,8 @@ impl Leds {
 }
 
 /// A lamp's face: LAMP_W x LAMP_H screen pixels, then its label.
-pub const LAMP_W: usize = 8;
-pub const LAMP_H: usize = 6;
+pub const LAMP_W: usize = 14;
+pub const LAMP_H: usize = 10;
 const GAP: usize = 10;
 const LABEL_RGB: u32 = 0x9A9A9A;
 
@@ -122,7 +122,7 @@ pub fn draw(buf: &mut [u32], stride: usize, right: usize, top: usize, lamps: &[L
     let mut x = right.saturating_sub(width);
     for l in lamps {
         let face = if l.lit { l.color } else { dark(l.color) };
-        for y in top + 5..top + 5 + LAMP_H {
+        for y in top + 3..top + 3 + LAMP_H {
             buf[y * stride + x..y * stride + x + LAMP_W].fill(face);
         }
         x += LAMP_W + 3;

@@ -583,6 +583,19 @@ impl Emulator {
         if queued >= 0 { Pacer::by_audio(queued as usize) } else { self.pacer.by_clock(elapsed_ms) }
     }
 
+    /// The info bar's lamp row for lights `bits`: what's present on the
+    /// machine (crate::leds::Leds::lamps, the desktop's row), as JSON:
+    /// [{label, lit, color, dark}], colours as #rrggbb. Nothing present:
+    /// [].
+    pub fn lamps(&mut self, bits: u32) -> String {
+        let present = self.m.present();
+        let hex = |c: u32| format!("#{c:06x}");
+        let v: Vec<serde_json::Value> = honeycrisp::leds::Leds(bits).lamps(present).into_iter().map(|l| serde_json::json!({
+            "label": l.label, "lit": l.lit, "color": hex(l.color), "dark": hex(honeycrisp::leds::dark(l.color)),
+        })).collect();
+        serde_json::Value::Array(v).to_string()
+    }
+
     /// The activity lights lit in any frame since the last call (the
     /// layout: `led_layout`), then cleared.
     pub fn leds(&mut self) -> u32 {
@@ -979,6 +992,25 @@ mod tests {
         let lay: serde_json::Value = serde_json::from_str(&led_layout()).unwrap();
         assert_eq!(lay["hd_shift"], 8);
         assert_eq!(lay["panel"][0], serde_json::json!(["HS", Leds::HS]));
+    }
+
+    /// The info bar's lamp row, from the core's (as the desktop's): one a
+    /// present drive, the Hayes panel with the modem on; none, nothing.
+    #[test]
+    fn the_lamp_row_is_what_is_present() {
+        use honeycrisp::leds::Leds;
+        let mut e = palimpsest();
+        assert_eq!(e.lamps(0), "[]", "nothing present: nothing");
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        e.attach_hd(0, honeycrisp::prodos::build(&[], "WEB", 280).unwrap()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&e.lamps(1 << Leds::HD_SHIFT)).unwrap();
+        assert_eq!(row, serde_json::json!([{ "label": "HD0", "lit": true, "color": "#40ff40", "dark": "#0a2a0a" }]));
+        e.set_modem(true);
+        let row: serde_json::Value = serde_json::from_str(&e.lamps(Leds::MODEM | Leds::MR)).unwrap();
+        let labels: Vec<&str> = row.as_array().unwrap().iter().map(|l| l["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["HD0", "HS", "AA", "CD", "OH", "RD", "SD", "TR", "MR"]);
+        assert_eq!(row[8]["lit"], true);
+        assert_eq!(row[8]["color"], "#ff3020");
     }
 
     #[test]
