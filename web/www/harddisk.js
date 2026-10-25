@@ -57,3 +57,7 @@ export function storingNote(name, bytes) {
 export function failedNote(name, bytes, err) {
   return `Couldn't remember ${name} (${mb(bytes)} MB) in this browser: ${err?.message ?? err}. It's still attached; save a copy to keep it.`;
 }
+
+/** A disk's form in words, as the window and notes say it. */
+export const WORDS = { hda: "partitioned disk", raw: "raw disk (no partition map)", hdv: "ProDOS volume", "2mg": "2IMG volume" };
+export const words = (format) => WORDS[format] ?? "disk";

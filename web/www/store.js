@@ -42,6 +42,9 @@ async function tx(mode, fn) {
     const t = d.transaction("files", mode), req = fn(t.objectStore("files"));
     t.oncomplete = () => resolve(req?.result);
     t.onerror = () => reject(t.error);
+    // A quota failure at commit aborts the transaction after the put itself
+    // succeeded: an abort, no error (scsi mailbox #41, the verifier's).
+    t.onabort = () => reject(t.error ?? new DOMException("the browser abandoned the save", "AbortError"));
   });
 }
 

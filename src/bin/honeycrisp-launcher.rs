@@ -475,12 +475,8 @@ fn default_scsi_slot() -> usize {
 fn describe_hd(path: &str) -> String {
     let Ok(d) = std::fs::read(path) else { return "missing".into() };
     let mb = d.len() as f64 / 1_048_576.0;
-    match honeycrisp::scsi::apm::open(d) {
-        Ok((_, img)) => match img.kind {
-            honeycrisp::scsi::apm::Kind::Hda => format!("{mb:.1} MB disk"),
-            honeycrisp::scsi::apm::Kind::Volume => format!("{mb:.1} MB ProDOS volume"),
-            honeycrisp::scsi::apm::Kind::TwoImg => format!("{mb:.1} MB 2IMG volume"),
-        },
+    match honeycrisp::scsi::apm::format_of(&d) {
+        Ok(f) => format!("{mb:.1} MB {}", honeycrisp::scsi::apm::format_words(f)),
         Err(e) => e,
     }
 }
@@ -2054,7 +2050,10 @@ mod tests {
             assert!(honeycrisp::prodos::check(vol).ok());
             assert_eq!(honeycrisp::prodos::Volume::new(vol).name(), name);
         }
-        assert!(describe_hd(&p.to_string_lossy()).contains("disk"));
+        assert!(describe_hd(&p.to_string_lossy()).contains("partitioned disk"));
+        let raw = dir.join("raw.img");
+        std::fs::write(&raw, vec![0u8; 4096 * 512]).unwrap();
+        assert!(describe_hd(&raw.to_string_lossy()).contains("raw disk (no partition map)"));
         assert_eq!(hd_volume_names(Path::new("/x/a.very.long.name.hda"), 2), ["A.VERY.LONG.NA1", "A.VERY.LONG.NA2"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

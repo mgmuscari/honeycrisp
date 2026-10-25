@@ -197,18 +197,23 @@ console.log(`     ${await shot("hd-new-blank")}`);
 check("Create", await clickText("button.btn", "Create"));
 await sleep(3000);
 check("attached at ID 1", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0,1]", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)));
+const listed = await page$(`() => [...document.querySelectorAll("#item-body .t")].map((t) => t.dataset.text).join(" | ")`);
+check("the open Hard Disks window lists it too (verifier #41)", /ID 1: WORK\.hda/.test(listed), listed);
 const blank = await stored("hd1");
 check("remembered as hd1: an .hda of 82,020 blocks", blank?.format === "hda" && blank?.size === 82020 * 512, JSON.stringify(blank));
 
-// A quota failure is said, with the size: IndexedDB's put throws what a
-// full browser throws (QuotaExceededError) for "hd2", and another blank
-// (40 MB) is attached at ID 2. (Chrome's Storage.overrideQuotaForOrigin
-// didn't take in headless: the estimate still said 10 GB.)
+// A quota failure is said, with the size. A full browser's put succeeds
+// and then the transaction aborts at commit (QuotaExceededError on the
+// transaction, an abort event and no error event: the verifier's #41), so
+// that is what's simulated for "hd2": the put goes through, then the
+// transaction is aborted. (Chrome's Storage.overrideQuotaForOrigin didn't
+// take in headless: the estimate still said 10 GB.)
 await page$(`() => {
   const put = IDBObjectStore.prototype.put;
   IDBObjectStore.prototype.put = function (v, k) {
-    if (k === "hd2") throw new DOMException("the browser's storage quota is full", "QuotaExceededError");
-    return put.call(this, v, k);
+    const r = put.call(this, v, k);
+    if (k === "hd2") { const t = this.transaction; r.addEventListener("success", () => t.abort()); }
+    return r;
   };
   return true;
 }`);
@@ -219,7 +224,7 @@ await clickText("button.btn", "Create");
 let said = "";
 const t1 = Date.now();
 while (Date.now() - t1 < 15_000 && !/Couldn't remember/.test(said)) { said = await noteText(); await sleep(200); }
-check("the failure is said, with the size", /Couldn't remember BIG\.hda \(40\.0 MB\).*quota/.test(said), said);
+check("the failure is said, with the size", /Couldn't remember BIG\.hda \(40\.0 MB\)/.test(said), said);
 check("nothing half-stored", (await stored("hd2")) === null);
 check("and the disk is still attached", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0,1,2]");
 console.log(`     ${await shot("hd-quota")}`);

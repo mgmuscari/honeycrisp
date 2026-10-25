@@ -114,11 +114,12 @@ pub fn blank_hd(blocks: u32, names: &str, unix_secs: f64) -> Result<Vec<u8>, Str
     honeycrisp::scsi::apm::blank(blocks, &names, honeycrisp::prodos::prodos_stamp(unix_secs as i64))
 }
 
-/// What a hard-disk file is ("hda", "hdv" or "2mg"), or why it can't be one.
+/// What a hard-disk file is: "hda" (partitioned), "raw" (no partition
+/// map, no ProDOS volume: attached as it is), "hdv" or "2mg"; or why it
+/// can't be one.
 #[wasm_bindgen]
 pub fn hd_format(bytes: Vec<u8>) -> Result<String, String> {
-    use honeycrisp::scsi::apm::{open, Kind};
-    Ok(match open(bytes)?.1.kind { Kind::Hda => "hda", Kind::Volume => "hdv", Kind::TwoImg => "2mg" }.into())
+    honeycrisp::scsi::apm::format_of(&bytes).map(str::to_string)
 }
 
 /// One machine and its monitor. Errors reach JS as thrown strings.
@@ -853,6 +854,7 @@ mod tests {
         e.detach_hd(0).unwrap();
         assert!(e.hd_image(0).is_none());
         assert_eq!(hd_format(vol).unwrap(), "hdv");
+        assert_eq!(hd_format(vec![0; 2048 * 512]).unwrap(), "raw");
     }
 
     #[test]

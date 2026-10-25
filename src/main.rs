@@ -391,14 +391,16 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         let path = args.scsi_rom.clone().unwrap_or_else(|| "roms/341-0437-A.bin".into());
         let rom = std::fs::read(&path).map_err(|e| format!("the SCSI card's ROM {path}: {e} (--scsi-rom FILE names it)"))?;
         let mut disks = Vec::new();
+        let mut said = Vec::new();
         for (id, p) in &args.hd {
-            disks.push((*id, std::fs::read(p).map_err(|e| format!("{p}: {e}"))?));
+            let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+            let words = honeycrisp::scsi::apm::format_of(&bytes).map(honeycrisp::scsi::apm::format_words).unwrap_or("disk");
+            said.push(format!("hard disk {id}: {p} ({words})"));
+            disks.push((*id, bytes));
         }
         m.fit_scsi(args.scsi_slot, rom, disks)?;
         if let Some(c) = m.scsi_mut() { c.set_drive_sound(args.drive_sound); }
-        for (id, p) in &args.hd {
-            eprintln!("hard disk {id}: {p}");
-        }
+        for line in said { eprintln!("{line}"); }
     }
     Ok(m)
 }

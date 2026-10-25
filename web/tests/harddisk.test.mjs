@@ -36,3 +36,8 @@ test("a big disk is announced, and a failure to keep it is said, with its size",
   assert.match(n, /80\.0 MB/);
   assert.match(n, /QuotaExceededError/);
 });
+
+test("a raw disk is said to be one", () => {
+  assert.equal(hd.words("raw"), "raw disk (no partition map)");
+  assert.equal(hd.words("hdv"), "ProDOS volume");
+});

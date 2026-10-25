@@ -75,6 +75,31 @@ fn cstr(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..n]).into_owned()
 }
 
+/// What a hard-disk file is, in a word the front ends show: "hda" (a
+/// partitioned disk), "raw" (no partition map and no ProDOS volume: a
+/// blank disk, attached as it is), "hdv" (a ProDOS volume, wrapped) or
+/// "2mg". Verifier #26/#41: a raw attach is said, not silent.
+pub fn format_of(file: &[u8]) -> Result<&'static str, String> {
+    if crate::machine::two_img_data(file)?.is_some() { return Ok("2mg"); }
+    if is_partitioned(file) { return Ok("hda"); }
+    if is_prodos_volume(file) { return Ok("hdv"); }
+    if file.is_empty() || file.len() % BLOCK != 0 {
+        return Err(format!("a hard disk image is whole 512-byte blocks, not {} bytes", file.len()));
+    }
+    Ok("raw")
+}
+
+/// The words for a format: "raw disk (no partition map)" and the like.
+pub fn format_words(f: &str) -> &'static str {
+    match f {
+        "hda" => "partitioned disk",
+        "raw" => "raw disk (no partition map)",
+        "hdv" => "ProDOS volume",
+        "2mg" => "2IMG volume",
+        _ => "disk",
+    }
+}
+
 /// Does `img` start with a DDM and a PDM?
 pub fn is_partitioned(img: &[u8]) -> bool {
     img.len() >= 2 * BLOCK && &img[0..2] == b"ER" && &img[BLOCK..BLOCK + 2] == b"PM"
@@ -378,6 +403,15 @@ mod tests {
         assert_eq!(saved.len(), raw.len());
         assert_eq!(&saved[100 * BLOCK..101 * BLOCK], &[7; BLOCK][..]);
         assert_eq!(&saved[..100 * BLOCK], &raw[..100 * BLOCK], "nothing else rewritten");
+    }
+
+    #[test]
+    fn apm_a_raw_disk_is_named_as_such() {
+        assert_eq!(format_of(&vec![0; 2048 * BLOCK]).unwrap(), "raw");
+        assert_eq!(format_words("raw"), "raw disk (no partition map)");
+        assert_eq!(format_of(&volume(280)).unwrap(), "hdv");
+        assert_eq!(format_of(&blank(4096, &["A"], [0; 4]).unwrap()).unwrap(), "hda");
+        assert!(format_of(&[0; 100]).is_err());
     }
 
     #[test]

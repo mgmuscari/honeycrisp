@@ -70,6 +70,7 @@ function refresh() {
     $(`icon-${slot}`).classList.toggle("empty", !files[slot] && slot !== "rom");
   }
   const hds = hd.attached(files).length;
+  if (itemSlot === "hd" && !$("win-item").classList.contains("hidden")) itemFill("hd");
   ui.setText($("label-hd"), hds ? `${hds} Hard Disk${hds > 1 ? "s" : ""}` : "Hard Disks");
   $("icon-hd").classList.toggle("empty", !hds);
   ui.setText($("label-monitor"), S.monitor === "rgb" ? "RGB" : S.monitor.replace(/^./, (c) => c.toUpperCase()));
@@ -216,9 +217,11 @@ async function attachHd(file, id = hd.freeId(files)) {
   try { format = hd_format(bytes); } catch (e) { await ui.alertBox(`Can't use ${file.name}`, String(e)); return; }
   if (emu) {
     try { emu.attach_hd(id, bytes); } catch (e) { await ui.alertBox(`Can't attach ${file.name}`, String(e)); return; }
-    note(`${file.name} is at SCSI ID ${id}; the boot scan sees it at the next restart.`);
+    note(`${file.name} (${hd.words(format)}) is at SCSI ID ${id}; the boot scan sees it at the next restart.`);
   } else if (!files.scsirom) {
     note("Choose the SCSI card's ROM (File > Choose SCSI ROM...) before power on.");
+  } else if (format === "raw") {
+    note(`${file.name} goes on as a raw disk (no partition map).`);
   }
   files[hd.slotFor(id)] = { name: file.name, format, bytes };
   await rememberHd(hd.slotFor(id));
@@ -879,8 +882,22 @@ async function forget() {
 
 // ---------- Item windows (double-click an icon) -------------------------
 
+/** Which item the item window shows ("rom", "disk0", "hd", ...). */
+let itemSlot = null;
+
 function itemWindow(slot) {
-  const win = $("win-item"), body = $("item-body");
+  itemSlot = slot;
+  itemFill(slot);
+  const win = $("win-item");
+  ui.openWindow(win, { x: innerWidth, y: 60 });
+  // Beside the icons, and on screen however wide its contents made it.
+  win.style.left = `${Math.max(8, Math.min(win.offsetLeft, innerWidth - win.offsetWidth - 150))}px`;
+}
+
+/** The item window's contents for `slot` (kept current by refresh while
+ * it shows the hard disks: verifier #41). */
+function itemFill(slot) {
+  const body = $("item-body");
   const f = files[slot];
   const rows = [];
   const act = (label, fn, cls) => ui.button(label, async () => { await fn(); itemWindow(slot); }, cls);
@@ -899,7 +916,7 @@ function itemWindow(slot) {
     if (!ids.length) rows.push(ui.el("p", {}, ui.t("None: drop a hard disk image here (.hda, .hdv, .po, .2mg),")), ui.el("p", {}, ui.t("or make a blank one.")));
     for (const id of ids) {
       const g = files[hd.slotFor(id)];
-      rows.push(ui.el("p", {}, ui.t(`ID ${id}: ${g.name}, ${(g.bytes.length / 1_048_576).toFixed(1)} MB`)),
+      rows.push(ui.el("p", {}, ui.t(`ID ${id}: ${g.name}, ${(g.bytes.length / 1_048_576).toFixed(1)} MB ${hd.words(g.format)}`)),
         ui.el("div", { class: "buttons" }, act("Remove", () => removeHd(id)), act("Save a Copy", () => saveHd(id))));
     }
     rows.push(ui.el("p", {}, ui.t("Apple II SCSI Card, slot 7. Its ROM:")),
@@ -922,9 +939,6 @@ function itemWindow(slot) {
       act(f ? "Other Disk..." : "Choose Disk...", async () => load(slot, await pick(".po,.2mg,.2img,.dsk,.do,.hdv,*")), "default")));
   }
   body.replaceChildren(...rows);
-  ui.openWindow(win, { x: innerWidth, y: 60 });
-  // Beside the icons, and on screen however wide its contents made it.
-  win.style.left = `${Math.max(8, Math.min(win.offsetLeft, innerWidth - win.offsetWidth - 150))}px`;
 }
 
 // ---------- The board editor --------------------------------------------
