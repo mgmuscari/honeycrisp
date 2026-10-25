@@ -140,6 +140,12 @@ const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: t
 const cdp = (method, params) => send(method, params, sessionId);
 await cdp("Page.enable");
 await cdp("Runtime.enable");
+// Every text the info bar's note slot (#info-fps) shows, from page load on.
+await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `window.__infoSeen = [];
+  addEventListener("DOMContentLoaded", () => {
+    const el = document.getElementById("info-fps");
+    if (el) new MutationObserver(() => window.__infoSeen.push(el.dataset.text ?? "")).observe(el, { attributes: true, attributeFilter: ["data-text"] });
+  });` });
 const consoleLines = [];
 listeners.push((m) => { if (m.method === "Runtime.consoleAPICalled") consoleLines.push(m.params.args.map((a) => a.value).join(" ")); });
 
@@ -289,6 +295,14 @@ try {
     const bits = { MR: 1 << 17, TR: 1 << 18, SD: 1 << 19, RD: 1 << 20, OH: 1 << 21, CD: 1 << 22 };
     for (const [name, bit] of Object.entries(bits)) check(`the panel's ${name} lit during the calls`, (seen & bit) !== 0, `${seen.toString(16)}`);
     check("MR lit now", await page$(`() => document.querySelector('#lamps [data-lamp="MR"] .led').classList.contains("lit")`));
+    // Maddy, 2026-10-25: the modem's lines go to the Modem Log window, never
+    // across the info bar.
+    check("the info bar never showed a modem line", !(await page$(`() => window.__infoSeen.some((t) => /127\\.0\\.0\\.1|CONNECT|NO CARRIER|dial/i.test(t))`)),
+      JSON.stringify(await page$(`() => window.__infoSeen.slice(-6)`)));
+    await act("modem-log");
+    const logged = await page$(`() => [...document.querySelectorAll("#modem-log .t")].map((t) => t.dataset.text)`);
+    check("Modem Log opens from the menu", await page$(`() => !document.getElementById("win-modemlog").classList.contains("hidden")`));
+    check("the Modem Log holds the calls' lines", logged.some((l) => l.includes(String(echo.address().port))), JSON.stringify(logged.slice(-6)));
   }
   await act("modem");
   await until("the Modem dialog again", `() => document.querySelector("#dialog h2 .t")?.dataset.text === "Modem"`);
