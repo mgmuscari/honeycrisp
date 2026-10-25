@@ -653,6 +653,7 @@ fn no_queued_key_is_taken_after_kill() {
     r.exec("", 100).unwrap(); // (the prompt looks for the card as it starts)
     let line = b"print(6*7)\r";
     for k in 0..1500u32 {
+        r.m.sys.remove_card(4);
         r.m.sys.insert_card(4, card()).unwrap();
         let tail = r.m.sys.read(KEYQ_TAIL as u32) as u16;
         for (i, &c) in line.iter().enumerate() {
