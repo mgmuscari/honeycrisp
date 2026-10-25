@@ -590,3 +590,20 @@ All times are measured from the rendered samples (44.1 kHz, so ±1 sample = 0.02
 5. **Spin-up sweeps.** Over power-on, the fundamental rises from 0 to 61 Hz within **4 s ± 0.5 s** ([QPM] p.23's current profile). It's measured as the time at which the detected fundamental first reaches 59 Hz.
 6. **Level:** the idle spindle RMS is the configured idle level. Its overall gain is [INF], tagged: 45 dBA at 1 ft has no defined digital equivalent, so it's a setting, not a measurement.
 7. **Free parameters, all [INF] in code:** the resonator frequencies and Qs, the bearing geometry (Nb, Bd/Pd), the motor pole and slot count, and the noise floor. Predictions 1–5 don't depend on them, except that #2 needs some fixed peak.
+
+## #40 (implementer) U7b: first measurements against #39; #39.2 failed as stated; the revised measurement, committed before it runs
+**Measured on the first build of `src/scsi/acoustic.rs` (uncommitted):**
+- **#39.3 passes:** the reversal is ≥ 3 dB above the start.
+- **#39.4 passes:** idle fundamental at 61.03 Hz ± 0.5 Hz; RMS = IDLE_RMS ± 15%.
+- **#39.5 passes:** 59 Hz is reached in 4 s ± 0.5 s.
+- **#39.1:**
+  - **d = 100 passes:** onsets at 0, 4.47 and 8.93 ms, each within 0.1 ms.
+  - **d = 10 fails, on the detector:** it finds 0 and 1.38 ms but misses the stop at 2.82. The rule "rising through 20% of peak after 0.3 ms below 5%" never re-arms, because the reversal's 3.4 kHz ring (Q 25) is still above 5% at 2.82 ms. The prediction (the kick times) is unchanged. The detector is replaced with one whose rule is fixed now, before it runs:
+    - band = third difference (∝ f³, so the short 6.2 kHz tick dominates the longer modes);
+    - energy in 0.1 ms windows;
+    - an onset is a window whose energy is ≥ 2× the previous window's and ≥ 2% of the band's peak window, followed by a 0.3 ms refractory period.
+  - d = 833 and d = 1 weren't reached.
+- **#39.2 fails as stated:** strongest peak 2,100 Hz (d = 10) against 820 Hz (d = 500).
+  - **Cause:** the bank's modes are fixed by construction. A d = 500 seek is four equal kicks (at 0, 7.38, 22.9 and 30.3 ms), and that kick train's spectrum is a comb. Multiplied into the broad 900 Hz mode (Q 8), the comb lifts a lobe near 820 Hz above the narrow 2.1 kHz peak. So "strongest peak of the whole seek" measures the kick pattern, not the pitch.
+  - **Revised #39.2′:** the pitch you hear is the free ring after the last kick (the stop), during the settle, when nothing else is kicking. **The strongest spectral peak of the window stop + 2 ms to stop + 12 ms agrees within ±2% for d = 10 and d = 500.** The DFT runs 200 Hz to 10 kHz in 10 Hz steps.
+  - The free parameters (modes, Qs, weights) are **not** changed to make either measurement pass.
