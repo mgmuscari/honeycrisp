@@ -23,6 +23,7 @@
 //! host's output after the IIgs's own audio stage, not through it.
 
 use super::mech::{accel_time, Event, Seek};
+use crate::fmath;
 use crate::sound::OUT_RATE;
 use crate::timing::TICKS_PER_SECOND;
 
@@ -86,9 +87,9 @@ impl Default for Acoustic {
 impl Acoustic {
     pub fn new() -> Acoustic {
         let modes = MODES.iter().map(|&(f, q, w)| {
-            let r = (-std::f64::consts::PI * f / (q * FS)).exp();
+            let r = fmath::exp64(-std::f64::consts::PI * f / (q * FS));
             let th = std::f64::consts::TAU * f / FS;
-            Mode { a1: 2.0 * r * th.cos(), a2: -r * r, w, y1: 0.0, y2: 0.0 }
+            Mode { a1: 2.0 * r * fmath::cos64(th), a2: -r * r, w, y1: 0.0, y2: 0.0 }
         }).collect();
         // RMS of the sines plus the noise's: sqrt(sum a^2/2 + n^2/3).
         let p: f64 = SPINDLE.iter().map(|(_, a)| a * a / 2.0).sum::<f64>() + AIR * AIR / 3.0;
@@ -144,7 +145,7 @@ impl Acoustic {
                 let scale = fr / SPINDLE_HZ;
                 for (n, &(mult, a)) in SPINDLE.iter().enumerate() {
                     self.phases[n] = (self.phases[n] + std::f64::consts::TAU * mult * fr / FS) % std::f64::consts::TAU;
-                    v += self.a1 * a * scale * self.phases[n].sin();
+                    v += self.a1 * a * scale * fmath::sin64(self.phases[n]);
                 }
                 // Air: white noise through a one-pole low-pass, at speed.
                 self.noise.0 = self.noise.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

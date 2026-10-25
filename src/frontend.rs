@@ -143,13 +143,18 @@ impl CursorLatch {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    let name = path.file_name().ok_or_else(|| format!("{}: not a file", path.display()))?;
-    let tmp = path.with_file_name(format!(".{}.saving-{}", name.to_string_lossy(), std::process::id()));
+    // Through a symlink, the real file is the one saved (verifier #50: a
+    // rename over the link would fork the image), with its permissions.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = real.file_name().ok_or_else(|| format!("{}: not a file", path.display()))?;
+    let tmp = real.with_file_name(format!(".{}.saving-{}", name.to_string_lossy(), std::process::id()));
+    let keep = std::fs::metadata(&real).ok().map(|m| m.permissions());
     let r = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        if let Some(p) = keep { std::fs::set_permissions(&tmp, p)?; }
+        std::fs::rename(&tmp, &real)
     })();
     if r.is_err() { let _ = std::fs::remove_file(&tmp); }
     r.map_err(|e| format!("{}: {e}", path.display()))
@@ -176,6 +181,26 @@ mod tests {
         std::fs::set_permissions(&dir, perm).unwrap();
         assert!(r.is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"the new bytes", "untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_symlink_lands_in_the_real_file_with_its_permissions() {
+        // Verifier #50: renaming over the link forked the image.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hc-atomic-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let target = dir.join("real/disk.hdv");
+        std::fs::write(&target, b"ORIGINAL").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("link.hdv");
+        std::os::unix::fs::symlink("real/disk.hdv", &link).unwrap();
+        write_atomic(&link, b"SAVED").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
+        assert_eq!(std::fs::read(&target).unwrap(), b"SAVED", "the user's real image changed");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640, "with its permissions");
+        assert_eq!(std::fs::read_dir(dir.join("real")).unwrap().count(), 1, "no temporary left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
