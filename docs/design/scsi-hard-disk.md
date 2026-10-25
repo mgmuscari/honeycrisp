@@ -237,10 +237,16 @@ unit numbering follows ProDOS's: a slot gives two units per ProDOS's call
    - the 1986 SCSI Hard Disk Tester passes a blank disk;
    - SCSI Card Utilities 2.0 are the High-Speed card's and refuse this
      one (pinned).
-6. **U6, rate, derived and then measured:**
-   - first, the expected KB/s comes from the ROM's PDMA loop cycle count
-     and the slot-cycle timing, written down in advance;
-   - then a 1 MB read under GS/OS is timed and compared (±15%, [INF]).
+6. **U6, rate, derived and then measured** (mailbox #33, #37): on the card
+   ROM's own path, ProDOS 8 block reads through its ProDOS entry (768 KB):
+   - first, the cost of a byte in the ROM's IIgs PDMA loop is derived from
+     its cycle count and the slot-cycle timing (154 ticks; 158 with
+     refresh), committed before measuring;
+   - then the median interval between DACK reads is measured, gated at
+     ±15% [INF]; the whole transfer's rate (≈43 KB/s) and the drive's
+     share (≈6%) are reported, ungated;
+   - GS/OS goes through SCSIHD.Driver, a different loop with no
+     prediction: measured and reported in the review, ungated.
 7. **U7, front ends:**
    - CLI `--hd`, desktop writeback on and off;
    - the launcher round-trips its config;
