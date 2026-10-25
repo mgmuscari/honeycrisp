@@ -10,6 +10,7 @@
 //! Writes OUT_DIR/<name>.wav (16-bit mono at the host rate).
 use honeycrisp::machine::Machine;
 use honeycrisp::scsi::acoustic::Acoustic;
+use honeycrisp::scsi::room::Place;
 use honeycrisp::sound::OUT_RATE;
 use honeycrisp::timing::TICKS_PER_SECOND;
 use std::io::Write;
@@ -71,9 +72,10 @@ fn main() {
     }
 }
 
-/// The places to render: the unprocessed source first.
+/// The places to render, numbered in Place::ALL's order from 1 (0 was
+/// the sound before the texture and the places, rendered at 82a51bc).
 fn places() -> Vec<(String, Acoustic)> {
-    vec![("0-unprocessed".into(), Acoustic::new())]
+    Place::ALL.iter().enumerate().map(|(i, &p)| (format!("{}-{}", i + 1, p.name()), Acoustic::with_place(p))).collect()
 }
 
 /// RMS after a second-order high-pass at 150 Hz (a loudness proxy that

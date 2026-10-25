@@ -174,6 +174,16 @@ impl ScsiCard {
         self.volume
     }
 
+    /// Where the drives are heard from (scsi::room; the 40SC on the desk
+    /// by default).
+    pub fn set_drive_place(&mut self, place: crate::scsi::room::Place) {
+        self.acoustic.set_place(place);
+    }
+
+    pub fn drive_place(&self) -> crate::scsi::room::Place {
+        self.acoustic.place()
+    }
+
     /// Add the drives' sound to `out`, host samples whose first is at
     /// machine tick `t0` (the machine's frame end calls this). The
     /// mechanisms' events are taken either way, so none pile up.
@@ -556,6 +566,22 @@ mod tests {
         let mut c = card();
         c.set_drive_volume(150);
         assert_eq!(c.drive_volume(), 100, "clamped");
+    }
+
+    /// Where the drives are heard from (scsi::room): the 40SC on the
+    /// desk by default; any place keeps the idle drive at its level.
+    #[test]
+    fn scsi_card_drive_place_defaults_to_the_desk_and_can_change() {
+        use crate::scsi::room::Place;
+        let mut c = card();
+        assert_eq!(c.drive_place(), Place::Desk);
+        c.set_drive_place(Place::Bare);
+        assert_eq!(c.drive_place(), Place::Bare);
+        let mut out = vec![0.0f32; 24_000];
+        c.mix_sound(&mut out, 0.0);
+        let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+        let idle = crate::scsi::acoustic::IDLE_RMS;
+        assert!((rms - idle).abs() < 0.15 * idle, "{rms}");
     }
 
     /// A headless run's view of the mechanism (the seek demo's check):

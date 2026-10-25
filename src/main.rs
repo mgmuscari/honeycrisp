@@ -45,6 +45,9 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     heard by default, mixed after the IIgs's own audio)
   --drive-volume N  the hard disks' sound, 0-100% (default 50; 0 is
                     --no-drive-sound)
+  --drive-place P   where the hard disks are heard from: bare (the drive
+                    alone, dry), desk (in the 40SC's case beside you; the
+                    default), room (a small live room), under-desk
   --scsi-slot N     the SCSI card's slot (default 7, the boot scan's first)
   --scsi-rom FILE   the card's ROM, 341-0437-A (default roms/341-0437-A.bin);
                     the card is fitted only when a hard disk is given
@@ -148,6 +151,7 @@ struct Args {
     scsi_slot: usize,
     scsi_rom: Option<String>,
     drive_volume: u8,
+    drive_place: honeycrisp::scsi::room::Place,
     joystick: bool,
     pythia: bool,
     agent: Option<String>,
@@ -225,7 +229,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], hd: Vec::new(), hd_writeback: false, hd_writeback_ids: Vec::new(), scsi_slot: 7, scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME, joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
+    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], hd: Vec::new(), hd_writeback: false, hd_writeback_ids: Vec::new(), scsi_slot: 7, scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME, drive_place: Default::default(), joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -264,6 +268,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             },
             "--scsi-rom" => a.scsi_rom = Some(val()?),
             "--no-drive-sound" => a.drive_volume = 0,
+            "--drive-place" => a.drive_place = val()?.parse().map_err(|e| format!("--drive-place: {e}"))?,
             "--drive-volume" => a.drive_volume = match val()?.parse() {
                 Ok(n @ 0..=100) => n,
                 _ => return Err("--drive-volume: a percentage 0-100".into()),
@@ -405,7 +410,10 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
             disks.push((*id, bytes));
         }
         m.fit_scsi(args.scsi_slot, rom, disks)?;
-        if let Some(c) = m.scsi_mut() { c.set_drive_volume(args.drive_volume); }
+        if let Some(c) = m.scsi_mut() {
+            c.set_drive_volume(args.drive_volume);
+            c.set_drive_place(args.drive_place);
+        }
         for line in said { eprintln!("{line}"); }
     }
     Ok(m)
@@ -1469,6 +1477,22 @@ mod tests {
         let mut m = build_machine(&p(&["--hd", f.to_str().unwrap(), "--drive-volume", "30"]).unwrap()).unwrap();
         let _ = std::fs::remove_file(&f);
         assert_eq!(m.scsi_mut().unwrap().drive_volume(), 30, "reaches the card");
+    }
+
+    #[test]
+    fn the_drive_place_is_named_and_reaches_the_card() {
+        use honeycrisp::scsi::room::Place;
+        let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
+        assert_eq!(p(&[]).unwrap().drive_place, Place::Desk);
+        assert_eq!(p(&["--drive-place", "under-desk"]).unwrap().drive_place, Place::UnderDesk);
+        let e = p(&["--drive-place", "attic"]).err().unwrap();
+        assert!(e.contains("bare, desk, room, under-desk"), "{e}");
+        if !std::path::Path::new("roms/341-0437-A.bin").exists() { return; }
+        let f = std::env::temp_dir().join(format!("hc-drive-place-{}.hdv", std::process::id()));
+        std::fs::write(&f, honeycrisp::prodos::build(&[], "VOL", 1600).unwrap()).unwrap();
+        let mut m = build_machine(&p(&["--hd", f.to_str().unwrap(), "--drive-place", "room"]).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(m.scsi_mut().unwrap().drive_place(), Place::Room, "reaches the card");
     }
 
     #[test]
