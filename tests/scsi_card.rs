@@ -346,31 +346,68 @@ fn write_png(path: &str, m: &Machine) {
 /// 80 MB hard disk at ID 0: the Finder after `extra` more frames.
 fn finder_from_floppy(hd: Option<Vec<u8>>, extra: u32) -> Option<Machine> {
     let sys = system_with_scsi_drivers()?;
+    let m = boot_floppy(sys, hd, extra)?;
+    assert!(finder_is_up(&m), "no Finder:\n{}", text_screen(&m));
+    Some(m)
+}
+
+/// `sys` from the 3.5" drive (startup slot 5), `hd` on the card: up to
+/// the Finder (or 12,000 frames), then `extra` more.
+fn boot_floppy(sys: Vec<u8>, hd: Option<Vec<u8>>, extra: u32) -> Option<Machine> {
     let mut m = machine("roms/rom01.bin", hd.into_iter().collect())?;
     startup_slot_5(&mut m);
     m.insert_disk(0, &sys, "System.Disk.po").unwrap();
     m.reset();
-    let f = reach_finder(&mut m, 12000);
-    assert!(f.is_some(), "no Finder:\n{}", text_screen(&m));
+    reach_finder(&mut m, 12000);
     for _ in 0..extra { m.run_frame(); }
     Some(m)
 }
 
+/// The rows of the desktop's right quarter (the volume icons' column)
+/// where `with` differs from `without`, grouped (gaps under 4 rows
+/// joined): (first row, rows).
+fn icon_groups(with: &Machine, without: &Machine) -> Vec<(usize, usize)> {
+    use honeycrisp::video::{FB_H, FB_W};
+    let rows: Vec<usize> = (0..FB_H).filter(|&y| (FB_W * 3 / 4..FB_W).any(|x| with.sys.fb[y * FB_W + x] != without.sys.fb[y * FB_W + x])).collect();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for y in rows {
+        match groups.last_mut() {
+            Some((s, n)) if y < *s + *n + 4 => *n = y - *s + 1,
+            _ => groups.push((y, 1)),
+        }
+    }
+    groups
+}
+
+/// Three volume icons, each an icon over its label (10-40 rows): what
+/// HD1-HD3 add to the Finder's column. A dialog is one tall block; a
+/// GS/OS that mounted nothing adds nothing.
+fn three_volume_icons(g: &[(usize, usize)]) -> bool {
+    g.len() == 3 && g.iter().all(|&(_, h)| (10..=40).contains(&h))
+}
+
 /// Verification 4: GS/OS from a floppy mounts the hard disk's partitions:
-/// the Finder draws three more volume icons on the desktop's right than
-/// it does with no disk on the card. Screenshot: target/scsi_finder.png.
+/// the Finder's volume column gains exactly three icon-sized groups (HD1,
+/// HD2, HD3) over a run with no disk on the card (lead: a dialog or an
+/// unmounted disk must fail this). Screenshot: target/scsi_finder.png.
 #[test]
 fn gsos_from_floppy_shows_the_hard_disks_partitions_in_the_finder() {
     let hd = honeycrisp::scsi::apm::blank(80 * 2048, &["HD1", "HD2", "HD3"], [0; 4]).unwrap();
-    let Some(with) = finder_from_floppy(Some(hd), 600) else { return };
+    let Some(with) = finder_from_floppy(Some(hd.clone()), 600) else { return };
     let Some(without) = finder_from_floppy(None, 600) else { return };
     write_png("target/scsi_finder.png", &with);
     write_png("target/scsi_finder_no_hd.png", &without);
-    use honeycrisp::video::{FB_H, FB_W};
-    // Rows of the desktop's right quarter that differ.
-    let rows: Vec<usize> = (0..FB_H).filter(|&y| (FB_W * 3 / 4..FB_W).any(|x| with.sys.fb[y * FB_W + x] != without.sys.fb[y * FB_W + x])).collect();
-    assert!(!rows.is_empty(), "the Finder's desktop is the same with and without the hard disk");
-    eprintln!("{} rows differ, {}..{}", rows.len(), rows[0], rows[rows.len() - 1]);
+    let g = icon_groups(&with, &without);
+    eprintln!("icon groups: {g:?}");
+    assert!(three_volume_icons(&g), "three volume icons: {g:?}");
+    // The negative control: stock System.Disk, no SCSI drivers. GS/OS
+    // stops at "SCSI device requires a driver"; the check must say no.
+    let stock = read(&[SYSTEM]).unwrap().remove(0);
+    let bare = boot_floppy(stock.clone(), Some(hd), 600).unwrap();
+    let plain = boot_floppy(stock, None, 600).unwrap();
+    write_png("target/scsi_finder_no_drivers.png", &bare);
+    let g = icon_groups(&bare, &plain);
+    assert!(!three_volume_icons(&g), "without the drivers the check must fail: {g:?}");
 }
 
 fn text80(m: &Machine) -> String {

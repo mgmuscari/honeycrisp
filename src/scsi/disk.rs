@@ -233,17 +233,24 @@ impl Disk {
     }
 
     fn inquiry(&mut self, lun: u8, alloc: u8) -> Reply {
-        // [SCSI] §8.1.2 / CCS: device type 0 (direct access), not removable,
-        // ANSI version 1, response format 1 (CCS), 31 more bytes: vendor
-        // (8), product (16), revision (4). A LUN with no device reads $7F.
-        let mut v = vec![0u8; 36];
+        // The ProDrive 40S's own (lead, U5b): [QPM] pp. 5-39, 5-40 (Table
+        // 5-22 and "ProDrive drive identification information"). Device type
+        // 0 ($7F for a LUN with no device), not removable, ANSI version 1,
+        // response format 1 (CCS); vendor "QUANTUM"; product "P40S
+        // 940-40-94XX", the manual's own default for bytes 16-31 ("XX" is
+        // each drive's, not printed); the serial its default "DRV SER NUM ".
+        // [INF] the microcode revision and date (bytes 32-43) aren't
+        // printed: spaces. Data runs to byte 119; the additional length is
+        // the rest, 115.
+        let mut v = vec![0u8; 120];
         v[0] = if lun == 0 { 0x00 } else { 0x7F };
         v[2] = 1;
         v[3] = 1;
-        v[4] = 31;
-        v[8..16].copy_from_slice(b"HONEYCRS");
-        v[16..32].copy_from_slice(b"HARD DISK       ");
-        v[32..36].copy_from_slice(b"1.0 ");
+        v[4] = 115;
+        v[8..16].copy_from_slice(b"QUANTUM ");
+        v[16..32].copy_from_slice(b"P40S 940-40-94XX");
+        v[32..44].copy_from_slice(b"            ");
+        v[44..56].copy_from_slice(b"DRV SER NUM ");
         v.truncate(alloc as usize);
         let s = self.ok();
         Reply::DataIn(v, s)
@@ -439,8 +446,12 @@ mod tests {
         assert_eq!(v.len(), 36);
         assert_eq!(v[0], 0x00, "peripheral device type 0: direct access");
         assert_eq!(v[1] & 0x80, 0, "not removable");
-        assert_eq!(v[4], 31, "additional length");
-        assert_eq!(&v[8..16], b"HONEYCRS");
+        assert_eq!(v[4], 115, "additional length: to byte 119");
+        assert_eq!(&v[8..16], b"QUANTUM ", "the ProDrive 40S, [QPM] p. 5-40");
+        assert_eq!(&v[16..32], b"P40S 940-40-94XX");
+        let (all, _) = data_in(d.command(&[0x12, 0, 0, 0, 130, 0], 0));
+        assert_eq!(all.len(), 120, "130 asked (the manual's advice), 120 there");
+        assert_eq!(&all[44..56], b"DRV SER NUM ");
         let (v, _) = data_in(d.command(&[0x12, 0, 0, 0, 5, 0], 0));
         assert_eq!(v.len(), 5, "allocation length caps it");
         let (v, _) = data_in(d.command(&[0x12, 1 << 5, 0, 0, 36, 0], 0));

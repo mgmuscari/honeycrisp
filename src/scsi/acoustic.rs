@@ -261,19 +261,43 @@ mod tests {
         }).fold((0.0, 0.0), |m, c| if c.1 > m.1 { c } else { m }).0
     }
 
+    /// A regression pin, not a claim about the sound (lead's ruling on
+    /// #39.2: dropped as a prediction; the verifier showed this is true by
+    /// construction of a fixed linear bank). Every peak of a seek's free
+    /// ring after the stop within 20 dB of the strongest lies within 2% of
+    /// one of the bank's modes, for every length: the bank stays linear
+    /// with fixed modes. (Which mode is loudest isn't fixed, and was #39.2's
+    /// failed proxy: 2,100 vs 820 Hz over the seek, 2,100 vs 900 Hz after
+    /// the stop; mailbox #39-#41.)
     #[test]
-    #[ignore = "#39.2' fails as stated (2100 vs 900 Hz): mailbox #41, the lead's ruling pending"]
-    fn acoustic_the_pitch_doesnt_move_with_seek_length() {
-        // #39.2 as revised in #40: the free ring after the stop, from 2 to
-        // 12 ms after it (nothing else kicks then: the settle).
-        let ring = |d: u32| {
+    fn acoustic_regression_pin_the_bank_rings_only_at_its_modes() {
+        for d in [2, 10, 100, 272, 273, 500, 833] {
             let (o, t0) = seek_sound(d);
             let stop = seek_event(T0, d).stop as f64;
             let at = |ms: f64| ((stop + ms * TICKS_PER_SECOND as f64 / 1000.0 - t0) / TICKS_PER_SAMPLE) as usize;
-            peak_hz(&o[at(2.0)..at(12.0)])
-        };
-        let (fa, fb) = (ring(10), ring(500));
-        assert!((fa - fb).abs() <= 0.02 * fa, "{fa} vs {fb}");
+            let x = &o[at(0.5)..at(12.0)];
+            // (A Hann window: a rectangle's -13 dB sidelobes would read as
+            // peaks inside the 20 dB band.)
+            let len = x.len() as f64;
+            let spec: Vec<(f64, f64)> = (20..1000).map(|k| {
+                let f = k as f64 * 10.0;
+                let (mut re, mut im) = (0.0, 0.0);
+                for (n, &v) in x.iter().enumerate() {
+                    let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / len).cos();
+                    let p = std::f64::consts::TAU * f * n as f64 / FS;
+                    re += w * v as f64 * p.cos();
+                    im += w * v as f64 * p.sin();
+                }
+                (f, re * re + im * im)
+            }).collect();
+            let top = spec.iter().fold(0.0f64, |m, c| m.max(c.1));
+            for w in spec.windows(3) {
+                let (f, p) = w[1];
+                if p > w[0].1 && p >= w[2].1 && p >= top / 100.0 {
+                    assert!(MODES.iter().any(|&(m, _, _)| (f - m).abs() <= 0.02 * m), "d={d}: a peak at {f} Hz");
+                }
+            }
+        }
     }
 
     #[test]
