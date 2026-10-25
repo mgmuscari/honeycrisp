@@ -220,6 +220,9 @@ struct Config {
     scsi_rom: Option<String>,
     #[serde(default = "default_scsi_slot")]
     scsi_slot: usize,
+    /// The hard disks' sound, 0-100% (50: as tuned; 0: off).
+    #[serde(default = "default_drive_volume")]
+    drive_volume: u8,
     ram_kb: usize,
     joystick: bool,
     /// The monitor look (display only; the agent sees clean pixels).
@@ -350,6 +353,7 @@ impl Config {
             hd_fresh: [false; 7],
             scsi_rom: None,
             scsi_slot: default_scsi_slot(),
+            drive_volume: default_drive_volume(),
             ram_kb: 1152,
             joystick: false,
             crt: Monitor::Clean,
@@ -471,6 +475,10 @@ fn default_scsi_slot() -> usize {
     honeycrisp::slot::scsi::DEFAULT_SLOT
 }
 
+fn default_drive_volume() -> u8 {
+    honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME
+}
+
 /// What a hard-disk file is: a partitioned disk, a ProDOS volume, a blank.
 fn describe_hd(path: &str) -> String {
     let Ok(d) = std::fs::read(path) else { return "missing".into() };
@@ -523,6 +531,7 @@ fn hd_args(cfg: &Config) -> Result<Vec<String>, String> {
     if a.is_empty() { return Ok(a); }
     if let Some(r) = &cfg.scsi_rom { a.extend(["--scsi-rom".into(), r.clone()]); }
     if cfg.scsi_slot != default_scsi_slot() { a.extend(["--scsi-slot".into(), cfg.scsi_slot.to_string()]); }
+    if cfg.drive_volume != default_drive_volume() { a.extend(["--drive-volume".into(), cfg.drive_volume.to_string()]); }
     Ok(a)
 }
 
@@ -1128,6 +1137,12 @@ impl App {
                             if ui.selectable_value(&mut cfg.scsi_slot, n, n.to_string()).changed() { changed = true; }
                         }
                     });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Drive sound");
+                    let r = ui.add(egui::Slider::new(&mut cfg.drive_volume, 0..=100).suffix("%"))
+                        .on_hover_text("The hard disks' seeks and spindle, mixed beside the IIgs's own audio. 50% is as tuned; 0 is silent.");
+                    if r.changed() { changed = true; }
                 });
             });
             ui.end_row();
@@ -2005,6 +2020,31 @@ mod tests {
         assert!(o.configs[0].hard_disks.iter().all(Option::is_none));
         assert_eq!((o.configs[0].scsi_slot, o.configs[0].scsi_rom.clone()), (7, None));
         assert!(hd_args(&o.configs[0]).unwrap().is_empty(), "no hard disk: no card, no flags");
+    }
+
+    #[test]
+    fn the_drive_volume_is_saved_and_passed_with_the_hard_disks() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let o: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(o.configs[0].drive_volume, 50, "older settings: the default");
+        let dir = std::env::temp_dir().join(format!("hc-dvol-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.hda");
+        std::fs::write(&a, [0u8; 1024]).unwrap();
+        let mut cfg = Config::new("dv");
+        cfg.drive_volume = 20;
+        assert!(hd_args(&cfg).unwrap().is_empty(), "no hard disk: no card, no flags");
+        cfg.hard_disks[0] = Some(a.to_string_lossy().into_owned());
+        cfg.hd_fresh[0] = true;
+        assert!(hd_args(&cfg).unwrap().ends_with(&["--drive-volume".into(), "20".into()]));
+        cfg.drive_volume = 0;
+        assert!(hd_args(&cfg).unwrap().ends_with(&["--drive-volume".into(), "0".into()]));
+        cfg.drive_volume = 50;
+        assert!(!hd_args(&cfg).unwrap().contains(&"--drive-volume".to_string()), "the default needs no flag");
+        cfg.drive_volume = 70;
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.drive_volume, 70);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

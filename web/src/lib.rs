@@ -172,6 +172,9 @@ pub struct Emulator {
     /// The SCSI card's ROM, once chosen (`set_scsi_rom`): the card itself
     /// goes in with the first hard disk (mailbox #24.2).
     scsi_rom: Option<Vec<u8>>,
+    /// The hard disks' sound, 0-100% (`set_drive_volume`), kept for the
+    /// card, which goes in with the first hard disk.
+    drive_volume: u8,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -209,7 +212,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None,
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME,
         })
     }
 
@@ -238,12 +241,20 @@ impl Emulator {
     pub fn attach_hd(&mut self, id: u8, bytes: Vec<u8>) -> Result<(), String> {
         if let Some(card) = self.m.scsi_mut() { return card.attach(id, bytes); }
         let rom = self.scsi_rom.clone().ok_or("choose the SCSI card's ROM (341-0437-A) first")?;
-        self.m.fit_scsi(honeycrisp::slot::scsi::DEFAULT_SLOT, rom, vec![(id, bytes)])
+        self.m.fit_scsi(honeycrisp::slot::scsi::DEFAULT_SLOT, rom, vec![(id, bytes)])?;
+        self.set_drive_volume(self.drive_volume);
+        Ok(())
     }
 
-    /// The hard disks' sound (seeks, spindle) on or off; on by default.
-    pub fn set_drive_sound(&mut self, on: bool) {
-        if let Some(c) = self.m.scsi_mut() { c.set_drive_sound(on); }
+    /// The hard disks' sound (seeks, spindle), 0-100% (50 by default: as
+    /// tuned; 0: off), now and for a card yet to go in.
+    pub fn set_drive_volume(&mut self, pct: u8) {
+        self.drive_volume = pct.min(100);
+        if let Some(c) = self.m.scsi_mut() { c.set_drive_volume(self.drive_volume); }
+    }
+
+    pub fn drive_volume(&self) -> u8 {
+        self.drive_volume
     }
 
     /// The SCSI IDs holding a disk, in order (none: no card).
@@ -858,6 +869,23 @@ mod tests {
         assert!(e.hd_image(0).is_none());
         assert_eq!(hd_format(vol).unwrap(), "hdv");
         assert_eq!(hd_format(vec![0; 2048 * 512]).unwrap(), "raw");
+    }
+
+    /// Preferences > Drive Sound: the page sets the volume at power on,
+    /// before the card goes in with the first hard disk, and may change it
+    /// while running.
+    #[test]
+    fn the_drive_volume_waits_for_the_card_and_follows_the_slider() {
+        let mut e = palimpsest();
+        assert_eq!(e.drive_volume(), 50, "default");
+        e.set_drive_volume(20);
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        e.attach_hd(0, honeycrisp::prodos::build(&[], "WEB", 280).unwrap()).unwrap();
+        assert_eq!(e.m.scsi_mut().unwrap().drive_volume(), 20, "set before the card: applied when it goes in");
+        e.set_drive_volume(80);
+        assert_eq!(e.m.scsi_mut().unwrap().drive_volume(), 80, "and live");
+        e.set_drive_volume(250);
+        assert_eq!(e.drive_volume(), 100, "clamped");
     }
 
     #[test]

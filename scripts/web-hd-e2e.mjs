@@ -5,7 +5,8 @@
 // floppy: the slot scan boots it); Save a Copy downloads the same-size
 // .hdv; New Blank Hard Disk makes Apple's 40SC (two volumes) at ID 1; and
 // with the origin's quota cut, remembering a big disk fails and the page
-// says so with its size, never silently.
+// says so with its size, never silently. Preferences > Drive Sound's
+// slider is saved and reaches the running card.
 //
 //   node scripts/web-hd-e2e.mjs [SHOTS_DIR]     (after scripts/build-web.sh)
 //
@@ -184,6 +185,18 @@ await sleep(8000);
 check("the core has the card with the disk at ID 0", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0]",
   JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)));
 console.log(`     ${await shot("hd-booted")}`);
+
+// Preferences > Drive Sound: 50% by default; a slider, saved in settings,
+// reaching the running card.
+const vol = () => page$(`() => window.honeycrisp.driveVolume`);
+check("the drives' sound at 50% by default", (await vol()) === 50, String(await vol()));
+await act("prefs");
+await until("the Drive Sound slider", `() => !!document.querySelector('input[aria-label="Drive sound volume"]')`);
+await page$(`() => { const r = document.querySelector('input[aria-label="Drive sound volume"]'); r.value = 30; r.dispatchEvent(new Event("input")); return true; }`);
+check("Accept", await clickText("button.btn", "Accept"));
+await sleep(200);
+check("the slider reaches the running card", (await vol()) === 30, String(await vol()));
+check("and is saved in settings", (await page$(`() => JSON.parse(localStorage.getItem("honeycrisp.settings")).driveVolume`)) === 30);
 
 // #40.2: the guest writes the disk (BASIC SAVEs a file at the hard disk's
 // prompt); a reload then asks first, and staying keeps the machine.

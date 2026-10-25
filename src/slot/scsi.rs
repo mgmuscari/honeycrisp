@@ -38,6 +38,9 @@ const RAM_SIZE: usize = 0x2000;
 pub const HOST_ID: u8 = 7;
 /// Where the card goes unless told otherwise: the boot scan's first slot.
 pub const DEFAULT_SLOT: usize = 7;
+/// The drives' volume by default, in percent: the level the sound was
+/// tuned at (scsi::acoustic); 100 is twice its amplitude.
+pub const DEFAULT_DRIVE_VOLUME: u8 = 50;
 
 pub struct ScsiCard {
     rom: Vec<u8>,
@@ -52,7 +55,8 @@ pub struct ScsiCard {
     dack_log: Option<Vec<u64>>,
     /// What the drives sound like (U7b): one box beside the computer.
     acoustic: crate::scsi::acoustic::Acoustic,
-    sound_on: bool,
+    /// The drives' volume, 0-100% (DEFAULT_DRIVE_VOLUME).
+    volume: u8,
     /// `$C0n8` accesses made while DRQ was low: on the real card U16A holds
     /// RDY until DRQ rises; here nothing moves (#6, #19). A driver that
     /// relies on that hold would read a stale byte, so these are counted
@@ -73,7 +77,7 @@ impl ScsiCard {
         if rom.len() != ROM_SIZE {
             return Err(format!("the SCSI card ROM is {ROM_SIZE} bytes, not {}", rom.len()));
         }
-        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, acoustic: Default::default(), sound_on: true, stale_dacks: 0, powered: false })
+        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, acoustic: Default::default(), volume: DEFAULT_DRIVE_VOLUME, stale_dacks: 0, powered: false })
     }
 
     /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6), with
@@ -143,9 +147,25 @@ impl ScsiCard {
         out
     }
 
-    /// The drives' sound on or off (on by default).
+    /// The drives' sound on or off (on by default): off is volume 0; on
+    /// keeps a volume already set, or else the default.
     pub fn set_drive_sound(&mut self, on: bool) {
-        self.sound_on = on;
+        if !on {
+            self.set_drive_volume(0);
+        } else if self.volume == 0 {
+            self.set_drive_volume(DEFAULT_DRIVE_VOLUME);
+        }
+    }
+
+    /// The drives' volume, 0-100% (clamped): amplitude volume/50 of the
+    /// tuned level, clicks and spindle alike; 0 is off.
+    pub fn set_drive_volume(&mut self, pct: u8) {
+        self.volume = pct.min(100);
+        self.acoustic.gain = self.volume as f64 / DEFAULT_DRIVE_VOLUME as f64;
+    }
+
+    pub fn drive_volume(&self) -> u8 {
+        self.volume
     }
 
     /// Add the drives' sound to `out`, host samples whose first is at
@@ -155,7 +175,7 @@ impl ScsiCard {
         for (_, e) in self.drain_events() {
             self.acoustic.push(e);
         }
-        if self.sound_on {
+        if self.volume > 0 {
             self.acoustic.render(out, t0);
         } else {
             let mut sink = vec![0.0; out.len()];
@@ -485,5 +505,28 @@ mod tests {
         let ev = c.drain_events();
         assert!(ev.iter().any(|(id, e)| *id == 2 && matches!(e, crate::scsi::mech::Event::Seek(s) if s.cylinders == 2)), "{ev:?}");
         assert!(c.drain_events().is_empty(), "drained");
+    }
+
+    /// The drives' volume, 0-100%: 50 (the default) is the level the
+    /// sound was tuned at, 100 twice its amplitude, 0 silence.
+    #[test]
+    fn scsi_card_drive_volume_scales_the_drives_sound() {
+        let rms = |pct: Option<u8>| {
+            let mut c = card();
+            if let Some(p) = pct { c.set_drive_volume(p); }
+            let mut out = vec![0.0f32; 24_000];
+            c.mix_sound(&mut out, 0.0);
+            (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt()
+        };
+        let idle = crate::scsi::acoustic::IDLE_RMS;
+        assert!((rms(None) - idle).abs() < 0.15 * idle, "default: the tuned level");
+        assert!((rms(Some(50)) - rms(None)).abs() < 1e-9, "50% is the default");
+        assert!((rms(Some(100)) / rms(Some(50)) - 2.0).abs() < 1e-3);
+        assert!((rms(Some(25)) / rms(Some(50)) - 0.5).abs() < 1e-3);
+        assert_eq!(rms(Some(0)), 0.0, "0% is off");
+        assert_eq!(card().drive_volume(), DEFAULT_DRIVE_VOLUME);
+        let mut c = card();
+        c.set_drive_volume(150);
+        assert_eq!(c.drive_volume(), 100, "clamped");
     }
 }

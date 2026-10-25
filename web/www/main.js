@@ -53,7 +53,7 @@ let card = false;
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -435,6 +435,8 @@ function applyLook() {
   emu.set_age(S.age);
   emu.set_crt_faults(faultList(S.crt));
   emu.set_audio_faults(faultList(S.audio));
+  // Kept by the core for the SCSI card, which goes in with the first hard disk.
+  emu.set_drive_volume(S.driveVolume);
 }
 
 async function startAudio(ac) {
@@ -845,12 +847,17 @@ async function preferences() {
       CAT.ages.map(([n, l]) => ui.radio("age", l, draft.age === n, () => { draft.age = n; })));
     const crt = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Picture Faults")), faultRows(CAT.crt_faults, draft.crt));
     const snd = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Sound Faults")), faultRows(CAT.audio_faults, draft.audio));
+    const volText = ui.t(`${draft.driveVolume}%`);
+    const volRange = ui.el("input", { type: "range", min: 0, max: 100, step: 1, value: draft.driveVolume, "aria-label": "Drive sound volume" });
+    volRange.title = "The hard disks' seeks and spindle, beside the IIgs's own audio. 50% is as tuned; 0 is silent.";
+    volRange.addEventListener("input", () => { draft.driveVolume = Number(volRange.value); ui.setText(volText, `${draft.driveVolume}%`); });
+    const driveSound = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Drive Sound")), ui.el("div", { class: "row" }, volRange, volText));
     const files = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Files")),
       ui.check("Remember ROM and disks on this browser", draft.remember, (on) => { draft.remember = on; }),
       ui.el("div", { class: "row" }, ui.button("Forget Them Now", () => forget())));
     inner.append(
       ui.el("h2", {}, ui.t("Honeycrisp Preferences", "b")),
-      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, accelBox, monitor, tube), ui.el("div", {}, crt, snd, files, setupsBox(draft, () => done(null)))),
+      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, accelBox, monitor, tube), ui.el("div", {}, crt, snd, driveSound, files, setupsBox(draft, () => done(null)))),
       ui.el("p", { class: "note" }, ui.t(emu ? "Memory and accelerator changes take effect at the next power on." : "")),
       ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Accept", () => done(draft), "default")),
     );

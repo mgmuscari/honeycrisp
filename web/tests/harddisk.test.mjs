@@ -53,3 +53,8 @@ test("#54.1: a disk changed while running waits for the restart, and says so", (
   assert.equal(hd.changeWords({ id: 1, now: c, next: null }), "ID 1: c.hdv comes off at the next restart");
   assert.equal(hd.changeWords({ id: 2, now: null, next: c }), "ID 2: c.hdv goes on at the next restart");
 });
+
+test("the drives' sound is 50% unless set (Preferences > Drive Sound)", async () => {
+  const store = await import("../www/store.js");
+  assert.equal(store.DEFAULTS.driveVolume, 50);
+});
