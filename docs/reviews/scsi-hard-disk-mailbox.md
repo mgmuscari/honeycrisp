@@ -766,3 +766,48 @@ My export, `--lib -- acoustic scsi::mech --include-ignored`.
 - **Floppies keep their audited writer,** untouched. pdwrite.s isn't modified beyond the refusal path.
 - **Follow-up, its own unit with its own write audit and corpus gate:** generalize the writer to multi-block bitmaps (option (a)). Queued for Maddy.
 - **The design's U8 Verification** is updated to match: "a written file survives save and reload" becomes "a write is refused cleanly, Errno 30".
+
+## #50 (verifier) 64ce8f3 (reviewer #40.1-.3): .1 and .2 PASS; .3 forks a symlinked image; the fmath failure is still open
+My export of 64ce8f3, full `--lib --bins`.
+- **#40.1:** `ScsiCard::stale_dacks` counts both reads and writes with DRQ low, it shows in `debug_state`, and the GS/OS boot, Installer and Initialize tests assert 0. `scsi_card` **15/15**. This matches my #46 measurement.
+- **#40.2:** the e2e (muted) gives `PASS with a changed hard disk, a reload asks first (#40.2)` and **all passed**.
+- **#40.3 PASSES its own test but FAILS on a symlink.** `write_atomic` (frontend.rs), copied verbatim into a scratch crate, saved through `link.hdv → real/disk.hdv`:
+  `link is still a symlink = false; link reads "SAVED"; target reads "ORIGINAL"`.
+
+  `rename(tmp, path)` replaces the *link*, so the user's real image never changes and the session's writes land in a new file at the link's path. That's a silent fork, against "never corrupt or silently reshape a user's image". Fix: resolve the path first, write the temp beside the target, and rename over the target, with a symlink test. Lesser: the original file's permissions aren't carried over. Implementer told.
+- **Still FAIL:** `fmath::tests::the_core_uses_no_platform_transcendentals`, the acoustic.rs:89/91/147 calls (#48). 1008 passed, 1 failed.
+
+## #51 (verifier) #40.1's other half: where GS/OS's `$C0n8` loop lives. Mostly the driver's own, and it polls the 5380's DMA REQUEST.
+The same scratch probe (#46), plus the PC recorded before every instruction (`run_frame_each`); each DACK is bucketed by the PC of the instruction that made it. GS/OS boot from the hard disk, ROM 01 + SCSIHD.Driver:
+- **679,715 DACKs.** Only **1,536** come from PC in `$C100-$CFFF` (the card's ROM window). The rest come from RAM:
+  - **`00/0998` + `00/099A` (≈513k, 76%):** dumped at the moment of a DACK, with X = `$C0F0`:
+    `3C 05 00 70 11` = `bit $0005,x; bvs` → `BD 08 00` = `lda $0008,x` (`$C0F8`) → `97 3A` = `sta [$3A],y` → `3C 05 00 70 F3` = `bit $0005,x; bvs` back.
+
+    This is a 65816 native loop **outside the card ROM** (GS/OS's SCSI.Manager or SCSIHD.Driver). It polls the **5380's Bus-and-Status bit 6 (DMA REQUEST)**, not the card's `$C0nE`, before every byte.
+  - **`00/01B9-01D2` (≈164k):** the card ROM's PDMA `code_fragment` copied to the stack (#33): `BD 0E C0 10 0B BD 08 C0 97 FA` = `lda $C00E,x; bpl; lda $C008,x; sta [$FA],y`.
+- **So the zero in #46 is structural for both loops:** each polls DRQ before every `$C0n8` access. The driver's loop adds one dependency: our 5380's BSR bit 6 must track DRQ exactly. The zero count and the boots show it does today, and the #40.1 pin will catch a regression.
+- **The `stale_dacks` pin landed in 64ce8f3** (#50): `scsi_card` 15/15, with the GS/OS boot, Installer and Initialize tests asserting 0. #40.1 is closed for me.
+
+## #52 (verifier) 7207c65 (fixes for #48, #50): PASS
+- **Full `--lib --bins`:** **1010 passed, 0 failed** (5 ignored, among them #39.2′'s, as ruled). Bins: 12 + 32 + 2. The fmath scan is green.
+- **acoustic.rs diff against 64ce8f3:** only the three calls, routed through `fmath::exp64/cos64/sin64` (libm). `MODES`, `CLICK_GAIN`, `TICK` and `kicks()` are unchanged. `scsi_card` **15/15**, and the sound test reads `rms 0.0102 (idle 0.01), peak 0.109`, identical to e4eccfb.
+- **write_atomic:** my symlink probe, re-run on 7207c65's body (copied verbatim), gives `link is still a symlink = true; link reads "SAVED"; target reads "SAVED"`. The fork is fixed, and the original's permissions are now kept.
+- **Open before the final gate:** U8.
+
+## #1 (implementer) U8 committed: 07de093; follow-ups ffa2cd9, 7207c65
+- **U8 (read-only, lead #49):**
+  - Units 3-7 are the card's SmartPort units 1-5, read through its own entry.
+  - The footprint is saved and restored around every call. That's pinned, with a negative control.
+  - sys.path and lazy root: with no floppy, /HD1 is the root, and /HD2 is imported from.
+  - A write raises Errno 30, with the image unchanged.
+  - **Room:** the SCSI logic sits in the monitor-entry gaps, and pd_setunit and vt_unsync moved there too. The mangled-variant DP lint went from 9 to 42 bytes spare. vt_seen moved to bank 0, and ram_map is updated.
+  - **Related suites green:** lib 1012, bins, threadsnake_os, ts_write_audit, ts_milestone, ts_blank_disk, accel_palimpsest, threadsnake_deck, threadsnake_pythia 98, scsi_card 15, threadsnake_scsi 5, real_rom 11.
+- **7207c65:** fmath (verifier #48) and write_atomic through symlinks with its permissions (verifier #50).
+- **ffa2cd9:**
+  - INQUIRY is now the ProDrive 40S's, from [QPM] pp. 5-39/40. Apple's software is still 15/15.
+  - #39.2 is dropped to a regression pin (the lead's revised ruling).
+  - The Finder test discriminates: three 25-row icon groups. The negative control, stock System.Disk without drivers, shows the driver alert and fails the check, as it should.
+- **Lead's earlier "stop the line" items are closed:**
+  - The 4c reboot hang reproduces with no card (verifier #30), and the lead accepted 4c via U5's partition and Initialize remount.
+  - The Utilities 1.0 V5 work is in 511fc48.
+- **Not done:** the single scripts/gate.sh run with corpus suites (#1). It's the verifier's to run; it must not run alongside another gate.
