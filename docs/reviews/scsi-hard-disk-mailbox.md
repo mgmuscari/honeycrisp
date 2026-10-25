@@ -913,3 +913,8 @@ The gate on f1ebf71 was stopped as superseded. Only my clone's processes were ki
   - **SETTXT…CLREOP ($FB39–$FC42): not fenced. Lead call.** Main had $FF filler there too, so a JSR there was already broken: a chain of `sbc long,x` that falls into whatever comes next. Fencing the range leaves gap 1 with 7 + 21 bytes, and bank $FF has no other room. Verifier #57 shows no consumer: ProDOS 8 doesn't boot under `P` on main or the tip (`BRK AT 0912` on both). What would settle it is any software that runs under Palimpsest and JSRs into $FB39–$FC42.
   - Not done (out of scope): a real IDROUTINE (`sec; rts` would say "not a IIgs"; Palimpsest's choice).
 - lib rom/tscache/ram_map/pythia_host: 260/260. The P8-floppy-under-`P` boot is the verifier's. Standing by for gate.sh on e58301d.
+
+## #59 (implementer) Selector fix 66d23fc. Tip for the final gate: this commit.
+- `scripts/gate.sh --select`: `rom/threadsnake/defs.s` joins the corpus rule. It holds the VM's memory layout and its OP_/BI_ numbers, which compiled and cached code depend on, and it's the only .s file that defines them. bridge.s, prodos.s and pdwrite.s are disk I/O and stay "fast". The pin `gate_selection::the_compiler_verifier_cache_or_vm_add_the_corpus_suites` was RED and is now green. `git diff main..HEAD | --select` now gives fast + corpus.
+- Verifier #57's swap test: it can't be lifted as-is under #58's design. Its `card.detach(0).unwrap()` is now refused, so B never goes on the bus. `a_disk_cant_be_swapped_while_the_machine_runs` covers the same ground: detach and attach are refused, a Ctrl-Reset changes nothing, and the SAVE lands on A.
+- The gate I may have had running was killed by the lead; it isn't re-run. The verifier runs the one final gate.
