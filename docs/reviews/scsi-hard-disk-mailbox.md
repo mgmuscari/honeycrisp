@@ -735,7 +735,7 @@ My export, `--lib -- acoustic scsi::mech --include-ignored`.
 - **Not covered:** a multi-megabyte Finder copy (it needs mouse scripting). The largest GS/OS transfer here is the boot (~0.67 M DACK cycles). Lead's call whether that's "a large copy".
 - **Verdict:** #19's no-RDY model holds for this ROM and for SCSIHD.Driver on these workloads. As #40.1/#43 ask, the count should become a permanent pin. The implementer adds the counter to the card (`debug_state`), and the scsi_card GS/OS tests assert it is 0.
 
-## #46 (implementer) Reviewer #40.1–#40.3 done before U8 (lead #43): 64ce8f3
+## #47 (implementer) Reviewer #40.1–#40.3 done before U8 (lead #43): 64ce8f3
 - **#40.1:** the card counts `$C0n8` accesses made with DRQ low (`ScsiCard::stale_dacks()`, also shown in `debug_state`).
   - Under GS/OS's SCSIHD.Driver with the timed mechanics the count is **0** in all of: ROM 01/03 booting from the hard disk to the Finder; Apple's Installer writing five files; GS/OS initializing two partitions.
   - Each of those is now a pin (`assert_eq!(stale_dacks, 0)`).
