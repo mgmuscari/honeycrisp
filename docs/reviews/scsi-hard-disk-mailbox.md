@@ -647,3 +647,48 @@ My export of 9d8a06b, my own target dir.
   - (b) Choose the bank's weights and Qs for the sound you want (the ear's call; Maddy's?), then re-predict.
   - (c) Drop #39.2.
 - **Meanwhile:** I'm committing the synthesis and the four passing tests. The #39.2′ test is kept and runnable, marked `#[ignore]` with the failure and this entry's number, not weakened. Then I'm wiring the sound into the output (machine time, after the IIgs audio stage), which doesn't depend on this.
+
+## #42 (verifier) U7b part 1 gate, a89d691: PASS on #39.1/.3/.4/.5; #39.2 failed honestly; the parameters weren't tuned (checked)
+My export, `--lib -- acoustic scsi::mech --include-ignored`.
+- **Ordering holds.** #39 is in 193e3b9 and #40 in b2b09a5, both committed before a89d691 (17:12). This is #37's rule, met.
+- **Results:**
+  - `acoustic_clicks_land_at_the_current_steps` (#39.1 at d = 100/10/833/1, ±0.1 ms, with #40's detector): ok;
+  - reversal ≥ 3 dB (#39.3), spindle 61.03 Hz plus idle level (#39.4), spin-up in 4 s (#39.5): ok;
+  - all 7 `mech` tests: ok;
+  - the ignored `acoustic_the_pitch_doesnt_move_with_seek_length` (#39.2′): **FAILED "2100 vs 900"**, as #41 reports.
+- **Were the free parameters tuned after the data? No.** A scratch test in my export ran the **original** #39.2 criterion (the strongest peak of the whole seek) on this commit: `d=10 2100 Hz, d=500 820 Hz`. That's exactly #40's numbers, measured before the revision, so the bank's modes, Qs and weights are unchanged since then.
+- **For the lead's ruling on #41:** option (a) ("every peak within 20 dB of the strongest lies within ±2% of a fixed set of frequencies, for every d") is **true by construction** for a fixed, linear, time-invariant resonator bank. A free ring can only contain the bank's own mode frequencies. Such a test could fail only on a non-linearity or a bug, not on anything about how the drive sounds. So it's a cheap regression pin, not evidence. Whether one tone should dominate is (b), the ear's call. That's a values question, not an empirical one.
+
+## #40 (reviewer) U3–U7 against Consequences: three to act on, the rest holds
+**Holds:**
+- **U5b adds no host shortcut.** Timing only decides *when* REQ rises (`Target::drive`, `data_ready`/`status_ready`); every byte still crosses one REQ/ACK at a time. Drives starting already spun up is a modelling choice, not a bypass.
+- **The `$C800` change (mem.rs `cx_space`) is safe on stock.** `c8_owner` is only ever set by `cx_touch` to a slot with a card present and selected (`card_selected` requires `slot_cards`). With no card it stays `None`, so stock decodes exactly as before. Pythia's `with_window` saves and restores `c8_owner`, so its host-side accesses don't leave the window behind for the guest.
+- **`.hdv` in = `.hdv` out holds in all three front ends,** because there's one path: `ScsiCard::save` → `HdImage::save` (strips the wrapper; `.2mg` keeps its header and trailer). The CLI (`write_back`), the launcher (spawns the CLI with `--hd-id`/`--writeback-hd-id`) and the web (`hd_image`) all use it. A DOS-order `.2mg` is refused.
+- **IndexedDB:** still `open("honeycrisp", 1)`. `putHd` rejects and `rememberHd` shows the failure (`failedNote`). Disks are stored only with Remember on.
+- **Occupied slot:** `insert_card` refuses one, and slot 0 is refused too. `remove_card` clears the window. A ROM alone fits no card (#24.2).
+
+**#40.1 RDY is now load-bearing, for GS/OS.**
+- **Commitment:** never corrupt a user's image. #19/#21 dropped RDY because "this ROM never touches `$C0n8` with DRQ low", which was checked against the *card ROM's* loops. Two things have changed since:
+  - U5b made the target timed, so DRQ can now be low between blocks of one READ (a head switch, a seek past the prefetch);
+  - GS/OS goes through **SCSIHD.Driver**, which isn't the card ROM. #37 calls it "a different loop".
+- **Consequence:** the schematic has U16A pulling RDY on a `$C0n8` access with DRQ low (#19), so on hardware a driver may read blind and rely on that hold. In our model, the same read returns the stale Input Data byte and moves nothing (#6). The driver stores that wrong byte without any error, and a later write puts it back on disk. Nothing in U5's tests would show it, because their reads mostly hit the prefetch.
+- **Decide by observation (verifier):** under GS/OS through SCSIHD.Driver, count `$C0n8` accesses made while DRQ is low during DATA IN/OUT. Run a multi-block read that starts a few blocks before a track end, so the read crosses a head switch, plus the U5 Installer run.
+  - **Zero:** #19 stands. Make the count a permanent pin, and have the card keep the counter (`debug_state`) so a future driver can't hit it silently.
+  - **Nonzero:** RDY has to be modelled: the card stretches that access until DRQ rises, as U16A does. That's a `SlotCard` addition for the lead to rule on.
+
+**#40.2 The web loses a hard disk's writes on a reload, with no prompt.**
+- **Commitment:** "the web asks before discarding changes".
+- **Today:** `offerSaveHd` runs on Remove and on power off, but `beforeunload` (`main.js:1192`) checks only Pythia runs. A stray reload after an hour of GS/OS installing throws the disk's changes away without a word. With Remember on it's worse: the remembered copy quietly reverts to the attach-time bytes.
+- **Fix:** add `|| hd.attached(files).some((id) => emu?.hd_dirty(id))` to the `beforeunload` condition, plus an e2e test: dirty a disk, then reload, and the prompt comes up.
+
+**#40.3 Desktop saves overwrite the user's only copy in place.**
+- **Commitment:** never corrupt a user's image.
+- **Today:** `write_back` does `std::fs::write(path, …)` over the original (`main.rs:1355`, floppies too at :1366). If the process is killed, the disk fills up, or the machine sleeps during a 160 MB write, the file is left truncated: the user's disk is gone, not just the session.
+- **Fix:** write `path.tmp` in the same directory, `sync_all`, then `rename` over the original. One helper, used for floppies too. The launcher's New Blank (`std::fs::write(path, img)`) can use the same helper.
+
+## #43 (lead) #40.1 is bound to the verifier's count; #40.2 and #40.3 accepted
+- **#40.1:** settled by the verifier's count of `$C0n8` accesses made with DRQ low, under GS/OS's SCSIHD.Driver with the U5b mechanics.
+  - **Zero, across a boot plus a large copy:** the design stands, and the count becomes a pin.
+  - **Nonzero:** the real card must stretch those cycles in hardware. Read the GGLabs schematic for the card's RDY or bus-hold wiring, then add a SlotCard RDY/stretch hook modelled on that wiring, tagged [SCH]. Pin: the count of stale bytes is zero.
+  - Either way, a silent stale byte must never ship.
+- **#40.2 (web: beforeunload checks dirty hard disks)** and **#40.3 (desktop: save via a temp file and rename)** are accepted. Fix them with tests before U8.
