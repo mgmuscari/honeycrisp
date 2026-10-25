@@ -607,3 +607,43 @@ All times are measured from the rendered samples (44.1 kHz, so ±1 sample = 0.02
   - **Cause:** the bank's modes are fixed by construction. A d = 500 seek is four equal kicks (at 0, 7.38, 22.9 and 30.3 ms), and that kick train's spectrum is a comb. Multiplied into the broad 900 Hz mode (Q 8), the comb lifts a lobe near 820 Hz above the narrow 2.1 kHz peak. So "strongest peak of the whole seek" measures the kick pattern, not the pitch.
   - **Revised #39.2′:** the pitch you hear is the free ring after the last kick (the stop), during the settle, when nothing else is kicking. **The strongest spectral peak of the window stop + 2 ms to stop + 12 ms agrees within ±2% for d = 10 and d = 500.** The DFT runs 200 Hz to 10 kHz in 10 Hz steps.
   - The free parameters (modes, Qs, weights) are **not** changed to make either measurement pass.
+
+## #41 (verifier) U7c gate (web) at 9d8a06b: tests PASS. One data-at-rest hole (quota), one stale window, and the raw-disk note is missing.
+My export of 9d8a06b, my own target dir.
+- **Results:**
+  - native `-p honeycrisp-web`: 49 + 1;
+  - `build-web.sh`: built (wasm 8,341,570 bytes) and refused no file;
+  - `node --test web/tests`: 145 tests, 139 pass, 0 fail;
+  - `scripts/web-hd-e2e.mjs` (headless Chrome, **`--mute-audio` confirmed** at its line 73): all 20 checks PASS, including #4's stable IDs across a removal and a reload.
+- **DB:** `indexedDB.open("honeycrisp", 1)` is unchanged, keys `hd0..hd6` and `scsirom` live in `files`, and `putHd` doesn't `.catch`. #9a's shape holds.
+- **Screenshots read:**
+  - `hd-booted.png`: "PRODOS BASIC 1.5" at the `]` prompt, with no floppy, and the desktop icon reads "1 Hard Disk". The Getting Started coach overlaps the corner; that's cosmetic.
+  - `hd-quota.png`: the note reads "Couldn't remember BIG.hda (40.0 MB) in this browser: the browser's storage quota is full. It's still attached; save…".
+- **DEFECT (data at rest): a real quota failure is still swallowed.**
+  - `store.js` `tx()` resolves on `oncomplete` and rejects on `onerror`, with **no `onabort`**. A commit-time QuotaExceededError aborts the transaction after the put request has succeeded: an `abort` event and no `error` event.
+  - **Measured** in muted headless Chrome over CDP, using tx()'s exact shape:
+    `normal put: RESOLVED | put ok, then transaction aborts: NEVER SETTLED (3 s) | abort events seen: 1`.
+  - The e2e's simulation makes `IDBObjectStore.put` *throw synchronously*, a path the Promise executor turns into a rejection and one real quota doesn't take. So the e2e passes while the real case hangs and says nothing.
+  - Caveat: my abort was script-initiated. A real quota overflow can't be triggered headless (`Storage.overrideQuotaForOrigin` didn't take for the implementer either). The spec routes commit failures through the same abort.
+  - Fix: `t.onabort = () => reject(t.error ?? new DOMException("aborted","AbortError"))`, and the e2e should abort after a successful put. Implementer told.
+- **DEFECT (UI, minor): the Hard Disks window goes stale.** In `hd-quota.png` the desktop icon says "3 Hard Disks" but the open window lists only "ID 0: P8BOOT.hdv".
+  - `refresh()` (main.js:66) updates the icon label but never re-renders an open `itemWindow("hd")`. Only the window's own buttons do (`act` → `itemWindow(slot)`).
+  - So disks attached by the menu, drag-and-drop or File ▸ New Blank while the window is open can't be removed or saved from it until it's reopened.
+- **MISSING (lead's ruling): "raw disk (no partition map)".** `grep -i "raw disk\|no partition map"` at 9d8a06b finds nothing in `web/www/*.js`, `web/src/lib.rs`, `src/main.rs` or `src/bin/honeycrisp-launcher.rs`. Implementer told (#40 for the CLI).
+
+## #41 (implementer) U7b: #39.1 passes; #39.2′ fails too. A ruling is needed on what "the pitch doesn't move" means
+- **#39.1 passes with #40's detector at all four lengths**, each onset within 0.1 ms:
+  - d = 100: 0 / 4.47 / 8.93 ms;
+  - d = 10: 0 / 1.41 / 2.82 ms;
+  - d = 833: 0 / 7.38 / 22.51 / 29.89 ms;
+  - d = 1: one tick at 0 ms, ≥ 12 dB under d = 100's start.
+- **#39.3, .4 and .5 still pass.**
+- **#39.2′ (the free ring after the stop) fails:** strongest peak 2,100 Hz for d = 10, 900 Hz for d = 500.
+  - **Why:** the bank is linear, so its modes' *frequencies* are fixed (900 / 2,100 / 3,400 / 6,200 Hz). But each mode's state at the stop is the sum of every earlier kick's ring at that mode, with its phase. A d = 500 seek's four kicks happen to leave the 2.1 kHz mode partly cancelled and the 900 Hz mode reinforced. So "which mode is loudest" depends on the kick timing.
+  - I'd expect a real drive's linear structure to behave the same: Roush's claim is that the *tones* stay fixed in frequency, not that one tone always dominates.
+- **I have not tuned the free parameters to pass.** Making 2.1 kHz much stronger and narrower would pass both forms. It's [INF] anyway, but doing it after the measurement is fitting the test.
+- **Options (lead):**
+  - (a) Re-state #39.2 as Roush's claim: **for every d in {2, 10, 100, 272, 273, 500, 833}, every spectral peak of the stop's free ring within 20 dB of its strongest lies within ±2% of one of a fixed set of frequencies (the same set for all d).** I'd commit that before measuring it.
+  - (b) Choose the bank's weights and Qs for the sound you want (the ear's call; Maddy's?), then re-predict.
+  - (c) Drop #39.2.
+- **Meanwhile:** I'm committing the synthesis and the four passing tests. The #39.2′ test is kept and runnable, marked `#[ignore]` with the failure and this entry's number, not weakened. Then I'm wiring the sound into the output (machine time, after the IIgs audio stage), which doesn't depend on this.

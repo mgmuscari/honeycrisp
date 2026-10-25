@@ -118,6 +118,22 @@ pub struct Seek {
     pub cylinders: u32,
 }
 
+/// [FIT] A seek of `d` cylinders from `t`: bang-bang, settle ts = 5.1 ms
+/// after the stop; below 273 cylinders the reversal is half way through
+/// the moving time; above, the accelerate (and later the decelerate) takes
+/// b·√273/2 = 7.38 ms, with a coast between.
+pub fn seek_event(t: u64, d: u32) -> Seek {
+    let total = ms(seek_ms(d));
+    let moving = total - ms(5.1);
+    let decel = if d < 273 { t + moving / 2 } else { t + moving - accel_time() };
+    Seek { start: t, decel, stop: t + moving, done: t + total, cylinders: d }
+}
+
+/// [FIT] The accelerate phase at the velocity cap: b·√273/2 ms.
+pub fn accel_time() -> u64 {
+    ms(0.893 * 273f64.sqrt() / 2.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Seek(Seek),
@@ -179,16 +195,10 @@ impl Mech {
     fn seek(&mut self, t: u64, cyl: u32) -> u64 {
         let d = self.cyl.abs_diff(cyl);
         if d == 0 { return t; }
-        let total = ms(seek_ms(d));
-        // [FIT] bang-bang: settle ts = 5.1 ms after the stop; below 273
-        // cylinders the reversal is half way through the moving time; above,
-        // the coast ends at its decelerate impulse.
-        let settle = ms(5.1);
-        let moving = total - settle;
-        let decel = if d < 273 { t + moving / 2 } else { t + moving - ms(0.893 * 273f64.sqrt() / 2.0) };
-        self.events.push(Event::Seek(Seek { start: t, decel, stop: t + moving, done: t + total, cylinders: d }));
+        let s = seek_event(t, d);
+        self.events.push(Event::Seek(s));
         self.cyl = cyl;
-        t + total
+        s.done
     }
 
     /// Put the heads on `c`, `h` from time `t`: seek or switch heads.
