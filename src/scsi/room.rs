@@ -73,7 +73,8 @@ impl FromStr for Place {
 /// f_mn = (pi/2) sqrt(D/rho h) ((m/a)^2 + (n/b)^2), D = E h^3/12(1-nu^2):
 /// 84, 170, 249, 313, 336 Hz...; screwed edges and ribs stiffen it, so
 /// the four kept are moved up: 180, 260, 340, 470 Hz, damped (plastic,
-/// Q 8). The walls pass sound by the mass law, 20 log(f m) - 47 dB
+/// bolted: Q 2.5, a thock of a few ms [INF: Maddy's ear, 2026-10-25]).
+/// The walls pass sound by the mass law, 20 log(f m) - 47 dB
 /// for m = 2.6 kg/m^2: 15 dB down at 500 Hz, 27 at 2 kHz, 6 dB/octave,
 /// a one-pole low-pass at WALL_HZ; the vents and seams leak the whole
 /// band at LEAK.
@@ -91,7 +92,7 @@ pub struct CaseParams {
 }
 
 pub const CASE_40SC: CaseParams = CaseParams {
-    panels: [(180.0, 8.0, 1.0), (260.0, 8.0, 0.9), (340.0, 8.0, 0.8), (470.0, 8.0, 0.7)],
+    panels: [(180.0, 2.5, 1.0), (260.0, 2.5, 0.9), (340.0, 2.5, 0.8), (470.0, 2.5, 0.7)],
     panel_gain: 1.0,
     wall_hz: 150.0,
     leak: 0.12,
@@ -170,8 +171,8 @@ fn params(place: Place) -> Option<Params> {
             direct_hz: 12_000.0,
             taps: &[(0.24, 0.6), (2.3, 0.35), (4.4, 0.25), (7.6, 0.2)],
             taps_hz: 5_000.0,
-            rt60: 0.3,
-            wet: 0.25,
+            rt60: 0.25,
+            wet: 0.1,
             predelay_ms: 8.0,
             damp_hz: 4_000.0,
         }),
@@ -179,10 +180,10 @@ fn params(place: Place) -> Option<Params> {
         Place::Room => Some(Params {
             case: true,
             direct_hz: 10_000.0,
-            taps: &[(0.3, 0.5), (3.1, 0.4), (5.2, 0.35), (8.9, 0.3), (11.5, 0.25), (14.2, 0.2)],
+            taps: &[(0.3, 0.45), (3.1, 0.3), (5.2, 0.25), (8.9, 0.2), (11.5, 0.15), (14.2, 0.12)],
             taps_hz: 6_000.0,
-            rt60: 0.4,
-            wet: 0.5,
+            rt60: 0.3,
+            wet: 0.15,
             predelay_ms: 10.0,
             damp_hz: 5_000.0,
         }),
@@ -193,10 +194,10 @@ fn params(place: Place) -> Option<Params> {
         Place::UnderDesk => Some(Params {
             case: true,
             direct_hz: 2_500.0,
-            taps: &[(1.2, 0.7), (2.0, 0.5), (3.5, 0.4), (6.0, 0.3)],
+            taps: &[(1.2, 0.5), (2.0, 0.35), (3.5, 0.25), (6.0, 0.18)],
             taps_hz: 3_000.0,
-            rt60: 0.3,
-            wet: 0.45,
+            rt60: 0.25,
+            wet: 0.18,
             predelay_ms: 6.0,
             damp_hz: 3_000.0,
         }),
@@ -352,14 +353,15 @@ mod tests {
     }
 
     /// Every cased place rings on after the sound stops (reflections and
-    /// a reverb), and the ring dies: 60 dB down well before a second.
+    /// a reverb, kept low: 50-300 ms holds more than -40 dB of the
+    /// energy), and the ring dies: 60 dB down well before a second.
     #[test]
     fn room_the_reverb_rings_and_its_tail_decays() {
         for place in [Place::Desk, Place::Room, Place::UnderDesk] {
             let h = impulse(place, 1.5);
             let total = energy(&h, 0.0, 1.5);
             let tail = energy(&h, 0.05, 0.3);
-            assert!(tail > 1e-3 * total, "{place:?}: no reverb ({tail:e} of {total:e})");
+            assert!(tail > 1e-4 * total, "{place:?}: no reverb ({tail:e} of {total:e})");
             let late = energy(&h, 1.0, 1.5);
             assert!(late < 1e-6 * total, "{place:?}: still ringing after 1 s ({late:e} of {total:e})");
         }
@@ -367,18 +369,26 @@ mod tests {
 
     /// The case: its walls pass the low end and stop the top (the mass
     /// law, 6 dB/octave), so through it a 6 kHz tone loses at least 10 dB
-    /// more than a 300 Hz one; its panels ring in the low hundreds of Hz,
-    /// where the bare drive has nothing of its own.
+    /// more than a 300 Hz one. Its panels add a low thock (150-500 Hz up
+    /// at least 3 dB on the case without them) that is short [INF:
+    /// Maddy's ear, 2026-10-25, a busy drive ticks; Q 2.5, was 8]: the
+    /// case's response is 40 dB under its loudest millisecond by 15 ms.
     #[test]
-    fn room_the_case_dulls_the_top_and_its_panels_ring_low() {
-        let mut case = Case::new(CASE_40SC);
-        let h: Vec<f64> = (0..(FS * 0.5) as usize).map(|n| case.process(if n == 0 { 1.0 } else { 0.0 })).collect();
-        let db = |f: f64| 20.0 * gain(&h, f).log10();
-        assert!(db(300.0) - db(6000.0) >= 10.0, "300 Hz {:.1} dB, 6 kHz {:.1} dB", db(300.0), db(6000.0));
-        for &(f, _, _) in &CASE_40SC.panels {
-            let around = (db(f * 0.87) + db(f * 1.15)) / 2.0;
-            assert!(db(f) - around >= 3.0, "panel at {f} Hz: {:.1} dB vs {around:.1} dB around", db(f));
-        }
+    fn room_the_case_dulls_the_top_and_its_panels_thock_briefly() {
+        let response = |c: CaseParams| {
+            let mut case = Case::new(c);
+            (0..(FS * 0.5) as usize).map(|n| case.process(if n == 0 { 1.0 } else { 0.0 })).collect::<Vec<f64>>()
+        };
+        let h = response(CASE_40SC);
+        let bare = response(CaseParams { panel_gain: 0.0, ..CASE_40SC });
+        let db = |h: &[f64], f: f64| 20.0 * gain(h, f).log10();
+        assert!(db(&h, 300.0) - db(&h, 6000.0) >= 10.0, "300 Hz {:.1} dB, 6 kHz {:.1} dB", db(&h, 300.0), db(&h, 6000.0));
+        let band = |h: &[f64]| (15..50).map(|k| db(h, k as f64 * 10.0)).sum::<f64>() / 35.0;
+        assert!(band(&h) - band(&bare) >= 3.0, "the panels: {:.1} dB over {:.1}", band(&h), band(&bare));
+        let ms = (FS / 1000.0) as usize;
+        let e: Vec<f64> = h.chunks(ms).map(|c| c.iter().map(|v| v * v).sum()).collect();
+        let top = e.iter().cloned().fold(0.0, f64::max);
+        assert!(e[15] < top * 1e-4, "15 ms on: {:.1} dB", 10.0 * (e[15] / top).log10());
     }
 
     /// The same input, the same output, bit for bit.

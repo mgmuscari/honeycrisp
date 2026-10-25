@@ -98,8 +98,8 @@ A few entry numbers collide (two #1s, two #40s), so cite by author.
 
 - **Threadsnake can't write hard disks yet:** its writer needs multi-block
   bitmaps. That's a follow-up unit with its own write audit.
-- **The drive sound's resonator frequencies, and whether one tone
-  dominates,** are Maddy's ear call.
+- **The drive sound** (2026-10-25, after Maddy's ear): see "The drive's
+  sound, after review" below. Every level in it is [INF] and hers to set.
 - **The drive counts as already spun up at power-on;** cold spin-up and the
   calibration clicks happen only after STOP/START. Whether to make cold
   start the default is a feel call, for Maddy with the sound in hand.
@@ -113,3 +113,47 @@ A few entry numbers collide (two #1s, two #40s), so cite by author.
   - whether Honeycrisp boots a full GS/OS 5.0.x set is unknown.
 - **Next cards:** the CFFA v2.0; the ST225N stepper drive as a second
   mechanism.
+
+## The drive's sound, after review (2026-10-25)
+
+Maddy heard the first sound as artificial and buzzy: "a hard disk seeking
+quickly usually sounds more like a geiger counter full of rocks than
+buzzy"; "there's slop in the armatures... they click and clunk more than
+they buzz". What changed (src/scsi/acoustic.rs, src/scsi/room.rs):
+
+- **The bank's decays are short.** Same frequencies; Q 3.4/6.6/8.5/9.7
+  (tau 0.5-1.2 ms; it was Q 8-25, 2.3-3 ms). Close current steps now fuse
+  into one tick instead of ringing into a tone.
+- **The actuator has play (backlash).** A small simulation per seek
+  (`Slop`): the head stack is free in a clearance on the arm, the
+  mechanics' current profile drives the arm, and the stack crosses the
+  play whenever the force reverses. Each contact is a click (broadband
+  noise) and a clunk (a 320 Hz body, Q 1.5), scaled by the closing speed.
+  Seeks of 1-2 cylinders don't cross it (one tick from their steps);
+  ten and more clunk, hardest just after a reversal; the start clunks or
+  not depending on the last seek's direction. Seek::inward was added to
+  scsi::mech for this. Its parameters (crossing time 1.5 ms, damping,
+  restitution 0.35, the settle's push 0.5 x 0.8 ms) are [INF].
+- **The click dominates the ring.** Under a tenth of a long seek's energy
+  lies within 10% of the bank's modes (it was 0.76).
+- **The places stay dry.** Panels at Q 2.5 (were 8); reverb wet 0.10 /
+  0.15 / 0.18 for desk / room / under-desk (were 0.25 / 0.5 / 0.45), RT60
+  0.25-0.3 s; the room's and the under-desk cavity's early reflections
+  lowered.
+
+Measured (seeded busy stream, 60 seeks a second; bare):
+
+| | before | after |
+|---|---|---|
+| most prominent spectral line over its neighbourhood (Welch) | 16-17 dB at 2.1/3.4 kHz | 3-4 dB (none) |
+| share of 1 ms windows within 30 dB of the loudest | 0.64-0.68 | 0.40-0.47 |
+| 2-cylinder seek, 8 ms after its last event | -30 dB | -77 dB |
+
+Pins restated, each for a stated reason:
+- #39.1 (onsets at the current steps) is now "every onset is at a step or
+  a contact, and the strongest contact is heard": the steps' own ticks
+  are quieter than the clunk a reversal sets off a crossing later.
+- The bank's fixed-pitch regression pin now strikes the bank alone: the
+  source's clicks are noise by design.
+- The click's loudest moment stays at 0.142 (CLICK_GAIN 0.0075 -> 0.0115),
+  so the level Maddy set holds; the hum stays 34.9 dB under it.

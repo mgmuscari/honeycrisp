@@ -2,7 +2,9 @@
 //! (examples/scsi_demo) headless, types `import seekdemo`, logs every
 //! mechanism event the drive makes, then renders the drive's sound alone
 //! (no IIgs audio) from the first seek after the typing, once per
-//! listening place, each normalised to the same loudness.
+//! listening place, each normalised to the same loudness. Then a busy
+//! drive (a copy, a boot: rapid seeks from a seeded draw, paced by the
+//! mechanics) for each place: 5-busy-<place>.wav.
 //!
 //!   cargo run --release --example scsi_demo -- DIR
 //!   cargo run --release --example drivesound -- DIR/SEEKDEMO.hda OUT_DIR [SECONDS]
@@ -10,6 +12,7 @@
 //! Writes OUT_DIR/<name>.wav (16-bit mono at the host rate).
 use honeycrisp::machine::Machine;
 use honeycrisp::scsi::acoustic::Acoustic;
+use honeycrisp::scsi::mech::{seek_event, Event, Seek};
 use honeycrisp::scsi::room::Place;
 use honeycrisp::sound::OUT_RATE;
 use honeycrisp::timing::TICKS_PER_SECOND;
@@ -17,7 +20,7 @@ use std::io::Write;
 
 /// The loudness every file is brought to: the RMS above ~150 Hz (so the
 /// hum doesn't set it), in dBFS.
-const TARGET_DBFS: f64 = -34.0;
+const TARGET_DBFS: f64 = -42.0;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -47,14 +50,49 @@ fn main() {
     let events = m.scsi_mut().unwrap().event_log().to_vec();
     let typed = typed_at.expect("never typed");
     let first = events.iter().filter_map(|e| match e {
-        honeycrisp::scsi::mech::Event::Seek(s) if s.start as f64 > typed => Some(s.start),
+        Event::Seek(s) if s.start as f64 > typed => Some(s.start),
         _ => None,
     }).min().expect("no seek after the typing");
     let t0 = first as f64 - 0.5 * TICKS_PER_SECOND as f64;
     eprintln!("{} events; rendering {secs} s from the first seek after the typing", events.len());
     std::fs::create_dir_all(&a[2]).unwrap();
-    for (name, mut acoustic) in places() {
-        for &e in &events { acoustic.push(e); }
+    for (name, acoustic) in places() {
+        render(&a[2], &name, acoustic, &events, t0, secs);
+    }
+    // The busy drive, from the same start.
+    let busy = busy(first, secs);
+    for p in Place::ALL {
+        render(&a[2], &format!("5-busy-{}", p.name()), Acoustic::with_place(p), &busy, t0, secs);
+    }
+}
+
+/// A busy drive from `t` for `secs`: seeks mostly short (1-8 cylinders),
+/// some medium, a few long, each starting after the last is on track plus
+/// a rotational latency and a few blocks' transfer, now and then a pause
+/// (the host thinking). A seeded xorshift: the same file every time.
+fn busy(t: u64, secs: f64) -> Vec<Event> {
+    let mut x: u32 = 0x5EED_0001;
+    let mut u = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x >> 8) as f64 / (1u32 << 24) as f64 };
+    let ms = |m: f64| (m * TICKS_PER_SECOND as f64 / 1000.0) as u64;
+    let end = t + ms(secs * 1000.0);
+    let (mut t, mut cyl) = (t, 400i64);
+    let mut out = Vec::new();
+    while t < end {
+        let p = u();
+        let d = if p < 0.6 { 1 + (u() * 8.0) as i64 } else if p < 0.9 { 9 + (u() * 110.0) as i64 } else { 120 + (u() * 600.0) as i64 };
+        let to = if (cyl + d < 834 && u() < 0.5) || cyl - d < 0 { cyl + d } else { cyl - d };
+        let s = Seek { inward: to > cyl, ..seek_event(t, d as u32) };
+        out.push(Event::Seek(s));
+        cyl = to;
+        t = s.done + ms(u() * 16.4 + (1.0 + u() * 7.0) * 0.47);
+        if u() < 0.03 { t += ms(50.0 + u() * 250.0); }
+    }
+    out
+}
+
+fn render(dir: &str, name: &str, mut acoustic: Acoustic, events: &[Event], t0: f64, secs: f64) {
+    {
+        for &e in events { acoustic.push(e); }
         let n = (secs * OUT_RATE as f64) as usize;
         let mut out = vec![0.0f32; n];
         // In blocks, as the machine's frame end does.
@@ -66,7 +104,7 @@ fn main() {
         let loud = loudness(&out);
         let g = 10f64.powf(TARGET_DBFS / 20.0) / loud;
         let peak = out.iter().fold(0f32, |p, v| p.max(v.abs())) as f64 * g;
-        let path = std::path::Path::new(&a[2]).join(format!("{name}.wav"));
+        let path = std::path::Path::new(dir).join(format!("{name}.wav"));
         write_wav(&path, &out, g);
         eprintln!("{}: gain {:+.1} dB, peak {:.1} dBFS", path.display(), 20.0 * g.log10(), 20.0 * peak.log10());
     }
