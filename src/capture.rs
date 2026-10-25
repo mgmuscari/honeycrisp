@@ -17,6 +17,8 @@ mod cg {
         pub fn CGDisplayHideCursor(display: u32) -> i32;
         pub fn CGDisplayShowCursor(display: u32) -> i32;
         pub fn CGMainDisplayID() -> u32;
+        pub fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
+        pub fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -70,33 +72,60 @@ pub fn content_pointer(ns_window: *mut std::ffi::c_void) -> Option<(f64, f64, f6
     { let _ = ns_window; None }
 }
 
+/// The global cursor through CoreGraphics. Where there is none, it never
+/// moves, and capture never starts.
+struct Host;
+
+impl honeycrisp::frontend::HostCursor for Host {
+    fn cursor(&mut self) -> (f64, f64) {
+        #[cfg(target_os = "macos")]
+        { let p = cg::cursor(); (p.x, p.y) }
+        #[cfg(not(target_os = "macos"))]
+        { (0.0, 0.0) }
+    }
+    fn warp(&mut self, p: (f64, f64)) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            cg::CGWarpMouseCursorPosition(cg::CGPoint { x: p.0, y: p.1 });
+            // A warp disconnects the mouse from the cursor for the local
+            // events suppression interval (0.25 s by default): the hand's
+            // movement is dropped. Reconnect at once.
+            cg::CGAssociateMouseAndMouseCursorPosition(1);
+        }
+        let _ = p;
+    }
+}
+
+/// macOS's default local events suppression interval, put back on release.
+#[cfg(target_os = "macos")]
+const SUPPRESSION_DEFAULT: f64 = 0.25;
+
 #[derive(Default)]
 pub struct Capture {
-    #[cfg(target_os = "macos")]
-    anchor: Option<cg::CGPoint>,
-    /// Sub-pixel remainders carried between frames.
-    frac: (f64, f64),
+    rel: honeycrisp::frontend::RelMouse,
 }
 
 impl Capture {
     pub fn active(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        { self.anchor.is_some() }
-        #[cfg(not(target_os = "macos"))]
-        { false }
+        self.rel.active()
     }
 
     /// Toggle capture. Returns false where it isn't supported.
     pub fn toggle(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         unsafe {
-            match self.anchor.take() {
-                Some(_) => { cg::CGDisplayShowCursor(cg::CGMainDisplayID()); }
-                None => {
-                    self.anchor = Some(cg::cursor());
-                    self.frac = (0.0, 0.0);
-                    cg::CGDisplayHideCursor(cg::CGMainDisplayID());
-                }
+            if self.rel.active() {
+                self.rel.end();
+                cg::CGSetLocalEventsSuppressionInterval(SUPPRESSION_DEFAULT);
+                cg::CGDisplayShowCursor(cg::CGMainDisplayID());
+            } else {
+                // Captured, the cursor is warped back every frame it moves;
+                // with the default interval each warp would swallow the
+                // next quarter second of the hand's movement, so the
+                // pointer never moved (2026-10-25). No suppression.
+                cg::CGSetLocalEventsSuppressionInterval(0.0);
+                self.rel.begin(&mut Host);
+                cg::CGDisplayHideCursor(cg::CGMainDisplayID());
             }
             true
         }
@@ -104,20 +133,10 @@ impl Capture {
         { false }
     }
 
-    /// Movement since the last call, in host points, scaled by `sx`, `sy`.
-    pub fn take_delta(&mut self, sx: f64, sy: f64) -> (i32, i32) {
-        #[cfg(target_os = "macos")]
-        if let Some(a) = self.anchor {
-            let p = cg::cursor();
-            unsafe { cg::CGWarpMouseCursorPosition(a); }
-            let fx = (p.x - a.x) * sx + self.frac.0;
-            let fy = (p.y - a.y) * sy + self.frac.1;
-            let (dx, dy) = (fx.trunc(), fy.trunc());
-            self.frac = (fx - dx, fy - dy);
-            return (dx as i32, dy as i32);
-        }
-        let _ = (sx, sy);
-        (0, 0)
+    /// One frame of captured movement, in host points scaled by `sx`, `sy`,
+    /// to the guest's mouse with the button (RelMouse::frame).
+    pub fn frame(&mut self, sx: f64, sy: f64, adb: &mut honeycrisp::adb::Adb, button: bool) {
+        self.rel.frame(&mut Host, sx, sy, adb, button);
     }
 }
 
@@ -126,3 +145,4 @@ impl Drop for Capture {
         if self.active() { self.toggle(); }
     }
 }
+
