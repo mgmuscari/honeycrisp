@@ -136,6 +136,61 @@ impl CursorLatch {
     }
 }
 
+/// The host's global cursor, as mouse capture sees it: where it is, and
+/// putting it back. On macOS that is CoreGraphics (src/capture.rs).
+pub trait HostCursor {
+    fn cursor(&mut self) -> (f64, f64);
+    fn warp(&mut self, p: (f64, f64));
+}
+
+/// Captured (relative) mouse: the host cursor is pinned at an anchor and
+/// each frame's movement away from it goes to the guest as ADB reports.
+#[derive(Default)]
+pub struct RelMouse {
+    anchor: Option<(f64, f64)>,
+    /// Movement not yet sent, in guest units: the sub-pixel part, and
+    /// whatever didn't fit in the reports so far.
+    owed: (f64, f64),
+}
+
+impl RelMouse {
+    pub fn active(&self) -> bool { self.anchor.is_some() }
+
+    /// Pin the cursor where it is. The anchor is where a warp really puts
+    /// it: macOS reads the cursor back fractional but warps to whole
+    /// points (truncating), and an anchor between the two read as the same
+    /// movement every frame: a drift with the mouse still.
+    pub fn begin(&mut self, host: &mut impl HostCursor) {
+        let p = host.cursor();
+        host.warp((p.0.round(), p.1.round()));
+        self.anchor = Some(host.cursor());
+        self.owed = (0.0, 0.0);
+    }
+
+    pub fn end(&mut self) { self.anchor = None; }
+
+    /// One frame: movement since the last, in host points scaled by `sx`,
+    /// `sy`, owed to the guest's mouse and sent with the button. Like a
+    /// real ADB mouse it reports once the last report has been read, at
+    /// most -64..63 a report, and keeps the rest for the next.
+    pub fn frame(&mut self, host: &mut impl HostCursor, sx: f64, sy: f64, adb: &mut crate::adb::Adb, button: bool) {
+        let Some(a) = self.anchor else { return };
+        let p = host.cursor();
+        // A warp holds the hand's movement off for a while on macOS (local
+        // events suppression): warp only what moved.
+        if p != a { host.warp(a); }
+        self.owed.0 += (p.0 - a.0) * sx;
+        self.owed.1 += (p.1 - a.1) * sy;
+        if !adb.mouse_idle() { return; }
+        let dx = self.owed.0.trunc().clamp(-64.0, 63.0);
+        let dy = self.owed.1.trunc().clamp(-64.0, 63.0);
+        self.owed = (self.owed.0 - dx, self.owed.1 - dy);
+        if dx != 0.0 || dy != 0.0 || button != adb.mouse_button() {
+            adb.mouse_move(dx as i32, dy as i32, button);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +320,112 @@ mod tests {
         for _ in 0..t.hold { m.sys.adb.modifiers = 0; t.tick(&mut m); }
         assert_eq!(m.sys.adb.modifiers, CONTROL | COMMAND | OPTION, "held to the last frame");
         assert_eq!((t.wait, t.hold), (0, 0));
+    }
+
+    /// The host cursor as CoreGraphics behaves, measured on macOS
+    /// 2026-10-24: positions read back fractional (-1709.207), but a warp
+    /// lands on whole points, truncated toward zero (300.6 -> 300,
+    /// -1708.75 -> -1708).
+    struct CgLike { at: (f64, f64) }
+    impl HostCursor for CgLike {
+        fn cursor(&mut self) -> (f64, f64) { self.at }
+        fn warp(&mut self, p: (f64, f64)) { self.at = (p.0.trunc(), p.1.trunc()); }
+    }
+
+    /// The guest reading up to `n` reports: the summed deltas, decoded
+    /// from the 7-bit two's-complement bytes it sees at $C024.
+    fn guest_reads(adb: &mut crate::adb::Adb, n: usize) -> (i32, i32) {
+        let s7 = |b: u8| ((b << 1) as i8 >> 1) as i32;
+        let mut t = (0, 0);
+        for _ in 0..n {
+            if adb.mouse_idle() { break; }
+            t.0 += s7(adb.read_mouse());
+            t.1 += s7(adb.read_mouse());
+        }
+        t
+    }
+
+    /// Captured mouse fed `moves` (host points per frame), the guest
+    /// reading one report a frame, then idle frames to drain: where the
+    /// guest pointer ends relative to its start, and its path.
+    fn captured(start: (f64, f64), moves: &[(f64, f64)]) -> ((i32, i32), Vec<(i32, i32)>) {
+        let mut host = CgLike { at: start };
+        let mut adb = crate::adb::Adb::new();
+        let mut rel = RelMouse::default();
+        rel.begin(&mut host);
+        let (mut g, mut path) = ((0, 0), vec![]);
+        for &(dx, dy) in moves.iter().chain(std::iter::repeat_n(&(0.0, 0.0), 300)) {
+            host.at = (host.at.0 + dx, host.at.1 + dy);
+            rel.frame(&mut host, 1.0, 0.5, &mut adb, false);
+            let d = guest_reads(&mut adb, 1);
+            g = (g.0 + d.0, g.1 + d.1);
+            path.push(g);
+        }
+        (g, path)
+    }
+
+    const STARTS: [(f64, f64); 4] = [(-1709.207, -909.398), (300.6, 300.6), (512.5, 384.25), (400.0, 300.0)];
+
+    #[test]
+    fn a_still_captured_mouse_leaves_the_guest_pointer_still() {
+        // Maddy, 2026-10-25: captured, the pointer drifted right on its own.
+        for start in STARTS {
+            let (g, path) = captured(start, &vec![(0.0, 0.0); 600]);
+            assert_eq!(g, (0, 0), "from {start:?}: drifted, path {:?}", &path[..10]);
+        }
+    }
+
+    #[test]
+    fn captured_motion_arrives_whole_in_small_steps_and_bursts() {
+        for start in STARTS {
+            for dir in [1.0, -1.0] {
+                // 1000 points across in 5/16-point steps; in four bursts.
+                let fine = vec![(dir * 0.3125, 0.0); 3200];
+                assert_eq!(captured(start, &fine).0, (dir as i32 * 1000, 0), "fine, from {start:?}");
+                let bursts = vec![(dir * 250.0, 0.0); 4];
+                assert_eq!(captured(start, &bursts).0, (dir as i32 * 1000, 0), "bursts, from {start:?}");
+                // Down 400 points = 200 lines.
+                let down = vec![(0.0, dir * 100.0); 4];
+                assert_eq!(captured(start, &down).0, (0, dir as i32 * 200), "down, from {start:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_captured_mouse_is_not_warped() {
+        // Each warp holds the hand's movement off for a while (macOS's
+        // local events suppression): warp only what moved.
+        struct Count { at: (f64, f64), warps: usize }
+        impl HostCursor for Count {
+            fn cursor(&mut self) -> (f64, f64) { self.at }
+            fn warp(&mut self, p: (f64, f64)) { self.at = (p.0.trunc(), p.1.trunc()); self.warps += 1; }
+        }
+        let mut host = Count { at: (300.6, 300.6), warps: 0 };
+        let mut adb = crate::adb::Adb::new();
+        let mut rel = RelMouse::default();
+        rel.begin(&mut host);
+        let begun = host.warps;
+        for _ in 0..60 { rel.frame(&mut host, 1.0, 0.5, &mut adb, false); }
+        assert_eq!(host.warps, begun, "still: no warps");
+        host.at.0 += 3.0;
+        rel.frame(&mut host, 1.0, 0.5, &mut adb, false);
+        assert_eq!(host.warps, begun + 1, "moved: warped back");
+    }
+
+    #[test]
+    fn a_captured_circle_comes_back_to_where_it_began() {
+        // Radius 200 points in 360 one-degree steps (about 3.5 points each),
+        // on a 1/64-point grid as a mouse reports so the sums are exact.
+        let r = 200.0;
+        let q = |v: f64| (v * 64.0).round() / 64.0;
+        let pt = |i: usize| { let a = i as f64 * std::f64::consts::TAU / 360.0; (q(r * a.cos()), q(r * a.sin())) };
+        let moves: Vec<_> = (0..360).map(|i| { let (a, b) = (pt(i), pt(i + 1)); (b.0 - a.0, b.1 - a.1) }).collect();
+        for start in STARTS {
+            let (g, path) = captured(start, &moves);
+            assert_eq!(g, (0, 0), "from {start:?}");
+            // Halfway round: the far side of the circle, 400 across.
+            let far = path[180];
+            assert!((far.0 + 400).abs() <= 2 && far.1.abs() <= 2, "from {start:?}: halfway at {far:?}");
+        }
     }
 }
