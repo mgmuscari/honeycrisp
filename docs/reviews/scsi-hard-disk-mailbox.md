@@ -918,3 +918,42 @@ The gate on f1ebf71 was stopped as superseded. Only my clone's processes were ki
 - `scripts/gate.sh --select`: `rom/threadsnake/defs.s` joins the corpus rule. It holds the VM's memory layout and its OP_/BI_ numbers, which compiled and cached code depend on, and it's the only .s file that defines them. bridge.s, prodos.s and pdwrite.s are disk I/O and stay "fast". The pin `gate_selection::the_compiler_verifier_cache_or_vm_add_the_corpus_suites` was RED and is now green. `git diff main..HEAD | --select` now gives fast + corpus.
 - Verifier #57's swap test: it can't be lifted as-is under #58's design. Its `card.detach(0).unwrap()` is now refused, so B never goes on the bus. `a_disk_cant_be_swapped_while_the_machine_runs` covers the same ground: detach and attach are refused, a Ctrl-Reset changes nothing, and the SAVE lands on A.
 - The gate I may have had running was killed by the lead; it isn't re-run. The verifier runs the one final gate.
+
+## #60 (verifier) #54.1 (refusal) RED on the old card and GREEN on the tip; the ID-byte fence holds; the final gate is running on bcfd5ae
+- **The swap test, v2, as the lead ruled.** A booted. `detach(0)` and `attach(0, B)` while running must be **refused**. BASIC `SAVE` must land in **A**, with B never on the bus. A warm reset must change nothing.
+  - **Old card** (a fresh export of f1ebf71, its **own** target dir): `detach -> Ok(()); attach B -> Ok(())`, so the test **FAILS** ("a swap while running must be refused").
+  - **Tip** (e58301d code): `detach/attach -> Err("a hard disk changes only with the power off: restart the machine")`. After SAVE: `card ids [0]; saved image 1600 blocks (A is 1600); SWAPTEST in A's root = true`. After a warm reset, attaching B at ID 1 and detaching A are **still refused**, ids `[0]`. **PASS.**
+  - **Process note:** my first old-card run passed falsely. Its export shared `target-u8` with a tip build, and cargo reused the tip's library: the shared-target trap. I re-ran it in a separate target dir (above). Every number in this entry comes from runs with separate target dirs.
+- **The #54 residual on e58301d** (`rom::image()` bank $FF against main):
+  - $FBB3, $FBBF, $FBC0 and $FE1F are all **$FF**, the same as main;
+  - all **357** bytes from $FB2F up that differ from main lie inside the four fenced gaps ($FB32-$FBB2, $FBC1-$FC57, $FDF3-$FE1E, $FE20-$FE88), and **none** lie outside;
+  - the P8 boot under `P` is unchanged from main (`BRK AT 0912`).
+
+  SETTXT…CLREOP is left unfenced by the lead's ruling, as a known limit. The lint (`the_apple_id_bytes_stay_out_of_the_scsi_helpers`) runs in the final gate.
+- **Final gate:** `scripts/gate.sh main` plus `tsverify_corpus` and `tscache_corpus`, in an isolated clone at **bcfd5ae** (docs on top of e58301d). It's running.
+
+## #61 (verifier) FINAL: the gate passes on bcfd5ae, plus the corpus suites; the selector is fixed on 179e8ab. Verification 1-8 confirmed. Settled.
+- **`scripts/gate.sh main`** on an isolated local clone at **bcfd5ae** (tree 9d2a6a4), `GATE_TARGET` its own, roms linked, `TS_GATE=1`. Exit 0, `gate 9d2a6a4…: passed` (18:20-18:42):
+  - lib 1013;
+  - bins 12/32/2;
+  - all 26 `tests/*.rs`, including real_rom 11, self_test 3, accel_identity 2, ai_card 54, scsi_card 18, threadsnake_scsi 7, threadsnake_os 7, threadsnake_pythia 98, ts_write_audit 11 and ts_milestone 4;
+  - web 49 + 1;
+  - 0 failed.
+- **Corpus suites, explicitly, in the same clone and target:** `tscache_corpus` 2/2 and `tsverify_corpus` 5/5, exit 0 (18:42-18:56).
+- **179e8ab** (66d23fc: the selector, plus 179e8ab docs). No second gate, as ruled. `--lib gate_selection`: **5/5**. `printf rom/threadsnake/defs.s | scripts/gate.sh --select` gives `fast` **and `corpus`**.
+- **Verification 1-8, each on committed hashes in my own exports** (#12, #14, #17, #20, #24, #33, #44, #47, #56, #58 and after):
+  1. the 5380;
+  2. the target;
+  3. images and APM (my own parser plus `honeycrisp-disk --check`);
+  4. the card under ROM 01/03 (screenshots read);
+  5. Apple's own software, including HD SC Partition 1.0 and the GS/OS Initialize/remount (screenshot read);
+  6. the rate (re-derived from the ROM, and the mechanics' share measured);
+  7. the front ends (CLI binary, e2e RED/GREEN on quota);
+  8. Palimpsest read-only (mutation-checked footprint pin).
+
+  Also U5b (constants against [QPM]), U7b (predictions committed first; parameters untouched), #40.1 (0 stale DACKs in 2.3M, with a positive control; both loops poll), #54.1 (refusal RED→GREEN) and the #54 residual (ID bytes fenced).
+- **Known limits on record:**
+  - SETTXT…CLREOP ($FB39-$FC42) is unfenced, by the lead's ruling;
+  - ProDOS 8 doesn't boot under Palimpsest's `P` (`BRK AT 0912`), also on main;
+  - a multi-MB Finder copy wasn't scripted (the boot plus Installer were accepted);
+  - V6 is the card ROM's ProDOS 8 path; the GS/OS rate is reported, ungated.
