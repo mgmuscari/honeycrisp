@@ -56,6 +56,9 @@ pub struct ScsiCard {
     /// The seeks' lengths in cylinders as `mix_sound` takes them, while
     /// asked (the seek demo's headless check). Not bus-visible.
     seek_log: Option<Vec<u32>>,
+    /// Every mechanism event as `mix_sound` takes it, while asked (the
+    /// drive-sound renderer, examples/drivesound). Not bus-visible.
+    event_log: Option<Vec<crate::scsi::mech::Event>>,
     /// What the drives sound like (U7b): one box beside the computer.
     acoustic: crate::scsi::acoustic::Acoustic,
     /// The drives' volume, 0-100% (DEFAULT_DRIVE_VOLUME).
@@ -80,7 +83,7 @@ impl ScsiCard {
         if rom.len() != ROM_SIZE {
             return Err(format!("the SCSI card ROM is {ROM_SIZE} bytes, not {}", rom.len()));
         }
-        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, seek_log: None, acoustic: Default::default(), volume: DEFAULT_DRIVE_VOLUME, stale_dacks: 0, powered: false })
+        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, seek_log: None, event_log: None, acoustic: Default::default(), volume: DEFAULT_DRIVE_VOLUME, stale_dacks: 0, powered: false })
     }
 
     /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6), with
@@ -177,6 +180,7 @@ impl ScsiCard {
     pub fn mix_sound(&mut self, out: &mut [f32], t0: f64) {
         for (_, e) in self.drain_events() {
             if let (Some(log), crate::scsi::mech::Event::Seek(s)) = (self.seek_log.as_mut(), &e) { log.push(s.cylinders); }
+            if let Some(log) = self.event_log.as_mut() { log.push(e); }
             self.acoustic.push(e);
         }
         if self.volume > 0 {
@@ -206,6 +210,16 @@ impl ScsiCard {
     /// The seeks so far, in cylinders.
     pub fn seek_log(&self) -> &[u32] {
         self.seek_log.as_deref().unwrap_or(&[])
+    }
+
+    /// Start (or stop) logging the mechanisms' events as they're mixed.
+    pub fn log_events(&mut self, on: bool) {
+        self.event_log = on.then(Vec::new);
+    }
+
+    /// The events so far, each with its own ticks.
+    pub fn event_log(&self) -> &[crate::scsi::mech::Event] {
+        self.event_log.as_deref().unwrap_or(&[])
     }
 
     /// The timestamps so far.
@@ -562,5 +576,25 @@ mod tests {
         assert_eq!(c.seek_log().first(), Some(&2), "{:?} (then the prefetch's own)", c.seek_log());
         c.log_seeks(false);
         assert!(c.seek_log().is_empty());
+    }
+
+    /// The drive-sound renderer's view (examples/drivesound): while asked,
+    /// every mechanism event the mix takes, with its own ticks, so the
+    /// sound can be rendered again offline, sound on or off.
+    #[test]
+    fn scsi_card_logs_the_events_it_mixes_while_asked() {
+        let mut c = card();
+        c.attach(2, crate::prodos::build(&[], "SEEK", 1600).unwrap()).unwrap();
+        c.set_drive_volume(0);
+        c.log_events(true);
+        command(&mut c, 2, &[0x08, 0, (303u32 >> 8) as u8, 303u32 as u8, 1, 0]);
+        c.devsel(3, Some(Phase::DataIn as u8), 0);
+        c.devsel(2, Some(mode::DMA), 0);
+        c.devsel(7, Some(0), 0);
+        wait_drq(&mut c);
+        c.mix_sound(&mut [0.0; 16], 0.0);
+        assert!(matches!(c.event_log().first(), Some(crate::scsi::mech::Event::Seek(s)) if s.cylinders == 2), "{:?}", c.event_log());
+        c.log_events(false);
+        assert!(c.event_log().is_empty());
     }
 }
