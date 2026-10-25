@@ -109,3 +109,17 @@ fn a_write_to_a_hard_disk_is_refused_cleanly_and_changes_nothing() {
     assert!(!card.dirty(0), "nothing written");
     assert_eq!(card.save(0).unwrap().unwrap(), img, "the image as it was");
 }
+
+/// Reviewer #54 residual, lead #55: the SCSI helpers sit in the gaps
+/// between the monitor's entries, but the bytes Apple software reads to
+/// tell what machine it's on (the ID bytes $FBB3, $FBBF, $FBC0) and the
+/// IIgs's IDROUTINE ($FE1F) stay as they were on main: the gaps' $FF
+/// filler, never the helpers' code.
+#[test]
+fn the_apple_id_bytes_stay_out_of_the_scsi_helpers() {
+    let img = honeycrisp::rom::image().unwrap();
+    let at = |a: usize| img[a - honeycrisp::rom::ROM_BASE as usize];
+    for a in [0xFF_FBB3, 0xFF_FBBF, 0xFF_FBC0, 0xFF_FE1F] {
+        assert_eq!(at(a), 0xFF, "${:04X} as main has it", a & 0xFFFF);
+    }
+}

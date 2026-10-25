@@ -1492,41 +1492,6 @@ msg_hint:
 ; The SCSI card's hard disks (scsi U8): its SmartPort units 1-5 are units
 ; 3-7. Everything goes through bridge.s spcall, the card's own entry.
 
-; The card's partitions read into the table, once a reset (a hard disk
-; isn't swapped): each unit the card has gets its name read (vt_read,
-; through sc_rdblk), the rest are no volume. No card: none.
-; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-sc_scan:
-        lda f:vt_ent+16*SC_FIRST
-        and #$00FF
-        cmp #$00FF
-        bne @x                  ; (read this reset)
-        jsr sc_count
-        bcc @n
-        lda #$0000
-@n:     pha                     ; (3,s: the card's units)
-        lda #SC_FIRST
-@u:     pha                     ; (1,s: the unit)
-        sec
-        sbc #SC_FIRST
-        cmp 3,s
-        bcs @none
-        lda 1,s
-        jsr vt_read
-        bra @nx
-@none:  lda 1,s
-        jsr vt_off
-        lda #$0000
-        M8
-        sta f:vt_ent,x
-        M16
-@nx:    pla
-        inc a
-        cmp #VT_UNITS
-        bcc @u
-        pla
-@x:     rts
-
 ; Carry clear, A = how many SmartPort units the card has (its STATUS of
 ; unit 0), at most SC_UNITS ([INF]: a disk with more partitions shows the
 ; first SC_UNITS); carry set: no card (it's looked for once a reset:
@@ -1571,6 +1536,46 @@ sc_count:
 @no:    sec
         rts
 
+        .assert * <= $FFFBB3, "the SCSI helpers run into the ID bytes at $FBB3"
+
+; (Past the ID bytes $FBB3, $FBBF and $FBC0, which Apple software reads to
+; tell what machine it's on: they stay as main has them, reviewer #54.)
+        .org $FFFBC1
+; The card's partitions read into the table, once a reset (a hard disk
+; isn't swapped): each unit the card has gets its name read (vt_read,
+; through sc_rdblk), the rest are no volume. No card: none.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sc_scan:
+        lda f:vt_ent+16*SC_FIRST
+        and #$00FF
+        cmp #$00FF
+        bne @x                  ; (read this reset)
+        jsr sc_count
+        bcc @n
+        lda #$0000
+@n:     pha                     ; (3,s: the card's units)
+        lda #SC_FIRST
+@u:     pha                     ; (1,s: the unit)
+        sec
+        sbc #SC_FIRST
+        cmp 3,s
+        bcs @none
+        lda 1,s
+        jsr vt_read
+        bra @nx
+@none:  lda 1,s
+        jsr vt_off
+        lda #$0000
+        M8
+        sta f:vt_ent,x
+        M16
+@nx:    pla
+        inc a
+        cmp #VT_UNITS
+        bcc @u
+        pla
+@x:     rts
+
 ; Block A of hard-disk unit pd_unit into PD_BUF (the card's READ BLOCK):
 ; A = 0, or the card's error (ProDOS's numbers: $27, $28, $2D).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
@@ -1605,6 +1610,30 @@ sc_rdblk:
 
 ; (In the gap between the monitor's COUT1 and SETKBD entries.)
         .org $FFFDF3
+
+; prodos.s's, moved here for bank $FF's room (scsi U8):
+
+; The lookup's unit := A (pd_unit); a name map kept from another unit's
+; folder is forgotten (pd_mkey is a folder's key block, which every
+; volume has).
+; Entry A16 I16; exit A16 I16.
+pd_setunit:
+        sta f:pd_unit
+        eor f:pd_munit
+        and #$00FF
+        beq @x
+        lda f:pd_unit
+        M8
+        sta f:pd_munit
+        M16
+        lda #$0000
+        sta f:pd_mkey
+@x:     rts
+
+        .assert * <= $FFFE1F, "the SCSI helpers run into IDROUTINE at $FE1F"
+
+; (Past $FE1F, the IIgs's IDROUTINE: as main has it, reviewer #54.)
+        .org $FFFE20
 
 ; pd_blk's: carry clear when pd_unit isn't a hard disk (pd_blk goes on);
 ; else block 3,s (pd_blk's 1,s) read by the card, cached as pd_blk caches
@@ -1653,25 +1682,6 @@ sc_ro:
         sta f:pd_ferr
         sec
         rts
-
-; prodos.s's, moved here for bank $FF's room (scsi U8):
-
-; The lookup's unit := A (pd_unit); a name map kept from another unit's
-; folder is forgotten (pd_mkey is a folder's key block, which every
-; volume has).
-; Entry A16 I16; exit A16 I16.
-pd_setunit:
-        sta f:pd_unit
-        eor f:pd_munit
-        and #$00FF
-        beq @x
-        lda f:pd_unit
-        M8
-        sta f:pd_munit
-        M16
-        lda #$0000
-        sta f:pd_mkey
-@x:     rts
 
 ; Unit A's '/NAME' not in sys.path (its name changed, or went).
 vt_unsync:
