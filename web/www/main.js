@@ -437,7 +437,8 @@ function applyLook() {
   emu.set_audio_faults(faultList(S.audio));
   // Kept by the core for the SCSI card, which goes in with the first hard disk.
   emu.set_drive_volume(S.driveVolume);
-  try { emu.set_drive_place(S.drivePlace); } catch { emu.set_drive_place(store.DEFAULTS.drivePlace); }
+  // Never chosen (null): the core's default stands.
+  if (S.drivePlace) { try { emu.set_drive_place(S.drivePlace); } catch { /* unknown: keep the default */ } }
 }
 
 async function startAudio(ac) {
@@ -852,8 +853,10 @@ async function preferences() {
     const volRange = ui.el("input", { type: "range", min: 0, max: 100, step: 1, value: draft.driveVolume, "aria-label": "Drive sound volume" });
     volRange.title = "The hard disks' seeks and spindle, beside the IIgs's own audio. 50% is as tuned; 0 is silent.";
     volRange.addEventListener("input", () => { draft.driveVolume = Number(volRange.value); ui.setText(volText, `${draft.driveVolume}%`); });
-    const places = JSON.parse(drive_places()).map((p) => [p.name, p.label]);
-    const placePop = ui.popup(places, draft.drivePlace, (v) => { draft.drivePlace = v; }, "Drive sound place");
+    const placeList = JSON.parse(drive_places());
+    const places = placeList.map((p) => [p.name, p.label]);
+    const placeNow = draft.drivePlace ?? placeList.find((p) => p.default).name;
+    const placePop = ui.popup(places, placeNow, (v) => { draft.drivePlace = v; }, "Drive sound place");
     placePop.title = "Where the drive is heard from: alone and dry, or in the 40SC's case on the desk, in a small room, or under the desk.";
     const driveSound = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Drive Sound")), ui.el("div", { class: "row" }, volRange, volText), ui.el("div", { class: "row" }, placePop));
     const files = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Files")),

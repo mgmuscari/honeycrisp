@@ -59,7 +59,7 @@ test("the drives' sound is 50% unless set (Preferences > Drive Sound)", async ()
   assert.equal(store.DEFAULTS.driveVolume, 50);
 });
 
-test("the drives are heard from the desk unless set (Preferences > Drive Sound)", async () => {
+test("the drives' place follows the core's default unless chosen (Preferences > Drive Sound)", async () => {
   const store = await import("../www/store.js");
-  assert.equal(store.DEFAULTS.drivePlace, "desk");
+  assert.equal(store.DEFAULTS.drivePlace, null);
 });

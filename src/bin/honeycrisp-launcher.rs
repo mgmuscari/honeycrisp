@@ -223,9 +223,10 @@ struct Config {
     /// The hard disks' sound, 0-100% (50: as tuned; 0: off).
     #[serde(default = "default_drive_volume")]
     drive_volume: u8,
-    /// Where the hard disks are heard from (scsi::room::Place's name).
-    #[serde(default = "default_drive_place")]
-    drive_place: String,
+    /// Where the hard disks are heard from (scsi::room::Place's name);
+    /// None: never chosen, so the default, whatever it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_place: Option<String>,
     ram_kb: usize,
     joystick: bool,
     /// The monitor look (display only; the agent sees clean pixels).
@@ -357,7 +358,7 @@ impl Config {
             scsi_rom: None,
             scsi_slot: default_scsi_slot(),
             drive_volume: default_drive_volume(),
-            drive_place: default_drive_place(),
+            drive_place: None,
             ram_kb: 1152,
             joystick: false,
             crt: Monitor::Clean,
@@ -487,6 +488,11 @@ fn default_drive_place() -> String {
     honeycrisp::scsi::room::Place::default().name().into()
 }
 
+/// The place a config hears its drives from: its choice, or the default.
+fn drive_place(cfg: &Config) -> String {
+    cfg.drive_place.clone().unwrap_or_else(default_drive_place)
+}
+
 /// What a hard-disk file is: a partitioned disk, a ProDOS volume, a blank.
 fn describe_hd(path: &str) -> String {
     let Ok(d) = std::fs::read(path) else { return "missing".into() };
@@ -540,7 +546,7 @@ fn hd_args(cfg: &Config) -> Result<Vec<String>, String> {
     if let Some(r) = &cfg.scsi_rom { a.extend(["--scsi-rom".into(), r.clone()]); }
     if cfg.scsi_slot != default_scsi_slot() { a.extend(["--scsi-slot".into(), cfg.scsi_slot.to_string()]); }
     if cfg.drive_volume != default_drive_volume() { a.extend(["--drive-volume".into(), cfg.drive_volume.to_string()]); }
-    if cfg.drive_place != default_drive_place() { a.extend(["--drive-place".into(), cfg.drive_place.clone()]); }
+    if drive_place(cfg) != default_drive_place() { a.extend(["--drive-place".into(), drive_place(cfg)]); }
     Ok(a)
 }
 
@@ -1153,11 +1159,12 @@ impl App {
                         .on_hover_text("The hard disks' seeks and spindle, mixed beside the IIgs's own audio. 50% is as tuned; 0 is silent.");
                     if r.changed() { changed = true; }
                     use honeycrisp::scsi::room::Place;
-                    let shown = cfg.drive_place.parse::<Place>().map_or(cfg.drive_place.clone(), |p| p.label().into());
+                    let now = drive_place(cfg);
+                    let shown = now.parse::<Place>().map_or(now.clone(), |p| p.label().into());
                     egui::ComboBox::from_id_salt("drive_place").selected_text(shown).show_ui(ui, |ui| {
                         for p in Place::ALL {
-                            if ui.selectable_label(cfg.drive_place == p.name(), p.label()).clicked() && cfg.drive_place != p.name() {
-                                cfg.drive_place = p.name().into();
+                            if ui.selectable_label(now == p.name(), p.label()).clicked() && now != p.name() {
+                                cfg.drive_place = Some(p.name().into());
                                 changed = true;
                             }
                         }
@@ -2066,26 +2073,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A config that never chose a place follows the default (under the
+    /// desk, Maddy's pick, 2026-10-25), even after it's saved; a chosen
+    /// one is kept and passed unless it is the default.
     #[test]
     fn the_drive_place_is_saved_and_passed_with_the_hard_disks() {
         let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
         let o: Saved = serde_json::from_str(old).unwrap();
-        assert_eq!(o.configs[0].drive_place, "desk", "older settings: the default");
+        assert_eq!(o.configs[0].drive_place, None, "older settings: never chose");
+        assert_eq!(drive_place(&o.configs[0]), "under-desk");
         let dir = std::env::temp_dir().join(format!("hc-dplace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.hda");
         std::fs::write(&a, [0u8; 1024]).unwrap();
         let mut cfg = Config::new("dp");
-        cfg.drive_place = "room".into();
+        assert_eq!(cfg.drive_place, None, "a new config follows the default");
+        let saved: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.drive_place, None, "and still does once saved");
+        cfg.drive_place = Some("room".into());
         assert!(hd_args(&cfg).unwrap().is_empty(), "no hard disk: no card, no flags");
         cfg.hard_disks[0] = Some(a.to_string_lossy().into_owned());
         cfg.hd_fresh[0] = true;
         assert!(hd_args(&cfg).unwrap().ends_with(&["--drive-place".into(), "room".into()]));
-        cfg.drive_place = "desk".into();
+        cfg.drive_place = Some("under-desk".into());
         assert!(!hd_args(&cfg).unwrap().contains(&"--drive-place".to_string()), "the default needs no flag");
-        cfg.drive_place = "under-desk".into();
+        cfg.drive_place = None;
+        assert!(!hd_args(&cfg).unwrap().contains(&"--drive-place".to_string()));
+        cfg.drive_place = Some("desk".into());
         let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(back.drive_place, "under-desk");
+        assert_eq!(back.drive_place.as_deref(), Some("desk"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -198,10 +198,10 @@ await sleep(200);
 check("the slider reaches the running card", (await vol()) === 30, String(await vol()));
 check("and is saved in settings", (await page$(`() => JSON.parse(localStorage.getItem("honeycrisp.settings")).driveVolume`)) === 30);
 
-// Preferences > Drive Sound's place: the desk by default; a popup, saved
+// Preferences > Drive Sound's place: under the desk by default; a popup, saved
 // in settings, reaching the running card.
 const place = () => page$(`() => window.honeycrisp.drivePlace`);
-check("the drives heard from the desk by default", (await place()) === "desk", String(await place()));
+check("the drives heard from under the desk by default", (await place()) === "under-desk", String(await place()));
 await act("prefs");
 await until("the Drive Sound place popup", `() => !!document.querySelector('button.popup[aria-label="Drive sound place"]')`);
 await page$(`() => { document.querySelector('button.popup[aria-label="Drive sound place"]').click(); return true; }`);

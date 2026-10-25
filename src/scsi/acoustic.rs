@@ -43,8 +43,8 @@
 //! The drive is a box beside the computer, so this is mixed into the
 //! host's output after the IIgs's own audio stage, not through it. It is
 //! heard from a place (scsi::room: the 40SC's case, the air, the room;
-//! by default the case on the desk); the bank and its pins are the
-//! source's, heard bare.
+//! by default the case under the desk), each trimmed to the bare drive's
+//! loudness; the bank and its pins are the source's, heard bare.
 
 use super::mech::{accel_time, Event, Seek};
 use super::room::{Path, Place};
@@ -330,8 +330,8 @@ pub struct Acoustic {
     spindle_on: bool,
     /// The spindle's 1x amplitude for IDLE_RMS.
     a1: f64,
-    /// Where it's heard from, the path there, and the path's gain (the
-    /// idle drive at IDLE_RMS in every place).
+    /// Where it's heard from, the path there, and the path's gain (its
+    /// loudness trim).
     place: Place,
     path: Path,
     path_gain: f64,
@@ -468,22 +468,23 @@ impl Acoustic {
     }
 }
 
-/// The gain that brings the idle drive heard from `place` to the bare
-/// drive's level: the RMS of a second of the idle source through the path
-/// against the source's own (the first 0.3 s skipped, while the reverb
-/// fills).
-fn path_gain(place: Place) -> f64 {
-    if place == Place::Bare {
-        return 1.0;
+/// Each place's level trim, dB [INF: loudness-matched to bare,
+/// 2026-10-25]: at one volume setting a busy drive (spindle on) measures
+/// the same RMS above 150 Hz in every place as bare, within 1 dB
+/// (acoustic_every_place_is_as_loud_as_the_bare_drive). The case and the
+/// room change the sound, not its level. (Before, the places were matched
+/// on the idle hum, which left the clicks under the desk ~23 dB quieter.)
+fn trim_db(place: Place) -> f64 {
+    match place {
+        Place::Bare => 0.0,
+        Place::Desk => -5.7,
+        Place::Room => -5.7,
+        Place::UnderDesk => -0.2,
     }
-    let mut src = vec![0.0f32; FS as usize];
-    Acoustic::bare().render(&mut src, 0.0);
-    let mut path = Path::new(place);
-    let heard: Vec<f64> = src.iter().map(|&v| path.process(v as f64)).collect();
-    let skip = (FS * 0.3) as usize;
-    let rms = |x: &mut dyn Iterator<Item = f64>| x.map(|v| v * v).sum::<f64>();
-    let (a, b) = (rms(&mut src[skip..].iter().map(|&v| v as f64)), rms(&mut heard[skip..].iter().copied()));
-    (a / b).sqrt()
+}
+
+fn path_gain(place: Place) -> f64 {
+    fmath::exp64(trim_db(place) * std::f64::consts::LN_10 / 20.0)
 }
 
 /// [R] A seek's current steps and their sizes (the jerk excites the
@@ -687,14 +688,29 @@ mod tests {
 
     #[test]
     fn acoustic_the_spindle_sits_at_the_rotation_rate_and_its_idle_level() {
-        // #39.4, #39.6
-        let mut a = Acoustic::new();
+        // #39.4, #39.6 (the source: bare)
+        let mut a = Acoustic::with_place(Place::Bare);
         let mut out = vec![0.0; (FS * 1.0) as usize];
         a.render(&mut out, 0.0);
         let f = fundamental(&out);
         assert!((f - 61.03).abs() <= 0.5, "{f}");
         let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
         assert!((rms - IDLE_RMS).abs() <= 0.15 * IDLE_RMS, "{rms}");
+    }
+
+    /// A regression pin on a consequence, not a choice: matched to the
+    /// bare drive's clicks, the 40SC under the desk hums about 5 dB over
+    /// IDLE_RMS (0.0044): the case and the floor keep the low end the
+    /// occlusion takes off the clicks. (Before the loudness match the
+    /// places were matched on the hum instead.)
+    #[test]
+    fn acoustic_under_the_desk_the_hum_sits_5_db_over_the_bare_drives() {
+        let mut a = Acoustic::with_place(Place::UnderDesk);
+        let mut out = vec![0.0; (FS * 1.0) as usize];
+        a.render(&mut out, 0.0);
+        let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+        let db = 20.0 * (rms / IDLE_RMS).log10();
+        assert!((db - 5.0).abs() <= 1.0, "{db:+.1} dB ({rms})");
     }
 
     #[test]
@@ -723,7 +739,7 @@ mod tests {
     fn acoustic_the_hum_sits_34_db_under_a_reversal_and_the_click_is_unchanged() {
         let (o, _) = seek_sound(100);
         let peak = o.iter().fold(0f32, |m, x| m.max(x.abs())) as f64;
-        let mut a = Acoustic::new();
+        let mut a = Acoustic::with_place(Place::Bare);
         let mut out = vec![0.0; FS as usize];
         a.render(&mut out, 0.0);
         let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
@@ -846,18 +862,44 @@ mod tests {
         assert!((-35.0..=-20.0).contains(&db), "2-8 kHz at {db:.1} dB re the idle RMS");
     }
 
-    /// Every place hears the idle drive at IDLE_RMS (Maddy's level for
-    /// the hum is the level at her ear, wherever the box is); the clicks
-    /// follow the path. The default place is the 40SC on the desk.
+    /// RMS above 150 Hz (a second-order high-pass): the loudness the
+    /// places are matched on (examples/drivesound's).
+    fn loudness(x: &[f32]) -> f64 {
+        let w = std::f64::consts::TAU * 150.0 / FS;
+        let (c, sn) = (w.cos(), w.sin());
+        let al = sn / std::f64::consts::SQRT_2;
+        let (b0, b1, b2) = ((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0);
+        let (a0, a1, a2) = (1.0 + al, -2.0 * c, 1.0 - al);
+        let (mut x1, mut x2, mut y1, mut y2, mut sum) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &v in x {
+            let v = v as f64;
+            let y = (b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+            (x2, x1, y2, y1) = (x1, v, y1, y);
+            sum += y * y;
+        }
+        (sum / x.len() as f64).sqrt()
+    }
+
+    /// At one volume setting every place is as loud as the bare drive
+    /// (a busy drive, spindle on, RMS above 150 Hz), within 1 dB: the
+    /// case and the room change the sound, not its level [INF:
+    /// loudness-matched to bare, 2026-10-25]. The default place is under
+    /// the desk (Maddy's pick, 2026-10-25).
     #[test]
-    fn acoustic_every_place_hears_the_idle_drive_at_the_idle_level() {
-        assert_eq!(Acoustic::new().place(), Place::Desk);
-        for place in Place::ALL {
+    fn acoustic_every_place_is_as_loud_as_the_bare_drive() {
+        assert_eq!(Acoustic::new().place(), Place::UnderDesk);
+        let loud = |place| {
             let mut a = Acoustic::with_place(place);
-            let mut out = vec![0.0; FS as usize];
-            a.render(&mut out, 0.0);
-            let rms = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
-            assert!((rms - IDLE_RMS).abs() <= 0.1 * IDLE_RMS, "{place:?}: {rms}");
+            for s in busy(150, 11) { a.push(Event::Seek(s)); }
+            let mut out = vec![0.0; (FS * 3.0) as usize];
+            a.render(&mut out, T0 as f64);
+            loudness(&out)
+        };
+        let bare = loud(Place::Bare);
+        let dbs = [Place::Desk, Place::Room, Place::UnderDesk].map(|p| (p, 20.0 * (loud(p) / bare).log10()));
+        eprintln!("MEASURE {dbs:?}");
+        for (place, db) in dbs {
+            assert!(db.abs() <= 1.0, "{place:?}: {db:+.2} dB re the bare drive");
         }
     }
 

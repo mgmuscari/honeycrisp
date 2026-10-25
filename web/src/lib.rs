@@ -921,9 +921,10 @@ mod tests {
         let p: serde_json::Value = serde_json::from_str(&drive_places()).unwrap();
         let names: Vec<&str> = p.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["bare", "desk", "room", "under-desk"]);
-        assert_eq!(p.as_array().unwrap().iter().filter(|x| x["default"] == true).count(), 1);
+        let def: Vec<&str> = p.as_array().unwrap().iter().filter(|x| x["default"] == true).map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(def, ["under-desk"]);
         let mut e = palimpsest();
-        assert_eq!(e.drive_place(), "desk", "default");
+        assert_eq!(e.drive_place(), "under-desk", "default: Maddy's pick, 2026-10-25");
         e.set_drive_place("room").unwrap();
         assert!(e.set_drive_place("attic").is_err());
         e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();

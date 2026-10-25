@@ -27,11 +27,12 @@ pub enum Place {
     /// The drive alone, dry: the source (scsi::acoustic) as it is.
     Bare,
     /// In its 40SC case on the desk beside the computer, about 1 m away.
-    #[default]
     Desk,
     /// The 40SC on a desk in a small, live room, about 1.5 m away.
     Room,
-    /// The 40SC on the floor under the desk.
+    /// The 40SC on the floor under the desk: the default (Maddy's pick by
+    /// ear, 2026-10-25).
+    #[default]
     UnderDesk,
 }
 
@@ -333,11 +334,11 @@ mod tests {
     }
 
     #[test]
-    fn room_places_parse_by_name_and_the_desk_is_the_default() {
+    fn room_places_parse_by_name_and_under_the_desk_is_the_default() {
         for p in Place::ALL {
             assert_eq!(p.name().parse::<Place>(), Ok(p));
         }
-        assert_eq!(Place::default(), Place::Desk);
+        assert_eq!(Place::default(), Place::UnderDesk, "Maddy's pick, 2026-10-25");
         assert_eq!(Place::ALL.map(Place::label), ["Bare drive", "40SC on the desk", "40SC in a small room", "40SC under the desk"]);
         let e = "attic".parse::<Place>().unwrap_err();
         assert!(e.contains("bare, desk, room, under-desk"), "{e}");

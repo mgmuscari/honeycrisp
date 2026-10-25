@@ -157,3 +157,13 @@ Pins restated, each for a stated reason:
   source's clicks are noise by design.
 - The click's loudest moment stays at 0.142 (CLICK_GAIN 0.0075 -> 0.0115),
   so the level Maddy set holds; the hum stays 34.9 dB under it.
+
+**Maddy's pick (2026-10-25): under the desk**, now the default in the core,
+the launcher and the web. A config or browser that never chose a place
+stores none and follows the default. The places are now trimmed to the
+bare drive's loudness (a busy drive, RMS above 150 Hz, within 1 dB:
+desk and room -5.7 dB, under-desk -0.2 dB) instead of to the idle hum,
+which had left the clicks under the desk far quieter than what she'd been
+hearing. A consequence, pinned: under the desk the hum sits about 5 dB
+over IDLE_RMS (the case and floor keep the low end). The source pins and
+the card's volume test run on the bare drive.

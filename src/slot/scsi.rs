@@ -551,6 +551,9 @@ mod tests {
     fn scsi_card_drive_volume_scales_the_drives_sound() {
         let rms = |pct: Option<u8>| {
             let mut c = card();
+            // The bare drive: the level it was tuned at (the places are
+            // loudness-matched to it, scsi::acoustic).
+            c.set_drive_place(crate::scsi::room::Place::Bare);
             if let Some(p) = pct { c.set_drive_volume(p); }
             let mut out = vec![0.0f32; 24_000];
             c.mix_sound(&mut out, 0.0);
@@ -568,13 +571,13 @@ mod tests {
         assert_eq!(c.drive_volume(), 100, "clamped");
     }
 
-    /// Where the drives are heard from (scsi::room): the 40SC on the
-    /// desk by default; any place keeps the idle drive at its level.
+    /// Where the drives are heard from (scsi::room): the 40SC under the
+    /// desk by default.
     #[test]
-    fn scsi_card_drive_place_defaults_to_the_desk_and_can_change() {
+    fn scsi_card_drive_place_defaults_to_under_the_desk_and_can_change() {
         use crate::scsi::room::Place;
         let mut c = card();
-        assert_eq!(c.drive_place(), Place::Desk);
+        assert_eq!(c.drive_place(), Place::UnderDesk);
         c.set_drive_place(Place::Bare);
         assert_eq!(c.drive_place(), Place::Bare);
         let mut out = vec![0.0f32; 24_000];

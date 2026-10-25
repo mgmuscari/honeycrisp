@@ -46,8 +46,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
   --drive-volume N  the hard disks' sound, 0-100% (default 50; 0 is
                     --no-drive-sound)
   --drive-place P   where the hard disks are heard from: bare (the drive
-                    alone, dry), desk (in the 40SC's case beside you; the
-                    default), room (a small live room), under-desk
+                    alone, dry), desk (in the 40SC's case beside you),
+                    room (a small live room), under-desk (the default)
   --scsi-slot N     the SCSI card's slot (default 7, the boot scan's first)
   --scsi-rom FILE   the card's ROM, 341-0437-A (default roms/341-0437-A.bin);
                     the card is fitted only when a hard disk is given
@@ -1480,8 +1480,8 @@ mod tests {
     fn the_drive_place_is_named_and_reaches_the_card() {
         use honeycrisp::scsi::room::Place;
         let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
-        assert_eq!(p(&[]).unwrap().drive_place, Place::Desk);
-        assert_eq!(p(&["--drive-place", "under-desk"]).unwrap().drive_place, Place::UnderDesk);
+        assert_eq!(p(&[]).unwrap().drive_place, Place::UnderDesk);
+        assert_eq!(p(&["--drive-place", "desk"]).unwrap().drive_place, Place::Desk);
         let e = p(&["--drive-place", "attic"]).err().unwrap();
         assert!(e.contains("bare, desk, room, under-desk"), "{e}");
         if !std::path::Path::new("roms/341-0437-A.bin").exists() { return; }
