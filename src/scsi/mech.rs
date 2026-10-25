@@ -116,6 +116,8 @@ pub struct Seek {
     pub stop: u64,
     pub done: u64,
     pub cylinders: u32,
+    /// Toward the higher cylinders (the spindle, on the ProDrive [INF]).
+    pub inward: bool,
 }
 
 /// [FIT] A seek of `d` cylinders from `t`: bang-bang, settle ts = 5.1 ms
@@ -126,7 +128,7 @@ pub fn seek_event(t: u64, d: u32) -> Seek {
     let total = ms(seek_ms(d));
     let moving = total - ms(5.1);
     let decel = if d < 273 { t + moving / 2 } else { t + moving - accel_time() };
-    Seek { start: t, decel, stop: t + moving, done: t + total, cylinders: d }
+    Seek { start: t, decel, stop: t + moving, done: t + total, cylinders: d, inward: true }
 }
 
 /// [FIT] The accelerate phase at the velocity cap: b·√273/2 ms.
@@ -195,7 +197,7 @@ impl Mech {
     fn seek(&mut self, t: u64, cyl: u32) -> u64 {
         let d = self.cyl.abs_diff(cyl);
         if d == 0 { return t; }
-        let s = seek_event(t, d);
+        let s = Seek { inward: cyl > self.cyl, ..seek_event(t, d) };
         self.events.push(Event::Seek(s));
         self.cyl = cyl;
         s.done
@@ -349,6 +351,19 @@ mod tests {
         let floor = overhead() + ms(seek_ms(278));
         assert!(t >= floor && t <= floor + REV_TICKS + REV_TICKS / 35 + 1, "{} ms", to_ms(t));
         assert!(matches!(m.events[0], Event::Seek(Seek { cylinders: 278, .. })));
+    }
+
+    /// A seek knows its direction (the sound's backlash: which face of
+    /// the actuator's play the parts end up against).
+    #[test]
+    fn mech_a_seek_knows_its_direction() {
+        let mut m = Mech::new(Geometry::PRODRIVE_40S_BLOCKS);
+        m.read(0, 278 * 105, 1);
+        let t = m.read(1_000_000_000, 0, 1)[0];
+        m.read(t + 1, 500 * 105, 1);
+        let dirs: Vec<bool> = m.events.iter().filter_map(|e| match e { Event::Seek(s) => Some(s.inward), _ => None }).collect();
+        assert_eq!(dirs[..3], [true, false, true], "{dirs:?}");
+        assert!(seek_event(0, 5).inward, "a bare seek_event goes inward");
     }
 
     #[test]
