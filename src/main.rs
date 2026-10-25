@@ -1030,10 +1030,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         let button = window.get_mouse_down(MouseButton::Left);
         if capture.active() {
             // Raw relative movement: 1 point = 1 pixel across, half a line down.
-            let (dx, dy) = capture.take_delta(1.0, 0.5);
-            if dx != 0 || dy != 0 || button != m.sys.adb.mouse_button() {
-                m.sys.adb.mouse_move(dx, dy, button);
-            }
+            capture.frame(1.0, 0.5, &mut m.sys.adb, button);
             if let Some(v) = cursor.want(false) { window.set_cursor_visibility(v); }
         } else if let Some((x, y, ww, wh, inside)) = host_pointer(&window) {
             // Absolute pointer: map the host pointer to a buffer pixel (the

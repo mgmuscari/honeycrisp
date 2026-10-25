@@ -181,6 +181,50 @@ fn gsos_pointer_follows_absolute_host_position() {
     }
 }
 
+/// The host cursor as CoreGraphics behaves (measured 2026-10-24): read
+/// back fractional, warped to whole points truncated toward zero.
+struct CgLike { at: (f64, f64) }
+impl honeycrisp::frontend::HostCursor for CgLike {
+    fn cursor(&mut self) -> (f64, f64) { self.at }
+    fn warp(&mut self, p: (f64, f64)) { self.at = (p.0.trunc(), p.1.trunc()); }
+}
+
+#[test]
+fn gsos_pointer_follows_captured_relative_motion_without_drift() {
+    // Maddy, 2026-10-25: captured, the pointer drifted right on its own.
+    let Some(mut m) = load("roms/rom01.bin", "roms/gsos604_System.Disk.po") else { return };
+    for _ in 0..8000 { m.run_frame(); }
+    let bx = honeycrisp::video::BORDER_X as i32;
+    let by = honeycrisp::video::BORDER_Y as i32;
+    for _ in 0..30 { m.mouse_to(bx + 320, by + 100, false); m.run_frame(); }
+    let home = m.guest_pointer().unwrap();
+    assert_eq!(home, (320, 100));
+    // Her window sat on a display left of the main one: negative points.
+    let mut host = CgLike { at: (-1709.207, -909.398) };
+    let mut rel = honeycrisp::frontend::RelMouse::default();
+    rel.begin(&mut host);
+    let mut run = |m: &mut Machine, host: &mut CgLike, moves: &[(f64, f64)]| {
+        for &(dx, dy) in moves.iter().chain(std::iter::repeat_n(&(0.0, 0.0), 60)) {
+            host.at = (host.at.0 + dx, host.at.1 + dy);
+            rel.frame(host, 1.0, 0.5, &mut m.sys.adb, false);
+            m.run_frame();
+        }
+        m.guest_pointer().unwrap()
+    };
+    assert_eq!(run(&mut m, &mut host, &vec![(0.0, 0.0); 600]), home, "ten seconds still");
+    // 200 right in quarter points, then back; in bursts, then back.
+    let right = run(&mut m, &mut host, &vec![(0.25, 0.0); 800]);
+    assert!(right.0 > home.0 && right.1 == home.1, "right: {right:?}");
+    assert_eq!(run(&mut m, &mut host, &vec![(-0.25, 0.0); 800]), home, "and back left");
+    let burst = run(&mut m, &mut host, &vec![(100.0, 0.0); 2]);
+    assert_eq!(burst, right, "bursts go as far as small steps");
+    assert_eq!(run(&mut m, &mut host, &vec![(-100.0, 0.0); 2]), home);
+    // Down 120 points = 60 lines, and up.
+    let down = run(&mut m, &mut host, &vec![(0.0, 0.5); 240]);
+    assert!(down.1 > home.1 && down.0 == home.0, "down: {down:?}");
+    assert_eq!(run(&mut m, &mut host, &vec![(0.0, -0.5); 240]), home, "and back up");
+}
+
 /// The Finder area left of the icons, where System.Disk's window opens.
 fn window_area(m: &Machine) -> Vec<u32> {
     let (bx, by) = (honeycrisp::video::BORDER_X, honeycrisp::video::BORDER_Y);
