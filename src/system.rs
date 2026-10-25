@@ -137,11 +137,28 @@ impl System {
         }
     }
 
-    /// Plug `card` into slot `n` (1-7). The card sees power-on reset.
-    pub fn insert_card(&mut self, n: usize, mut card: Card) {
+    /// Plug `card` into slot `n` (1-7). The card sees power-on reset. A
+    /// slot that already holds a card is refused, never replaced (scsi
+    /// mailbox #5): every front end reports this one error.
+    pub fn insert_card(&mut self, n: usize, mut card: Card) -> Result<(), String> {
+        if !(1..=7).contains(&n) {
+            return Err(format!("there is no slot {n}: slots are 1-7"));
+        }
+        if self.slots[n].is_some() {
+            return Err(format!("slot {n} already holds a card"));
+        }
         card.reset();
         self.slots[n] = Some(card);
         self.mem.slot_cards |= 1 << n;
+        Ok(())
+    }
+
+    /// Take slot `n`'s card out (a swap is a remove, then an insert).
+    pub fn remove_card(&mut self, n: usize) -> Option<Card> {
+        let card = self.slots.get_mut(n)?.take()?;
+        self.mem.slot_cards &= !(1 << n);
+        if self.mem.c8_owner == Some(n as u8) { self.mem.c8_owner = None; }
+        Some(card)
     }
 
     /// Slot n for a $C090-$C0FF address, if its card is selected.
@@ -1043,7 +1060,7 @@ mod tests {
     #[test]
     fn a_cracked_slot_buffer_bit_garbles_card_traffic() {
         let mut s = with_board(crate::board::Site::SlotData { bit: 0 });
-        s.insert_card(4, Box::new(Ff));
+        s.insert_card(4, Box::new(Ff)).unwrap();
         s.write(0x00_C02D, 0x10); // slot 4: the card, not internal
         assert_eq!(s.read(0x00_C400), 0xFE, "bit 0 floats at the slot bus's last level");
         assert_eq!(s.read(0x00_C0C0), 0xFE);

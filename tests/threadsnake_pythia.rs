@@ -13,7 +13,7 @@ fn rig(actions: Vec<Action>) -> (Repl, AuditLog) {
     let echo = Echo::scripted(actions.into_iter().map(Event::Propose));
     let card = Pythia::with_backend(4, Box::new(echo));
     let audit = card.audit();
-    r.m.sys.insert_card(4, Box::new(card));
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
     r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10); // slot 4: the card
     (r, audit)
 }
@@ -159,7 +159,7 @@ fn driving(actions: Vec<Action>, line: &str) -> (Repl, Seen, AuditLog) {
     let script = Script { out: actions.into_iter().map(Event::Propose).collect(), answer: b"forty-two".to_vec(), seen: seen.clone() };
     let card = Pythia::with_backend(4, Box::new(script));
     let audit = card.audit();
-    r.m.sys.insert_card(4, Box::new(card));
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
     r.type_line(line);
     (r, seen, audit)
 }
@@ -380,7 +380,7 @@ fn a_launch_goal_longer_than_a_frame_is_served_whole() {
     let mut r = Repl::boot().unwrap();
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: [Event::Propose(Action::State)].into(), answer: vec![], seen: seen.clone() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)).with_debugger(true)));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)).with_debugger(true))).unwrap();
     r.exec("", 100).unwrap();
     let _w = honeycrisp::pythia_host::start_palimpsest(&mut r.m, 4, &goal);
     run_until(&mut r, 3000, |r| !results(&seen).is_empty() || screen(&r.m).iter().any(|l| l.contains("card error")));
@@ -491,7 +491,7 @@ fn attached(before: &[&str], actions: Vec<Action>) -> (Repl, Seen) {
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: actions.into_iter().map(Event::Propose).collect(), answer: vec![], seen: seen.clone() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
     r.exec("", 100).unwrap(); // (the prompt looks for the card as it starts)
     r.m.sys.slots[4].as_mut().unwrap().request_attach();
     (r, seen)
@@ -513,7 +513,7 @@ fn attach_waits_for_the_running_program() {
     r.exec("i = 0", 100).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: [Event::Propose(eval("i"))].into(), answer: vec![], seen: seen.clone() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
     r.type_line("while i < 30000: i += 1");
     r.type_line("");
     r.m.sys.slots[4].as_mut().unwrap().request_attach();
@@ -567,7 +567,7 @@ fn the_prompt_looks_at_slot_4_rarely() {
     r.frames(5);
     assert_eq!(slot4_duty(&mut r).0, 0, "no card: never");
     let script = Script { out: VecDeque::new(), answer: vec![], seen: Arc::default() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
     r.exec("", 100).unwrap();
     r.frames(5);
     let (on, n) = slot4_duty(&mut r);
@@ -649,11 +649,12 @@ fn no_queued_key_is_taken_after_kill() {
     use honeycrisp::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_TAIL};
     let mut r = Repl::boot().unwrap();
     let card = || Box::new(Pythia::with_backend(4, Box::new(Echo::default())));
-    r.m.sys.insert_card(4, card());
+    r.m.sys.insert_card(4, card()).unwrap();
     r.exec("", 100).unwrap(); // (the prompt looks for the card as it starts)
     let line = b"print(6*7)\r";
     for k in 0..1500u32 {
-        r.m.sys.insert_card(4, card());
+        r.m.sys.remove_card(4);
+        r.m.sys.insert_card(4, card()).unwrap();
         let tail = r.m.sys.read(KEYQ_TAIL as u32) as u16;
         for (i, &c) in line.iter().enumerate() {
             r.m.sys.write((KEYQ_BUF + (tail + i as u16) % 16) as u32, c);
@@ -702,7 +703,7 @@ fn a_kill_mid_line_then_the_users_return_runs_nothing() {
     use honeycrisp::rom::{KEYQ_BUF, KEYQ_TAIL};
     for keys in [&[&b"print(77"[..]][..], &[b"if 1:\r", b"    print(78)\r"]] {
         let mut r = Repl::boot().unwrap();
-        r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+        r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default())))).unwrap();
         r.exec("", 100).unwrap();
         for part in keys {
             // (the queue holds 15: a part at a time)
@@ -747,7 +748,7 @@ fn a_foreign_ksw_hook_runs_once_when_a_killed_key_is_dropped() {
     let syms = honeycrisp::asm::assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap().symbols;
     let keyin = (syms["keyin"] & 0xFFFF) as u16;
     let mut r = Repl::boot().unwrap();
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default())))).unwrap();
     r.type_line("monitor()");
     r.frames(30); // (at the monitor's `*`, KSW = KEYIN)
     // the hook at $0300: inc $0310; jsr KEYIN; rts
@@ -782,7 +783,7 @@ fn serve_returns_when_the_session_ends_and_the_next_attaches() {
     let out = [Event::Propose(exec("print('one')\nprint('two')")), Event::Propose(eval("6 * 7")),
         Event::Tokens { text: b"all done".to_vec(), last: true }].into();
     let script = Script { out, answer: vec![], seen: seen.clone() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
     r.exec("", 100).unwrap();
     r.m.sys.slots[4].as_mut().unwrap().request_attach();
     run_until(&mut r, 3000, |r| String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("all done"));
@@ -858,7 +859,7 @@ fn pausing(events: Vec<Event>, line: &str) -> (Repl, Seen, Pauses) {
     let pauses = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: events.into_iter().collect(), answer: b"forty-two".to_vec(), seen: seen.clone() };
     let card = Pythia::with_backend(4, Box::new(Pausing { script, pauses: pauses.clone() }));
-    r.m.sys.insert_card(4, Box::new(card));
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
     r.type_line(line);
     (r, seen, pauses)
 }
@@ -1505,7 +1506,7 @@ fn debugging(events: Vec<Event>) -> (Repl, Seen, Pauses) {
     let pauses = Arc::new(Mutex::new(Vec::new()));
     let script = Script { out: events.into_iter().collect(), answer: vec![], seen: seen.clone() };
     let card = Pythia::with_backend(4, Box::new(Pausing { script, pauses: pauses.clone() })).with_debugger(true);
-    r.m.sys.insert_card(4, Box::new(card));
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
     r.exec("", 100).unwrap();
     (r, seen, pauses)
 }
@@ -1543,7 +1544,7 @@ fn an_uncaught_error_pauses_for_the_debugger_and_ctrl_c_lets_it_go() {
     assert_eq!(r.exec("print(6 * 7)", 200).unwrap().text, "42\n");
 
     let mut off = Repl::boot().unwrap();
-    off.m.sys.insert_card(4, Box::new(Pythia::new(4)));
+    off.m.sys.insert_card(4, Box::new(Pythia::new(4))).unwrap();
     off.exec("", 100).unwrap();
     off.load_program(FIN_ZDIV).unwrap();
     assert_eq!(off.exec("run()", 300).unwrap().text, "fin\nZeroDivisionError: integer division or modulo by zero\n");
@@ -1631,7 +1632,7 @@ fn a_programs_breakpoint_waits_for_f6_and_continue_goes_on() {
     assert!(tx.ends_with("after 1\n>>> "), "{tx:?}");
 
     let mut off = Repl::boot().unwrap();
-    off.m.sys.insert_card(4, Box::new(Pythia::new(4)));
+    off.m.sys.insert_card(4, Box::new(Pythia::new(4))).unwrap();
     off.exec("", 100).unwrap();
     off.load_program(prog).unwrap();
     assert_eq!(off.exec("run()", 300).unwrap().text, "after 41\n");
@@ -1718,7 +1719,7 @@ fn kill_stops_a_long_disk_read_within_a_block() {
         answer: vec![], seen };
     let card = Pythia::with_backend(4, Box::new(script));
     let audit = card.audit();
-    r.m.sys.insert_card(4, Box::new(card));
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
     r.type_line("pythia().serve()");
     run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
     r.frames(300);
@@ -1754,7 +1755,7 @@ fn kill_stops_a_long_disk_read_before_the_cards_reset_at_any_phase() {
             answer: vec![], seen };
         let card = Pythia::with_backend(4, Box::new(script));
         let audit = card.audit();
-        r.m.sys.insert_card(4, Box::new(card));
+        r.m.sys.insert_card(4, Box::new(card)).unwrap();
         r.type_line("pythia().serve()");
         run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
         r.frames(w);
@@ -1789,7 +1790,7 @@ fn kill_stops_a_long_3_5_read_within_a_block() {
         answer: vec![], seen };
     let card = Pythia::with_backend(4, Box::new(script));
     let audit = card.audit();
-    r.m.sys.insert_card(4, Box::new(card));
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
     r.type_line("pythia().serve()");
     run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
     run_until(&mut r, 1500, |r| r.m.sys.iwm.drives35[0].motor_on());
@@ -1820,7 +1821,7 @@ fn kill_stops_a_cold_recalibration_within_a_fifth_of_a_second() {
         answer: vec![], seen };
     let card = Pythia::with_backend(4, Box::new(script));
     let audit = card.audit();
-    r.m.sys.insert_card(4, Box::new(card));
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
     r.type_line("pythia().serve()");
     run_until(&mut r, 2000, |_| audit.entries().iter().filter(|e| matches!(e, AuditEntry::Code { .. })).count() == 2);
     run_until(&mut r, 200, |r| r.m.sys.read(0x00_6A10) == 0xFF && r.m.sys.iwm.motor_on() && r.m.sys.iwm.half_track[0] == 0);
@@ -1866,7 +1867,7 @@ fn a_steer_outside_a_session_closes_then_answers_then_cancels() {
         let script = Script { out: [Event::Propose(Action::Frames), Event::Propose(steer)].into_iter().collect(),
             answer: vec![], seen: Arc::new(Mutex::new(Vec::new())) };
         let card = Pythia::with_backend(4, Box::new(Ordered { script, log: log.clone() })).with_debugger(true);
-        r.m.sys.insert_card(4, Box::new(card));
+        r.m.sys.insert_card(4, Box::new(card)).unwrap();
         r.exec("", 100).unwrap();
         run_program(&mut r, prog);
         r.m.sys.slots[4].as_mut().unwrap().request_attach();
@@ -2376,7 +2377,7 @@ fn an_agent_looks_around_and_saves_a_program_it_wrote() {
     let script = Script { out: [exec("print('len' in dir(__builtins__), 'k' in dir())"), exec("k = 1\nprint('k' in dir(), len(dir(__builtins__)) > 90)"),
         exec("import iigs\nhelp(iigs.note)"), exec("src = 'def twice(n):\\n    return n * 2\\n'\nsave('mine', src)"), exec("import mine\nprint(mine.twice(21))")]
         .into_iter().map(Event::Propose).collect(), answer: b"".to_vec(), seen: seen.clone() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
     r.type_line("pythia().serve()");
     run_until(&mut r, 20000, |_| results(&seen).len() >= 5);
     let res = results(&seen);
@@ -2404,7 +2405,7 @@ fn an_agent_hands_back_on_the_text_screen() {
     let script = Script { out: [Event::Propose(exec("import iigs\niigs.shr(320)\niigs.fill(0, 0, 319, 199, 3)")),
         Event::Tokens { text: b"Made it. Run it: import art".to_vec(), last: true }].into_iter().collect(),
         answer: b"".to_vec(), seen: seen.clone() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
     r.type_line("pythia().agent('draw')");
     run_until(&mut r, 20000, |r| screen(&r.m).iter().any(|l| l.contains("Run it: import art")));
     r.frames(30);
@@ -2424,7 +2425,7 @@ fn a_served_session_hands_back_on_the_text_screen() {
     let script = Script { out: [Event::Propose(exec("import iigs\niigs.shr(320)")),
         Event::Tokens { text: b"Run it: import art".to_vec(), last: true }].into_iter().collect(),
         answer: b"".to_vec(), seen: seen.clone() };
-    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script))));
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
     r.type_line("pythia().serve()");
     run_until(&mut r, 20000, |r| screen(&r.m).iter().any(|l| l.contains("Run it: import art")));
     r.frames(30);

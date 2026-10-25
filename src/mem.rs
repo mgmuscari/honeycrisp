@@ -124,7 +124,11 @@ impl Memory {
             let n = (a >> 8) as u8 & 7;
             if self.card_selected(n) { return Target::Slot(n, a); }
         } else if let Some(n) = self.c8_owner {
-            if self.card_selected(n) { return Target::Slot(n, a); }
+            // The owner was a selected card when its $Cn00 was touched; a
+            // later $C02D change doesn't take the window back (the Apple
+            // SCSI card's ROM, bank 12 FN_8C, runs from $CFxx while it
+            // clears its own $C02D bit; slot.rs c800_window_outlives_...).
+            return Target::Slot(n, a);
         }
         internal
     }

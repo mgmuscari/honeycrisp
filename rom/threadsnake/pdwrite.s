@@ -1126,13 +1126,13 @@ pw_slot:
 ; A writer's session (pd_wchk, which its natives set after pd_begin):
 ; pd_entry's chain rule is on. Else carry set, A = $27: a writer entry
 ; that forgot the flag fails closed, never walks a chain tolerantly
-; (reviewer #107).
+; (reviewer #107). A hard disk's volume: A = $2B (bridge.s sc_ro).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 pw_wonly:
         lda f:pd_wchk
         beq @no
-        clc
-        rts
+        jmp sc_ro               ; a hard disk's volume: $2B, Errno 30, before
+                                ; anything is read (scsi U8, lead #49)
 @no:    lda #$0027
         sec
         rts

@@ -12,6 +12,7 @@
 //! slot's $Cn00 page was touched last, and an access to $CFFF releases it.
 
 pub mod pythia;
+pub mod scsi;
 
 /// A peripheral card. Each access method is one bus cycle of the matching
 /// select line; `write` is `Some(v)` on a write cycle, and the returned byte
@@ -91,6 +92,10 @@ pub trait SlotCard {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+    /// The same, mutable (attach, detach and save a SCSI card's disks).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 pub type Card = Box<dyn SlotCard + Send>;
@@ -147,7 +152,7 @@ mod tests {
     fn sys() -> System {
         let mut s = System::new(vec![0xEE; 0x2_0000], 2);
         s.reset();
-        s.insert_card(4, Box::new(Plain::default()));
+        s.insert_card(4, Box::new(Plain::default())).unwrap();
         s
     }
 
@@ -199,6 +204,43 @@ mod tests {
         s.read(0x00_C400);
         s.write(0x00_C006, 0);
         assert_eq!(s.read(0x00_C800), 0xEE, "INTCXROM $C4xx access doesn't arm the card");
+    }
+
+    #[test]
+    fn c800_window_outlives_a_c02d_change() {
+        // The Apple SCSI card's ROM (341-0437-A bank 12 FN_8C) runs from
+        // $CF62-$CF9D, writes $54 to $C02D (slot 4's bit set here, but
+        // the card's own bit clear) and reads it back, then restores it.
+        // It works on a real IIgs, so the window belongs to the card whose
+        // $Cn00 was touched until $CFFF or another $Cn00, whatever $C02D
+        // says meanwhile.
+        let mut s = sys();
+        s.write(0x00_C02D, 0x10);
+        s.read(0x00_C400);
+        s.write(0x00_C800, 0x42);
+        s.write(0x00_C02D, 0x00);
+        assert_eq!(s.read(0x00_C800), 0x42, "still the card's");
+        assert_eq!(s.read(0x00_C400), 0xEE, "its $Cn00 page is internal now");
+        assert_eq!(s.read(0x00_C800), 0xEE, "and that access took the window");
+        s.write(0x00_C02D, 0x10);
+        s.read(0x00_C400);
+        s.write(0x00_C006 + 1, 0);
+        assert_eq!(s.read(0x00_C800), 0xEE, "INTCXROM still wins");
+    }
+
+    #[test]
+    fn a_taken_slot_is_refused_not_replaced() {
+        // Mailbox #5: one seam refuses a conflict for every front end.
+        let mut s = sys();
+        let e = s.insert_card(4, Box::new(Plain::default())).unwrap_err();
+        assert!(e.contains("slot 4"), "{e}");
+        s.write(0x00_C02D, 0x10);
+        assert_eq!(s.read(0x00_C0C0), 1, "the first card is still there (one reset)");
+        assert!(s.insert_card(5, Box::new(Plain::default())).is_ok());
+        assert!(s.remove_card(4).is_some(), "a swap is a remove, then an insert");
+        assert!(s.insert_card(4, Box::new(Plain::default())).is_ok());
+        assert!(s.remove_card(6).is_none());
+        assert!(s.insert_card(0, Box::new(Plain::default())).is_err(), "slots are 1-7");
     }
 
     #[test]

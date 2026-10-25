@@ -34,6 +34,12 @@ NM_MAX     = 16384          ; (an index fits a name cell's 14 bits: 4n + 2)
         .assert nm_ent + NM_MAX*2 <= nm_next && nm_next + NM_MAX*2 <= $060000, "the names' bank"
 ; bank $03: compiler tables, the REPL's source, the modules' state
 cp_cflags  = $030000        ; compiler.s: per unit (cp_lvl), its CF_* flags
+VT_UNITS   = 8              ; prodos.s's units: 0, slot 6 drive 1; 1, 2,
+                            ; the 3.5" drives; 3-7, the SCSI card's
+                            ; SmartPort units 1-5 (scsi U8; here, before
+                            ; bridge.s's and pdwrite.s's uses)
+SC_FIRST   = 3              ; the first hard-disk unit
+SC_UNITS   = VT_UNITS - SC_FIRST
 cp_imn     = $030300        ; compiler.s cp_import: a dotted name's parts
 cp_imb     = cp_imn + 2     ; (bytes) and their name indices (CP_IM_MAX);
 cp_imc     = cp_imb + CP_IM_MAX*2 ; `from`'s names to bind (bytes),

@@ -26,7 +26,7 @@ fn gsos(rom: &str, card: Pythia) -> Option<Machine> {
         return None;
     };
     let mut m = Machine::new(normalize_rom(r), 18);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.insert_disk(0, &d, disk).unwrap();
     Some(m)
 }
@@ -57,7 +57,7 @@ fn driver_machine(src: &str, card: Pythia) -> Machine {
         .unwrap_or_else(|e| panic!("{}", e.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")))
         .bytes;
     let mut m = Machine::new(rom, 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     m
 }
@@ -442,7 +442,7 @@ kill:   sta $C0C9
     let card = Pythia::with_backend(4, Box::new(echo));
     let audit = card.audit();
     let mut m = Machine::new(img.bytes, 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     let mut n = 0;
     while m.cpu.pc != kill_pc {
@@ -493,7 +493,7 @@ reset:  sep #$30
     let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(switch);
     let audit = card.audit();
     let mut m = Machine::new(rom, 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     use honeycrisp::cpu::Bus;
     m.sys.write(0xC02D, 0x10);
@@ -539,7 +539,7 @@ fn c6_caps_grant_needs_the_challenge_and_revokes_with_zero() {
     let _serial = serial();
     use honeycrisp::cpu::Bus;
     let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
-    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true))).unwrap();
     m.sys.write(0xC02D, 0x10);
     arm_dma(&mut m, 4);
     let c = m.sys.read(0xC0C7);
@@ -667,7 +667,7 @@ fn c8_http_backend_streams_without_stalling_frames() {
     };
     let rom = honeycrisp::asm::assemble(&chat_driver(), 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let mut m = Machine::new(rom, 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     let (worst_frame, total) = run_timed(&mut m, Duration::from_secs(20));
     assert!(m.cpu.stopped, "driver never saw the last chunk ({total:?})");
@@ -769,7 +769,7 @@ fn sec_dma_cannot_touch_io_or_its_bank_register() {
     let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
     let audit = card.audit();
     let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.sys.write(0xC02D, 0x10);
     arm_dma(&mut m, 4);
     m.sys.write(0xC037, 0x00);
@@ -832,7 +832,7 @@ reset:  sei
     let card = Pythia::with_backend(4, Box::new(echo)).with_dma_switch(true);
     let audit = card.audit();
     let mut m = Machine::new(rom, 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     run_until_stopped(&mut m, 600);
     assert_eq!(m.sys.read(0xC0C8), 0, "an injected key granted DMA");
@@ -868,7 +868,7 @@ fn c9_vision_tap_is_pull_based() {
     }
     let st = Arc::new(Mutex::new(State::default()));
     let mut m = Machine::new(vec![0xEA; 0x2_0000], 2);
-    m.sys.insert_card(4, Box::new(Pull(st.clone())));
+    m.sys.insert_card(4, Box::new(Pull(st.clone()))).unwrap();
     m.reset();
     for _ in 0..600 { m.run_frame(); }
     assert_eq!(st.lock().unwrap().calls, 0, "idle card copied frames");
@@ -913,7 +913,7 @@ reset:  sep #$30
     let rom = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let run = |card: Option<Grabber>| {
         let mut m = Machine::new(rom.clone(), 2);
-        if let Some(c) = card { m.sys.insert_card(4, Box::new(c)); }
+        if let Some(c) = card { m.sys.insert_card(4, Box::new(c)).unwrap(); }
         m.reset();
         m.sys.io_log = Some(vec![]);
         for _ in 0..3 { m.run_frame(); }
@@ -978,7 +978,7 @@ fn c10_http_vision_request_carries_the_frame_as_png() {
     use std::time::Duration;
     let (url, got) = slow_sse_server(Duration::ZERO, &["OK"]);
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision()))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision())))).unwrap();
     m.reset();
     for _ in 0..3 { m.run_frame(); }
     ask(&mut m.sys, op::PROMPT, b"HELLO PYTHIA");
@@ -1007,7 +1007,7 @@ fn c10_vision_round_trip_reads_palimpsest() {
     let url = std::env::var("PYTHIA_URL").unwrap_or_else(|_| "http://localhost:1234/v1".into());
     let model = std::env::var("PYTHIA_MODEL").unwrap_or_else(|_| "qwen3.8-flash-next@q3_k_xl".into());
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, &model).with_vision()))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, &model).with_vision())))).unwrap();
     m.reset();
     for _ in 0..120 { m.run_frame(); }
     ask(&mut m.sys, op::PROMPT, b"This is a computer screen. What is the name of the ROM shown on it? Answer with just that name.");
@@ -1085,7 +1085,7 @@ reset:  sei
     "#;
     let rom = honeycrisp::asm::assemble(src, 0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let mut m = Machine::new(rom, 2);
-    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true)));
+    m.sys.insert_card(4, Box::new(Pythia::new(4).with_dma_switch(true))).unwrap();
     m.reset();
     m.sys.write(KEYQ_BUF as u32, b'Y' | 0x80);
     m.sys.write(KEYQ_TAIL as u32, 1);
@@ -1191,7 +1191,7 @@ fn palimpsest_agent(url: &str, model: &str) -> Machine {
     let card = Pythia::with_backend(4, Box::new(Http::new(url, model).with_vision().with_max_tokens(max_tokens)))
         .with_protected(&[(KEYQ_HEAD, KEYQ_BUF + KEYQ_LEN - 1)]);
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     for _ in 0..120 { m.run_frame(); }
     let s = &mut m.sys;
@@ -1287,7 +1287,7 @@ fn the_agent_sees_the_basic_program_and_steps_in_its_history() {
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
     let log = http.log();
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"draw");
@@ -1334,7 +1334,7 @@ fn the_agent_is_told_of_errors_hidden_behind_graphics() {
     let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_applesoft_listing();
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"draw");
@@ -1378,7 +1378,7 @@ fn with_dma_the_agent_pokes_memory_and_sees_refusals() {
     let mut m = Machine::new(honeycrisp::machine::normalize_rom(rom), 2);
     boot_rom01_to_applesoft(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_dma();
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     arm_dma(&mut m, 4);
     assert_eq!(grant(&mut m, 4, CAP_INPUT | CAP_DMA), Ok(CAP_INPUT | CAP_DMA));
     declare_driver_memory(&mut m, 4);
@@ -1416,7 +1416,7 @@ fn keyboard_turn(prep: impl FnOnce(&mut Machine)) -> Option<Vec<String>> {
     release_input(&mut m);
     prep(&mut m);
     let http = Http::new(&url, "vlm").with_vision().with_line_mode();
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     grant_input(&mut m, 4).unwrap();
     use_hardware_keyboard(&mut m);
     request(&mut m, 4, op::PROMPT, b"look");
@@ -1526,7 +1526,7 @@ fn sec_planted_code_cannot_self_grant_dma_after_the_latch() {
         ".org $FFE000\nreset: clc\nxce\nsep #$30\nstp\n.org $FFFFFC\n.word $E000",
         0xFE_0000, 0x2_0000, 0).unwrap().bytes;
     let mut m = Machine::new(rom, 2);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     while !m.cpu.stopped { m.cpu.step(&mut m.sys); } // run the stub to set 8-bit mode
     m.sys.write(0xC02D, 0x10);
@@ -1580,7 +1580,7 @@ fn sec_mouse_to_without_cap_input_is_refused_with_no_capability() {
     let rec = Recorder([Event::Propose(Action::MouseTo { x: 100, y: 50, button: true })].into(), seen.clone());
     let mut s = honeycrisp::system::System::new(vec![0xEE; 0x2_0000], 2);
     s.reset();
-    s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec))));
+    s.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(rec)))).unwrap();
     s.slots[4].as_mut().unwrap().tick(0); // no CAP_INPUT granted
     let got = seen.lock().unwrap().clone();
     assert!(got.iter().any(|r| matches!(r, Request::Result { verdict: 1, value: refusal::NO_CAPABILITY, .. })), "{got:?}");
@@ -1660,7 +1660,7 @@ fn p5_the_agent_works_the_finder_with_the_mouse() {
     };
     let mut m = Machine::new(normalize_rom(r), 18);
     m.insert_disk(0, &d, "gsos604_System.Disk.po").unwrap();
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision().with_line_mode()))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Http::new(&url, "vlm").with_vision().with_line_mode())))).unwrap();
     grant_input(&mut m, 4).unwrap();
     use_hardware_keyboard(&mut m);
     request(&mut m, 4, op::PROMPT, b"open System.Disk");
@@ -1808,7 +1808,7 @@ fn a_killed_jobs_late_cancel_does_not_end_the_next_session() {
     let http = Http::new(&url, "m");
     let log = http.log();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 2);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     for _ in 0..120 { m.run_frame(); }
     assert_eq!(grant_input(&mut m, 4), Ok(CAP_INPUT));
@@ -1875,7 +1875,7 @@ fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
     let card = Pythia::with_backend(4, Box::new(http));
     let audit = card.audit();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "define f, doubling, and call it on 21");
     let t = std::time::Instant::now();
@@ -1919,7 +1919,7 @@ fn an_agent_run_writes_a_training_log_without_the_api_key() {
     let http = Http::new(&url, "some/model").with_vision().with_palimpsest().with_api_key("sk-or-v1-SECRET-KEY").with_log_dir(&dir);
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "print six times seven");
     let t = std::time::Instant::now();
@@ -1978,7 +1978,7 @@ fn p4_live_a_model_defines_fib_and_prints_fib_15() {
     if let Ok(k) = std::env::var("PYTHIA_API_KEY") { http = http.with_api_key(k); }
     let (end, log) = (http.session_end(), http.log());
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "define fib and print fib(15)");
     let t = std::time::Instant::now();
@@ -2016,7 +2016,7 @@ fn p4_a_follow_up_session_attaches_again_after_the_first_ends() {
     let http = Http::new(&url, "m").with_palimpsest();
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     let session = |m: &mut Machine, watch: &mut AttachWatch| -> (bool, Option<SessionEnd>) {
         let (t, mut serving) = (std::time::Instant::now(), false);
@@ -2076,7 +2076,7 @@ fn p6a_an_agents_uncaught_error_comes_back_with_its_frames_and_a_caught_one_paus
     let http = Http::new(&url, "m").with_palimpsest().with_max_steps(12);
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "find out what f(0) does");
     let t = std::time::Instant::now();
@@ -2119,7 +2119,7 @@ fn debugger_machine(replies: Vec<String>) -> (Machine, std::sync::mpsc::Receiver
     let http = Http::new(&url, "m").with_palimpsest();
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)).with_debugger(true)));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)).with_debugger(true))).unwrap();
     m.reset();
     for _ in 0..600 {
         m.run_frame();
@@ -2289,7 +2289,7 @@ fn p6b_a_catch_filter_pauses_at_a_caught_raise_and_unwind_hands_it_to_the_handle
     let http = Http::new(&url, "m").with_palimpsest();
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "see where 1 // 0 is caught");
     assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Done("The handler took it.".into()));
@@ -2326,7 +2326,7 @@ fn p6_agent_code_that_pokes_the_card_cannot_start_a_model_call_mid_session() {
     let card = Pythia::with_backend(4, Box::new(http));
     let audit = card.audit();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "poke the card");
     assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Done("The card refused it.".into()));
@@ -2354,7 +2354,7 @@ fn p6_a_soft_reset_from_agent_code_ends_the_session_on_both_sides() {
     let http = Http::new(&url, "m").with_palimpsest();
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "soft-reset the card");
     assert_eq!(finish(&mut m, &mut watch, &end), SessionEnd::Interrupted);
@@ -2424,7 +2424,7 @@ fn p6_a_follow_up_started_the_frame_a_session_ends_is_served() {
     let card = Pythia::with_backend(4, Box::new(HoldLast { inner: http, held: None, go: go.clone() }));
     let audit = card.audit();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(card));
+    m.sys.insert_card(4, Box::new(card)).unwrap();
     m.reset();
     let mut first = start_palimpsest(&mut m, 4, "set x to 1");
     assert_eq!(finish(&mut m, &mut first, &end), SessionEnd::Done("x is set.".into()));
@@ -2471,7 +2471,7 @@ fn steering_session(replies: Vec<String>) -> (Vec<String>, honeycrisp::slot::pyt
     let http = Http::new(&url, "m").with_palimpsest().with_max_steps(30);
     let end = http.session_end();
     let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(http)))).unwrap();
     m.reset();
     let mut watch = start_palimpsest(&mut m, 4, "steer it");
     let e = finish(&mut m, &mut watch, &end);

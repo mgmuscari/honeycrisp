@@ -94,6 +94,55 @@ pub fn blank_volume(name: &str, kb: u32, unix_secs: f64) -> Result<Vec<u8>, Stri
     blank_at(name, blocks, prodos_stamp(unix_secs as i64))
 }
 
+/// New Blank Hard Disk's sizes, as JSON: [{label, blocks, parts}], the
+/// default first-class (`default: true`). The core's presets (scsi::apm).
+#[wasm_bindgen]
+pub fn hd_presets() -> String {
+    use honeycrisp::scsi::apm::{blank_layout, DEFAULT_PRESET, PRESETS};
+    let v: Vec<serde_json::Value> = PRESETS.iter().enumerate().map(|(i, (label, blocks))| serde_json::json!({
+        "label": label, "blocks": blocks, "parts": blank_layout(*blocks).len(), "default": i == DEFAULT_PRESET,
+    })).collect();
+    serde_json::Value::Array(v).to_string()
+}
+
+/// The activity lights' bits (crate::leds::Leds), as JSON: {disk525,
+/// disk35, hd_shift, modem, panel: [[name, bit], ...] left to right}.
+#[wasm_bindgen]
+pub fn led_layout() -> String {
+    use honeycrisp::leds::Leds;
+    serde_json::json!({
+        "disk525": Leds::DISK525, "disk35": Leds::DISK35, "hd_shift": Leds::HD_SHIFT, "modem": Leds::MODEM,
+        "panel": Leds::PANEL.iter().map(|(b, n)| serde_json::json!([n, b])).collect::<Vec<_>>(),
+    }).to_string()
+}
+
+/// Preferences > Drive Sound's places, as JSON: [{name, label, default}].
+#[wasm_bindgen]
+pub fn drive_places() -> String {
+    use honeycrisp::scsi::room::Place;
+    let v: Vec<serde_json::Value> = Place::ALL.iter().map(|p| serde_json::json!({
+        "name": p.name(), "label": p.label(), "default": *p == Place::default(),
+    })).collect();
+    serde_json::Value::Array(v).to_string()
+}
+
+/// New Blank Hard Disk: an .hda of `blocks` (Apple Partition Map, ProDOS
+/// partitions of at most 65,535 blocks), the partitions named `names`
+/// (comma-separated, one per partition), dated `unix_secs`.
+#[wasm_bindgen]
+pub fn blank_hd(blocks: u32, names: &str, unix_secs: f64) -> Result<Vec<u8>, String> {
+    let names: Vec<&str> = names.split(',').map(str::trim).collect();
+    honeycrisp::scsi::apm::blank(blocks, &names, honeycrisp::prodos::prodos_stamp(unix_secs as i64))
+}
+
+/// What a hard-disk file is: "hda" (partitioned), "raw" (no partition
+/// map, no ProDOS volume: attached as it is), "hdv" or "2mg"; or why it
+/// can't be one.
+#[wasm_bindgen]
+pub fn hd_format(bytes: Vec<u8>) -> Result<String, String> {
+    honeycrisp::scsi::apm::format_of(&bytes).map(str::to_string)
+}
+
 /// One machine and its monitor. Errors reach JS as thrown strings.
 #[wasm_bindgen]
 pub struct Emulator {
@@ -141,6 +190,17 @@ pub struct Emulator {
     /// The destination policy's deny list for this visit (`modem_deny`),
     /// as the desktop's --modem-deny; empty by default; never saved.
     policy: honeycrisp::modem::policy::Policy,
+    /// The SCSI card's ROM, once chosen (`set_scsi_rom`): the card itself
+    /// goes in with the first hard disk (mailbox #24.2).
+    scsi_rom: Option<Vec<u8>>,
+    /// The hard disks' sound, 0-100% (`set_drive_volume`), kept for the
+    /// card, which goes in with the first hard disk.
+    drive_volume: u8,
+    /// Where they're heard from (`set_drive_place`), kept the same way.
+    drive_place: honeycrisp::scsi::room::Place,
+    /// The activity lights of every frame run since the page last asked
+    /// (`leds`), OR'd: crate::leds::Leds bits.
+    leds: u32,
 }
 
 /// Frames run per tick, beyond the paced ones, while booting to Applesoft.
@@ -178,7 +238,7 @@ impl Emulator {
         Ok(Emulator {
             m, crt: Crt::new(Monitor::default()), screen: vec![0; FB_W * FB_H * 2], rgba: vec![255; FB_W * FB_H * 2 * 4],
             self_test: SelfTest::new(false), mods: 0, files: [None, None], frac: (0.0, 0.0), pacer: Pacer::default(), buttons: Default::default(),
-            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(),
+            palimpsest, pythia: None, session: None, agent_target: Target::Palimpsest, take_want: false, taken: false, panel: Vec::new(), status: String::new(), body: None, modem: None, pins: Default::default(), fetch_body: None, policy: Default::default(), scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME, drive_place: Default::default(), leds: 0,
         })
     }
 
@@ -188,6 +248,75 @@ impl Emulator {
         self.m.insert_disk(drive, &bytes, name)?;
         self.files[drive] = Some(bytes);
         Ok(())
+    }
+
+    /// The Apple II SCSI Card's ROM (341-0437-A, 16K): kept for the card,
+    /// which goes in with the first hard disk.
+    pub fn set_scsi_rom(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        if bytes.len() != honeycrisp::slot::scsi::ROM_SIZE {
+            return Err(format!("the SCSI card's ROM is 16K; this is {} bytes", bytes.len()));
+        }
+        self.scsi_rom = Some(bytes);
+        Ok(())
+    }
+
+    /// A hard disk at SCSI ID `id` (0-6): the card goes into slot 7 with
+    /// the first one. Only before the machine has touched the card (at
+    /// power on): a drive changes only with the power off (#54.1), so the
+    /// page queues a change and restarts.
+    pub fn attach_hd(&mut self, id: u8, bytes: Vec<u8>) -> Result<(), String> {
+        if let Some(card) = self.m.scsi_mut() { return card.attach(id, bytes); }
+        let rom = self.scsi_rom.clone().ok_or("choose the SCSI card's ROM (341-0437-A) first")?;
+        self.m.fit_scsi(honeycrisp::slot::scsi::DEFAULT_SLOT, rom, vec![(id, bytes)])?;
+        self.set_drive_volume(self.drive_volume);
+        if let Some(c) = self.m.scsi_mut() { c.set_drive_place(self.drive_place); }
+        Ok(())
+    }
+
+    /// Where the hard disks are heard from, by name (`drive_places`), now
+    /// and for a card yet to go in.
+    pub fn set_drive_place(&mut self, name: &str) -> Result<(), String> {
+        self.drive_place = name.parse()?;
+        if let Some(c) = self.m.scsi_mut() { c.set_drive_place(self.drive_place); }
+        Ok(())
+    }
+
+    pub fn drive_place(&self) -> String {
+        self.drive_place.name().into()
+    }
+
+    /// The hard disks' sound (seeks, spindle), 0-100% (50 by default: as
+    /// tuned; 0: off), now and for a card yet to go in.
+    pub fn set_drive_volume(&mut self, pct: u8) {
+        self.drive_volume = pct.min(100);
+        if let Some(c) = self.m.scsi_mut() { c.set_drive_volume(self.drive_volume); }
+    }
+
+    pub fn drive_volume(&self) -> u8 {
+        self.drive_volume
+    }
+
+    /// The SCSI IDs holding a disk, in order (none: no card).
+    pub fn hd_ids(&mut self) -> Vec<u8> {
+        self.m.scsi_mut().map_or(Vec::new(), |c| c.ids())
+    }
+
+    /// Take the hard disk at `id` off the card: refused once the machine
+    /// has touched the card (#54.1).
+    pub fn detach_hd(&mut self, id: u8) -> Result<(), String> {
+        self.m.scsi_mut().ok_or("no hard disk is attached")?.detach(id)
+    }
+
+    /// Whether the guest has changed the hard disk at `id` since it was
+    /// attached or last saved.
+    pub fn hd_dirty(&mut self, id: u8) -> bool {
+        self.m.scsi_mut().is_some_and(|c| c.dirty(id))
+    }
+
+    /// The hard disk at `id` as a file to save, in the form it came in (an
+    /// .hdv stays an .hdv); it's clean from here.
+    pub fn hd_image(&mut self, id: u8) -> Option<Vec<u8>> {
+        self.m.scsi_mut()?.save(id)?.ok()
     }
 
     pub fn eject(&mut self, drive: usize) {
@@ -454,12 +583,32 @@ impl Emulator {
         if queued >= 0 { Pacer::by_audio(queued as usize) } else { self.pacer.by_clock(elapsed_ms) }
     }
 
+    /// The info bar's lamp row for lights `bits`: what's present on the
+    /// machine (crate::leds::Leds::lamps, the desktop's row), as JSON:
+    /// [{label, lit, color, dark}], colours as #rrggbb. Nothing present:
+    /// [].
+    pub fn lamps(&mut self, bits: u32) -> String {
+        let present = self.m.present();
+        let hex = |c: u32| format!("#{c:06x}");
+        let v: Vec<serde_json::Value> = honeycrisp::leds::Leds(bits).lamps(present).into_iter().map(|l| serde_json::json!({
+            "label": l.label, "lit": l.lit, "color": hex(l.color), "dark": hex(honeycrisp::leds::dark(l.color)),
+        })).collect();
+        serde_json::Value::Array(v).to_string()
+    }
+
+    /// The activity lights lit in any frame since the last call (the
+    /// layout: `led_layout`), then cleared.
+    pub fn leds(&mut self) -> u32 {
+        std::mem::take(&mut self.leds)
+    }
+
     pub fn run(&mut self, frames: u32) {
         for _ in 0..frames {
             self.m.sys.adb.modifiers = self.mods;
             self.self_test.tick(&mut self.m);
             if let Some(s) = self.session.as_mut() { s.before_frame(&mut self.m); }
             self.m.run_frame();
+            self.leds |= self.m.leds.0;
             // The agent's clock is the machine's: one poll a frame.
             if let Some(d) = self.pythia.as_mut() { d.frame(); }
             self.agent_tick();
@@ -472,6 +621,7 @@ impl Emulator {
             for _ in 0..BOOT_FRAMES_PER_TICK {
                 if !self.session.as_ref().is_some_and(|s| s.booting()) { break; }
                 self.m.run_frame();
+                self.leds |= self.m.leds.0;
                 if let Some(d) = self.pythia.as_mut() { d.frame(); }
                 self.agent_tick();
             }
@@ -485,7 +635,7 @@ impl Emulator {
     /// guest finds a card at boot, not later (mailbox #6).
     pub fn insert_pythia(&mut self) {
         let (backend, driver) = link(Settings::default());
-        self.m.sys.insert_card(PYTHIA_SLOT as usize, Box::new(honeycrisp::slot::pythia::Pythia::with_backend(PYTHIA_SLOT, Box::new(backend))));
+        self.m.sys.insert_card(PYTHIA_SLOT as usize, Box::new(honeycrisp::slot::pythia::Pythia::with_backend(PYTHIA_SLOT, Box::new(backend)))).unwrap();
         self.pythia = Some(driver);
         self.m.reset();
     }
@@ -759,6 +909,120 @@ mod tests {
 
     fn palimpsest() -> Emulator {
         Emulator::new(None, 1152, 0.0).unwrap()
+    }
+
+    #[test]
+    fn hard_disks_need_the_cards_rom_then_keep_their_ids_and_form() {
+        let mut e = palimpsest();
+        let vol = honeycrisp::prodos::build(&[], "WEB", 280).unwrap();
+        assert!(e.attach_hd(0, vol.clone()).unwrap_err().contains("ROM"), "no ROM, no card");
+        assert!(e.set_scsi_rom(vec![0; 100]).is_err());
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        assert!(e.m.scsi_mut().is_none(), "#24.2: a ROM alone fits nothing");
+        e.attach_hd(2, vol.clone()).unwrap();
+        e.attach_hd(0, vol.clone()).unwrap();
+        assert!(e.attach_hd(2, vol.clone()).is_err(), "ID 2 is taken");
+        assert_eq!(e.hd_ids(), [0, 2]);
+        assert!(!e.hd_dirty(2));
+        assert_eq!(e.hd_image(2).unwrap(), vol, "an .hdv comes back an .hdv");
+        e.detach_hd(0).unwrap();
+        assert!(e.hd_image(0).is_none());
+        assert_eq!(hd_format(vol).unwrap(), "hdv");
+        assert_eq!(hd_format(vec![0; 2048 * 512]).unwrap(), "raw");
+    }
+
+    /// Preferences > Drive Sound: the page sets the volume at power on,
+    /// before the card goes in with the first hard disk, and may change it
+    /// while running.
+    #[test]
+    fn the_drive_volume_waits_for_the_card_and_follows_the_slider() {
+        let mut e = palimpsest();
+        assert_eq!(e.drive_volume(), 50, "default");
+        e.set_drive_volume(20);
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        e.attach_hd(0, honeycrisp::prodos::build(&[], "WEB", 280).unwrap()).unwrap();
+        assert_eq!(e.m.scsi_mut().unwrap().drive_volume(), 20, "set before the card: applied when it goes in");
+        e.set_drive_volume(80);
+        assert_eq!(e.m.scsi_mut().unwrap().drive_volume(), 80, "and live");
+        e.set_drive_volume(250);
+        assert_eq!(e.drive_volume(), 100, "clamped");
+    }
+
+    /// Preferences > Drive Sound's place: set at power on, before the
+    /// card goes in with the first hard disk, and live after.
+    #[test]
+    fn the_drive_place_waits_for_the_card_and_follows_the_popup() {
+        use honeycrisp::scsi::room::Place;
+        let p: serde_json::Value = serde_json::from_str(&drive_places()).unwrap();
+        let names: Vec<&str> = p.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["bare", "desk", "room", "under-desk"]);
+        let def: Vec<&str> = p.as_array().unwrap().iter().filter(|x| x["default"] == true).map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(def, ["under-desk"]);
+        let mut e = palimpsest();
+        assert_eq!(e.drive_place(), "under-desk", "default: Maddy's pick, 2026-10-25");
+        e.set_drive_place("room").unwrap();
+        assert!(e.set_drive_place("attic").is_err());
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        e.attach_hd(0, honeycrisp::prodos::build(&[], "WEB", 280).unwrap()).unwrap();
+        assert_eq!(e.m.scsi_mut().unwrap().drive_place(), Place::Room, "set before the card: applied when it goes in");
+        e.set_drive_place("bare").unwrap();
+        assert_eq!(e.m.scsi_mut().unwrap().drive_place(), Place::Bare, "and live");
+        assert_eq!(e.drive_place(), "bare");
+    }
+
+    /// The page's lights: every frame's lights since it last asked, OR'd
+    /// (it runs several frames a display tick, and a blink in any of them
+    /// shows), then cleared; the layout comes from the core.
+    #[test]
+    fn the_lights_gather_over_the_frames_run_and_clear_when_taken() {
+        use honeycrisp::leds::Leds;
+        let mut e = palimpsest();
+        e.run(2);
+        assert_eq!(e.leds() & Leds::MODEM, 0, "no modem, no panel");
+        e.set_modem(true);
+        e.m.sys.iwm.access(0xC0E9, None, 0);
+        e.run(1);
+        e.m.sys.iwm.access(0xC0E8, None, 0);
+        e.m.sys.iwm.advance(honeycrisp::timing::MOTOR_OFF_TICKS * 2);
+        e.run(1);
+        let l = e.leds();
+        assert!(l & Leds::DISK525[0] != 0, "lit in the first frame: shown {l:#x}");
+        assert!(l & (Leds::MODEM | Leds::MR) == Leds::MODEM | Leds::MR, "{l:#x}");
+        assert_eq!(e.leds(), 0, "taken");
+        let lay: serde_json::Value = serde_json::from_str(&led_layout()).unwrap();
+        assert_eq!(lay["hd_shift"], 8);
+        assert_eq!(lay["panel"][0], serde_json::json!(["HS", Leds::HS]));
+    }
+
+    /// The info bar's lamp row, from the core's (as the desktop's): one a
+    /// present drive, the Hayes panel with the modem on; none, nothing.
+    #[test]
+    fn the_lamp_row_is_what_is_present() {
+        use honeycrisp::leds::Leds;
+        let mut e = palimpsest();
+        assert_eq!(e.lamps(0), "[]", "nothing present: nothing");
+        e.set_scsi_rom(vec![0; honeycrisp::slot::scsi::ROM_SIZE]).unwrap();
+        e.attach_hd(0, honeycrisp::prodos::build(&[], "WEB", 280).unwrap()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&e.lamps(1 << Leds::HD_SHIFT)).unwrap();
+        assert_eq!(row, serde_json::json!([{ "label": "HD0", "lit": true, "color": "#40ff40", "dark": "#0a2a0a" }]));
+        e.set_modem(true);
+        let row: serde_json::Value = serde_json::from_str(&e.lamps(Leds::MODEM | Leds::MR)).unwrap();
+        let labels: Vec<&str> = row.as_array().unwrap().iter().map(|l| l["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["HD0", "HS", "AA", "CD", "OH", "RD", "SD", "TR", "MR"]);
+        assert_eq!(row[8]["lit"], true);
+        assert_eq!(row[8]["color"], "#ff3020");
+    }
+
+    #[test]
+    fn new_blank_hard_disk_offers_apples_40sc_first() {
+        let p: serde_json::Value = serde_json::from_str(&hd_presets()).unwrap();
+        let def: Vec<&serde_json::Value> = p.as_array().unwrap().iter().filter(|x| x["default"] == true).collect();
+        assert_eq!(def.len(), 1);
+        assert_eq!((def[0]["blocks"].as_u64(), def[0]["parts"].as_u64()), (Some(82_020), Some(2)));
+        let img = blank_hd(82_020, "WORK1, WORK2", 0.0).unwrap();
+        assert_eq!(hd_format(img.clone()).unwrap(), "hda");
+        assert_eq!(honeycrisp::scsi::apm::partitions(&img).len(), 3);
+        assert!(blank_hd(82_020, "ONLY", 0.0).is_err(), "one name per partition");
     }
 
     /// The page's typing: each key once the guest has read the last.

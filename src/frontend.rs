@@ -136,6 +136,30 @@ impl CursorLatch {
     }
 }
 
+/// Save `bytes` over `path` without ever leaving it half-written (scsi
+/// reviewer #40.3): the bytes go to a temporary file beside it, are synced
+/// to the disk, and only then renamed over the original. If anything fails
+/// (a full disk, a kill, sleep), the original is as it was.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    // Through a symlink, the real file is the one saved (verifier #50: a
+    // rename over the link would fork the image), with its permissions.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = real.file_name().ok_or_else(|| format!("{}: not a file", path.display()))?;
+    let tmp = real.with_file_name(format!(".{}.saving-{}", name.to_string_lossy(), std::process::id()));
+    let keep = std::fs::metadata(&real).ok().map(|m| m.permissions());
+    let r = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        if let Some(p) = keep { std::fs::set_permissions(&tmp, p)?; }
+        std::fs::rename(&tmp, &real)
+    })();
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    r.map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// The host's global cursor, as mouse capture sees it: where it is, and
 /// putting it back. On macOS that is CoreGraphics (src/capture.rs).
 pub trait HostCursor {
@@ -193,6 +217,48 @@ impl RelMouse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_save_is_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("hc-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("disk.hdv");
+        std::fs::write(&p, b"the user's only copy").unwrap();
+        write_atomic(&p, b"the new bytes").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"the new bytes");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary left behind");
+        // A save that can't finish (the folder won't take the temporary)
+        // leaves the original whole.
+        let mut perm = std::fs::metadata(&dir).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&dir, perm.clone()).unwrap();
+        let r = write_atomic(&p, b"half a disk");
+        perm.set_readonly(false);
+        std::fs::set_permissions(&dir, perm).unwrap();
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"the new bytes", "untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_symlink_lands_in_the_real_file_with_its_permissions() {
+        // Verifier #50: renaming over the link forked the image.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hc-atomic-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let target = dir.join("real/disk.hdv");
+        std::fs::write(&target, b"ORIGINAL").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("link.hdv");
+        std::os::unix::fs::symlink("real/disk.hdv", &link).unwrap();
+        write_atomic(&link, b"SAVED").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
+        assert_eq!(std::fs::read(&target).unwrap(), b"SAVED", "the user's real image changed");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640, "with its permissions");
+        assert_eq!(std::fs::read_dir(dir.join("real")).unwrap().count(), 1, "no temporary left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

@@ -10,6 +10,10 @@ pub fn sin(x: f32) -> f32 { libm::sinf(x) }
 pub fn cos(x: f32) -> f32 { libm::cosf(x) }
 pub fn powf(x: f32, y: f32) -> f32 { libm::powf(x, y) }
 pub fn ln(x: f32) -> f32 { libm::logf(x) }
+/// The same, in f64 (the drives' sound, scsi::acoustic).
+pub fn exp64(x: f64) -> f64 { libm::exp(x) }
+pub fn sin64(x: f64) -> f64 { libm::sin(x) }
+pub fn cos64(x: f64) -> f64 { libm::cos(x) }
 
 #[cfg(test)]
 mod tests {

@@ -1603,7 +1603,8 @@ mod tests {
         let line = b"300:EA\r";
         for k in 0..1500u32 {
             m.sys.mem.fast[0x300] = 0;
-            m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+            m.sys.remove_card(4);
+            m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default())))).unwrap();
             let tail = m.sys.read(KEYQ_TAIL as u32) as u16;
             for (i, &c) in line.iter().enumerate() {
                 m.sys.write((KEYQ_BUF + (tail + i as u16) % 16) as u32, c);
@@ -1649,7 +1650,7 @@ mod tests {
         use crate::cpu::Bus;
         let mut m = boot();
         run(&mut m, 120);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default()))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::default())))).unwrap();
         let sel = m.sys.mem.slotromsel;
         m.sys.write(0x00_C02D, sel | 0x10);
         m.sys.write(0x00_C0C9, KILL_KEY);

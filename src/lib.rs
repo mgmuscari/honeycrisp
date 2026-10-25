@@ -20,8 +20,10 @@ pub mod modem;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod relay;
 pub mod iwm;
+pub mod leds;
 pub mod drive35;
 pub mod slot;
+pub mod scsi;
 pub mod accel;
 pub mod system;
 pub mod pythia_host;
@@ -80,7 +82,10 @@ mod gate_selection {
     #[test]
     fn the_compiler_verifier_cache_or_vm_add_the_corpus_suites() {
         for p in ["rom/threadsnake/compiler.s", "rom/threadsnake/vm.s", "rom/threadsnake/verify.s", "rom/threadsnake/cache.s",
-                  "src/tsverify.rs", "src/tscache.rs", "tests/tsverify_corpus.rs", "tests/tscache_corpus.rs"] {
+                  "src/tsverify.rs", "src/tscache.rs", "tests/tsverify_corpus.rs", "tests/tscache_corpus.rs",
+                  // (scsi #56) the VM's memory layout and its opcode and
+                  // builtin numbers: what compiled and cached code depends on
+                  "rom/threadsnake/defs.s"] {
             assert_eq!(select(false, &[p]), ["fast", "corpus"], "{p}");
             assert_eq!(select(false, &["src/system.rs", p, "docs/x.md"]), ["fast", "corpus"], "with others: {p}");
         }

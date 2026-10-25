@@ -31,8 +31,26 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
   --type-delay N    frames to wait before typing (default 30)
   --screenshot OUT  write the final frame as PNG (headless)
   --writeback       save disk changes back to the image files on exit
+                    (hard disks too, each in the form it came in)
   --writeback-drive N   the same, for drive N (1 or 2) only
                     (default: images are never modified)
+  --hd FILE         a hard disk on the Apple II SCSI Card: a partitioned
+                    image (.hda), a ProDOS volume (.hdv, .po, .2mg) or a
+                    blank one; repeat for more, SCSI IDs 0-6 in order
+  --hd-id N FILE    a hard disk at SCSI ID N (0-6); --hd takes the lowest
+                    free ID
+  --writeback-hd    save hard-disk changes only (not the floppies')
+  --writeback-hd-id N   the same, for the hard disk at SCSI ID N only
+  --no-drive-sound  keep the hard disks quiet (their seeks and spindle are
+                    heard by default, mixed after the IIgs's own audio)
+  --drive-volume N  the hard disks' sound, 0-100% (default 50; 0 is
+                    --no-drive-sound)
+  --drive-place P   where the hard disks are heard from: bare (the drive
+                    alone, dry), desk (in the 40SC's case beside you),
+                    room (a small live room), under-desk (the default)
+  --scsi-slot N     the SCSI card's slot (default 7, the boot scan's first)
+  --scsi-rom FILE   the card's ROM, 341-0437-A (default roms/341-0437-A.bin);
+                    the card is fitted only when a hard disk is given
 
   --joystick        start in joystick mode (F11 toggles)
   --crt NAME        monitor look: clean, rgb, trinitron, composite, green,
@@ -125,6 +143,15 @@ struct Args {
     type_delay: u32,
     screenshot: Option<String>,
     writeback: [bool; 2],
+    /// Hard disks for the SCSI card: (SCSI ID, file).
+    hd: Vec<(u8, String)>,
+    hd_writeback: bool,
+    /// Save these IDs' hard disks only (the launcher's per-disk choice).
+    hd_writeback_ids: Vec<u8>,
+    scsi_slot: usize,
+    scsi_rom: Option<String>,
+    drive_volume: u8,
+    drive_place: honeycrisp::scsi::room::Place,
     joystick: bool,
     pythia: bool,
     agent: Option<String>,
@@ -202,7 +229,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
+    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], hd: Vec::new(), hd_writeback: false, hd_writeback_ids: Vec::new(), scsi_slot: 7, scsi_rom: None, drive_volume: honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME, drive_place: Default::default(), joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -219,7 +246,33 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--type" => a.typed = unescape(&val()?),
             "--screenshot" => a.screenshot = Some(val()?),
             "--type-delay" => a.type_delay = val()?.parse().map_err(|e| format!("--type-delay: {e}"))?,
-            "--writeback" => a.writeback = [true, true],
+            "--writeback" => { a.writeback = [true, true]; a.hd_writeback = true; }
+            "--hd" => {
+                let id = (0..7).find(|i| a.hd.iter().all(|(j, _)| j != i)).ok_or("--hd: at most 7 hard disks (SCSI IDs 0-6)")?;
+                a.hd.push((id, val()?));
+            }
+            "--hd-id" => {
+                let id = match val()?.parse() { Ok(n @ 0..=6) => n, _ => return Err("--hd-id: a SCSI ID 0-6 (7 is the card's own)".into()) };
+                if a.hd.iter().any(|(j, _)| *j == id) { return Err(format!("--hd-id: SCSI ID {id} is taken")); }
+                let path = it.next().ok_or("--hd-id needs an ID and a file")?;
+                a.hd.push((id, path));
+            }
+            "--writeback-hd" => a.hd_writeback = true,
+            "--writeback-hd-id" => match val()?.parse() {
+                Ok(n @ 0..=6) => a.hd_writeback_ids.push(n),
+                _ => return Err("--writeback-hd-id: a SCSI ID 0-6".into()),
+            },
+            "--scsi-slot" => a.scsi_slot = match val()?.parse() {
+                Ok(n @ 1..=7) => n,
+                _ => return Err("--scsi-slot: a slot 1-7".into()),
+            },
+            "--scsi-rom" => a.scsi_rom = Some(val()?),
+            "--no-drive-sound" => a.drive_volume = 0,
+            "--drive-place" => a.drive_place = val()?.parse().map_err(|e| format!("--drive-place: {e}"))?,
+            "--drive-volume" => a.drive_volume = match val()?.parse() {
+                Ok(n @ 0..=100) => n,
+                _ => return Err("--drive-volume: a percentage 0-100".into()),
+            },
             "--writeback-drive" => match val()?.as_str() {
                 "1" => a.writeback[0] = true,
                 "2" => a.writeback[1] = true,
@@ -337,13 +390,31 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
         m.sys.modem = Some(honeycrisp::modem::Modem::new(Box::new(https)));
     }
     if args.pythia && args.agent.is_none() && !args.agent_debug {
-        m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)));
+        m.sys.insert_card(4, Box::new(honeycrisp::slot::pythia::Pythia::new(4)))?;
     }
     for (i, d) in args.disks.iter().enumerate() {
         if let Some(p) = d {
             let img = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
             m.insert_disk(i, &img, p)?;
         }
+    }
+    if !args.hd.is_empty() {
+        let path = args.scsi_rom.clone().unwrap_or_else(|| "roms/341-0437-A.bin".into());
+        let rom = std::fs::read(&path).map_err(|e| format!("the SCSI card's ROM {path}: {e} (--scsi-rom FILE names it)"))?;
+        let mut disks = Vec::new();
+        let mut said = Vec::new();
+        for (id, p) in &args.hd {
+            let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+            let words = honeycrisp::scsi::apm::format_of(&bytes).map(honeycrisp::scsi::apm::format_words).unwrap_or("disk");
+            said.push(format!("hard disk {id}: {p} ({words})"));
+            disks.push((*id, bytes));
+        }
+        m.fit_scsi(args.scsi_slot, rom, disks)?;
+        if let Some(c) = m.scsi_mut() {
+            c.set_drive_volume(args.drive_volume);
+            c.set_drive_place(args.drive_place);
+        }
+        for line in said { eprintln!("{line}"); }
     }
     Ok(m)
 }
@@ -759,7 +830,7 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         agent_talk = Some(backend.conversation());
         session_end = Some(backend.session_end());
         let card = honeycrisp::slot::pythia::Pythia::with_backend(4, Box::new(backend)).with_debugger(args.agent_debug);
-        m.sys.insert_card(4, Box::new(card));
+        m.sys.insert_card(4, Box::new(card))?;
         if args.agent_debug {
             eprintln!("[pythia] debugger on: an uncaught error at >>> pauses; F6 brings in the agent (model {model} at {url})");
             panel.push(honeycrisp::agent_panel::Kind::Info, "debugger on: an error a program doesn't catch pauses; F6 then brings in Pythia", win_h);
@@ -1124,6 +1195,10 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
         // The agent's vision tap has already read `fb` inside run_frame;
         // the monitor look is for the window only.
         crt.render(&m.sys.fb, FB_W, FB_H, &mut screen, win_w);
+        // The activity lights, in the bottom border's right (window only:
+        // the agent's vision tap reads `fb`, not this).
+        let lamps = m.leds.lamps(m.present());
+        honeycrisp::leds::draw(&mut screen, win_w, FB_W - 10, win_h - 24, &lamps, &font);
         if args.agent_debug || args.agent_palimpsest {
             // The guest's pause (P6): offered with no session running, only
             // noted during one (the agent sees it itself). No model call.
@@ -1292,6 +1367,17 @@ fn run_window(m: &mut Machine, args: &Args) -> Result<(), String> {
 
 /// Write each inserted disk back to its file, if it changed.
 fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
+    if args.hd_writeback || !args.hd_writeback_ids.is_empty() {
+        for (id, path) in &args.hd {
+            if !args.hd_writeback && !args.hd_writeback_ids.contains(id) { continue; }
+            let Some(card) = m.scsi_mut() else { break };
+            if !card.dirty(*id) { continue; }
+            // In the form it came in: an .hdv stays an .hdv (scsi apm).
+            let bytes = card.save(*id).ok_or(format!("{path}: no disk at SCSI ID {id}"))??;
+            honeycrisp::frontend::write_atomic(std::path::Path::new(path), &bytes)?;
+            eprintln!("saved {path}");
+        }
+    }
     for (i, path) in args.disks.iter().enumerate() {
         if !args.writeback[i] { continue; }
         let (Some(path), Some(img)) = (path, m.disk_image(i)) else { continue };
@@ -1299,7 +1385,7 @@ fn write_back(m: &mut Machine, args: &Args) -> Result<(), String> {
         // Keep a 2IMG header and trailer: splice the data back in place.
         let new = honeycrisp::machine::splice_image(&old, img)?;
         if old != new {
-            std::fs::write(path, &new).map_err(|e| format!("{path}: {e}"))?;
+            honeycrisp::frontend::write_atomic(std::path::Path::new(path), &new)?;
             eprintln!("saved {path}");
         }
     }
@@ -1313,7 +1399,7 @@ fn main() {
             Some(n) => run_headless(&mut m, &args, n),
             None => run_window(&mut m, &args),
         }?;
-        if args.writeback.contains(&true) { write_back(&mut m, &args)?; }
+        if args.writeback.contains(&true) || args.hd_writeback || !args.hd_writeback_ids.is_empty() { write_back(&mut m, &args)?; }
         Ok(())
     });
     if let Err(e) = result {
@@ -1356,6 +1442,58 @@ mod tests {
         assert_eq!(m.accel_status().as_deref(), Some("ZipGSX 16 MHz 64K nocounter nocps"), "switches by name");
         assert!(p(&["--accel", "zip:16:64:turbo"]).is_err());
         assert!(p(&["--accel", "transwarp"]).is_err());
+    }
+
+    #[test]
+    fn hard_disks_take_ids_in_order_and_a_slot() {
+        let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
+        let a = p(&["--hd", "a.hdv", "--hd", "b.hda", "--scsi-slot", "5", "--scsi-rom", "r.bin"]).unwrap();
+        assert_eq!((a.hd.clone(), a.scsi_slot, a.scsi_rom.clone()), (vec![(0, "a.hdv".to_string()), (1, "b.hda".to_string())], 5, Some("r.bin".to_string())));
+        // #4: a launcher's disks keep their IDs, gaps and all; --hd fills the lowest free.
+        let a = p(&["--hd-id", "2", "c.hda", "--hd", "a.hdv", "--hd", "b.hdv"]).unwrap();
+        assert_eq!(a.hd.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [2, 0, 1]);
+        assert!(p(&["--hd-id", "7", "x"]).is_err() && p(&["--hd-id", "1", "x", "--hd-id", "1", "y"]).is_err());
+        assert!(p(&["--writeback-hd"]).unwrap().hd_writeback && !p(&["--writeback-hd"]).unwrap().writeback.contains(&true));
+        assert_eq!(p(&["--writeback-hd-id", "3"]).unwrap().hd_writeback_ids, [3]);
+        assert!(p(&["--writeback-hd-id", "7"]).is_err());
+        assert_eq!(p(&[]).unwrap().scsi_slot, 7, "slot 7 by default");
+        assert!(p(&["--scsi-slot", "0"]).is_err() && p(&["--scsi-slot", "8"]).is_err());
+        let eight: Vec<&str> = (0..8).flat_map(|_| ["--hd", "x"]).collect();
+        assert!(p(&eight).err().unwrap().contains("at most 7"));
+        assert!(p(&["--writeback"]).unwrap().hd_writeback, "--writeback covers hard disks");
+        assert!(!p(&["--writeback-drive", "1"]).unwrap().hd_writeback, "a floppy drive's doesn't");
+    }
+
+    #[test]
+    fn the_drive_volume_is_a_percentage_and_zero_is_no_drive_sound() {
+        let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
+        assert_eq!(p(&[]).unwrap().drive_volume, 50);
+        assert_eq!(p(&["--drive-volume", "30"]).unwrap().drive_volume, 30);
+        assert_eq!(p(&["--drive-volume", "0"]).unwrap().drive_volume, p(&["--no-drive-sound"]).unwrap().drive_volume);
+        assert_eq!(p(&["--no-drive-sound"]).unwrap().drive_volume, 0);
+        assert!(p(&["--drive-volume", "101"]).is_err() && p(&["--drive-volume", "loud"]).is_err());
+        if !std::path::Path::new("roms/341-0437-A.bin").exists() { return; }
+        let f = std::env::temp_dir().join(format!("hc-drive-volume-{}.hdv", std::process::id()));
+        std::fs::write(&f, honeycrisp::prodos::build(&[], "VOL", 1600).unwrap()).unwrap();
+        let mut m = build_machine(&p(&["--hd", f.to_str().unwrap(), "--drive-volume", "30"]).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(m.scsi_mut().unwrap().drive_volume(), 30, "reaches the card");
+    }
+
+    #[test]
+    fn the_drive_place_is_named_and_reaches_the_card() {
+        use honeycrisp::scsi::room::Place;
+        let p = |v: &[&str]| parse_from(v.iter().map(|s| s.to_string()));
+        assert_eq!(p(&[]).unwrap().drive_place, Place::UnderDesk);
+        assert_eq!(p(&["--drive-place", "desk"]).unwrap().drive_place, Place::Desk);
+        let e = p(&["--drive-place", "attic"]).err().unwrap();
+        assert!(e.contains("bare, desk, room, under-desk"), "{e}");
+        if !std::path::Path::new("roms/341-0437-A.bin").exists() { return; }
+        let f = std::env::temp_dir().join(format!("hc-drive-place-{}.hdv", std::process::id()));
+        std::fs::write(&f, honeycrisp::prodos::build(&[], "VOL", 1600).unwrap()).unwrap();
+        let mut m = build_machine(&p(&["--hd", f.to_str().unwrap(), "--drive-place", "room"]).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(m.scsi_mut().unwrap().drive_place(), Place::Room, "reaches the card");
     }
 
     #[test]
@@ -1471,7 +1609,7 @@ mod tests {
         use honeycrisp::pythia_host::{card_busy, Target};
         let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
         let card = honeycrisp::slot::pythia::Pythia::with_backend(4, Box::new(honeycrisp::slot::pythia::backend::Echo::new()));
-        m.sys.insert_card(4, Box::new(card));
+        m.sys.insert_card(4, Box::new(card)).unwrap();
         m.reset();
         let (talk, said) = (Conversation::default(), Interjections::default());
         let mut watch = None;

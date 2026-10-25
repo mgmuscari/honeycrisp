@@ -70,6 +70,8 @@ pub fn splice_image(old: &[u8], img: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 pub struct Machine {
+    /// Where this frame's audio samples start (the drives' sound mixes in).
+    sound_mark: usize,
     pub cpu: Cpu,
     pub sys: System,
     mouse_button: bool,
@@ -92,12 +94,14 @@ pub struct Machine {
     /// Steering the first toward its target: the closest it has come
     /// (guest pixels, x + y), and reports since it came closer.
     pub agent_mouse_steer: (u32, u32),
+    /// The last frame's activity lights: lit at any time during it.
+    pub leds: crate::leds::Leds,
 }
 
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0) };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0), sound_mark: 0, leds: Default::default() };
         m.reset();
         m
     }
@@ -122,6 +126,7 @@ impl Machine {
 
     /// Run until the video beam finishes the current frame.
     pub fn run_frame(&mut self) {
+        self.sound_mark = self.sys.sound.samples.len();
         self.sys.frame_done = false;
         while !self.sys.frame_done {
             self.cpu.step(&mut self.sys);
@@ -133,6 +138,7 @@ impl Machine {
     /// the instruction at long address `bp` (a test's: T7b U10a's live
     /// compare at the VM's dispatch).
     pub fn run_frame_hook(&mut self, bp: u32, at: &mut dyn FnMut(&mut Machine)) {
+        self.sound_mark = self.sys.sound.samples.len();
         self.sys.frame_done = false;
         while !self.sys.frame_done {
             if (self.cpu.pbr as u32) << 16 | self.cpu.pc as u32 == bp {
@@ -146,6 +152,7 @@ impl Machine {
     /// `run_frame`, with `at` run before every instruction (a test's: T7b
     /// U10a's live compare, which watches vm_sp between dispatches).
     pub fn run_frame_each(&mut self, at: &mut dyn FnMut(&mut Machine)) {
+        self.sound_mark = self.sys.sound.samples.len();
         self.sys.frame_done = false;
         while !self.sys.frame_done {
             at(self);
@@ -154,7 +161,35 @@ impl Machine {
         self.frame_end();
     }
 
+    /// What the lights have to show (crate::leds::Present).
+    pub fn present(&mut self) -> crate::leds::Present {
+        let iwm = &self.sys.iwm;
+        let disks = [0, 1].map(|d| if iwm.drives35[d].disk.is_some() { Some(true) } else if iwm.disks[d].is_some() { Some(false) } else { None });
+        let hds = self.scsi_mut().map_or(0, |c| c.ids().iter().fold(0u8, |a, &i| a | 1 << i));
+        crate::leds::Present { disks, hds }
+    }
+
+    /// Take every device's lights lit since the last call into `leds`.
+    pub fn collect_leds(&mut self) {
+        use crate::leds::Leds;
+        let mut l = self.sys.iwm.take_leds();
+        if let Some(c) = self.scsi_mut() { l |= (c.take_leds() as u32) << Leds::HD_SHIFT; }
+        if let Some(m) = self.sys.modem.as_mut() { l |= m.take_leds(); }
+        self.leds = Leds(l);
+    }
+
     fn frame_end(&mut self) {
+        self.collect_leds();
+        // The hard disks' sound (an external box: after the IIgs's own
+        // audio stage), into this frame's samples at their machine ticks.
+        let n = self.sys.sound.samples.len().saturating_sub(self.sound_mark);
+        if n > 0 {
+            let t0 = self.sys.sound.last_sample_tick() - (n - 1) as f64 * crate::sound::TICKS_PER_OUT;
+            let (slots, sound) = (&mut self.sys.slots, &mut self.sys.sound);
+            if let Some(card) = slots.iter_mut().flatten().find_map(|c| c.as_any_mut()?.downcast_mut::<crate::slot::scsi::ScsiCard>()) {
+                card.mix_sound(&mut sound.samples[self.sound_mark..], t0);
+            }
+        }
         // A card pulling /RES (slot::SlotCard::reset_line): a reset, as
         // from Ctrl-Reset, once per frame.
         if self.sys.slots.iter().flatten().any(|c| c.reset_line()) {
@@ -169,6 +204,24 @@ impl Machine {
 
     /// Current contents of the disk in `drive` (3.5" drives first, then
     /// 5.25"), decoded back to an image file's byte layout.
+    /// Fit the Apple II SCSI Card in slot `slot` with `rom` and the hard
+    /// disks `disks` at their SCSI IDs. With no disk, nothing is fitted:
+    /// the card's empty-bus scan costs about 12 s every boot (mailbox
+    /// #24.2), and a card with nothing on it does nothing for anyone.
+    pub fn fit_scsi(&mut self, slot: usize, rom: Vec<u8>, disks: Vec<(u8, Vec<u8>)>) -> Result<(), String> {
+        if disks.is_empty() { return Ok(()); }
+        let mut card = crate::slot::scsi::ScsiCard::new(rom)?;
+        for (id, d) in disks {
+            card.attach(id, d).map_err(|e| format!("hard disk {id}: {e}"))?;
+        }
+        self.sys.insert_card(slot, Box::new(card)).map_err(|e| format!("the SCSI card: {e}"))
+    }
+
+    /// The SCSI card, in whichever slot it's in.
+    pub fn scsi_mut(&mut self) -> Option<&mut crate::slot::scsi::ScsiCard> {
+        self.sys.slots.iter_mut().flatten().find_map(|c| c.as_any_mut()?.downcast_mut::<crate::slot::scsi::ScsiCard>())
+    }
+
     pub fn disk_image(&mut self, drive: usize) -> Option<Vec<u8>> {
         if let Some(d) = self.sys.iwm.drives35[drive].disk.as_mut() {
             return Some(d.to_image());
@@ -239,6 +292,22 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_scsi_card_is_fitted_only_with_a_disk() {
+        let rom = vec![0; crate::slot::scsi::ROM_SIZE];
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        m.fit_scsi(7, rom.clone(), vec![]).unwrap();
+        assert!(m.scsi_mut().is_none() && m.sys.slots[7].is_none(), "#24.2: a ROM alone fits nothing");
+        let vol = crate::prodos::build(&[], "ONE", 280).unwrap();
+        m.fit_scsi(7, rom.clone(), vec![(0, vol.clone()), (2, vol.clone())]).unwrap();
+        assert_eq!(m.scsi_mut().unwrap().ids(), [0, 2]);
+        let e = m.fit_scsi(7, rom.clone(), vec![(1, vol.clone())]).unwrap_err();
+        assert!(e.contains("slot 7"), "{e}");
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        assert!(m.fit_scsi(5, rom.clone(), vec![(7, vol.clone())]).unwrap_err().contains("hard disk 7"));
+        assert!(m.fit_scsi(5, vec![0; 100], vec![(0, vol)]).is_err(), "a bad ROM");
+    }
+
     use super::*;
 
     /// ROM image whose reset vector points at `code` placed at $FF:E000.
@@ -434,5 +503,34 @@ mod speed_tests {
     fn diagnostic_speed_window_slow() {
         let x = measure(false);
         assert!((0x0E..=0x0F).contains(&x), "slow count ${x:02X}");
+    }
+
+    /// The frame's activity lights, collected at its end from each
+    /// device (crate::leds): drives, hard disks by ID, the modem's panel.
+    #[test]
+    fn the_frame_collects_every_devices_lights() {
+        use crate::leds::Leds;
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        m.collect_leds();
+        assert_eq!(m.leds, Leds(0), "dark, and no modem");
+        m.sys.iwm.access(0xC0E9, None, 0);
+        m.sys.modem = Some(crate::modem::Modem::new(Box::new(crate::modem::Loopback::default())));
+        m.collect_leds();
+        assert!(m.leds.lit(Leds::DISK525[0]) && m.leds.lit(Leds::MODEM | Leds::MR), "{:?}", m.leds);
+    }
+
+    /// What the lights have to show: each floppy drive's kind, the hard
+    /// disks' IDs.
+    #[test]
+    fn present_says_what_sits_on_the_machine() {
+        let mut m = Machine::new(vec![0xEE; 0x2_0000], 2);
+        assert_eq!(m.present().disks, [None, None]);
+        m.insert_disk(1, &vec![0; 143_360], "x.dsk").unwrap();
+        m.insert_disk(0, &vec![0; 819_200], "x.po").unwrap();
+        assert_eq!(m.present().disks, [Some(true), Some(false)]);
+        assert_eq!(m.present().hds, 0);
+        let vol = crate::prodos::build(&[], "ONE", 280).unwrap();
+        m.fit_scsi(7, vec![0; crate::slot::scsi::ROM_SIZE], vec![(3, vol)]).unwrap();
+        assert_eq!(m.present().hds, 1 << 3);
     }
 }

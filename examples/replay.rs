@@ -9,7 +9,7 @@ fn main() {
     let mut m = Machine::new(normalize_rom(std::fs::read("roms/rom01.bin").unwrap()), 18);
     let events: Vec<Event> = text.bytes().map(|k| Event::Propose(Action::KeyInject(k))).collect();
     boot_rom01_to_applesoft(&mut m);
-    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events)))));
+    m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(Echo::scripted(events))))).unwrap();
     grant_input(&mut m, 4).unwrap();
     declare_driver_memory(&mut m, 4);
     request(&mut m, 4, op::PROMPT, b"replay");

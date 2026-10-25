@@ -177,6 +177,23 @@ byte written is ordinary ProDOS that ProDOS 8 and GS/OS read.
   as ProDOS 8 does. The disk was damaged already (a disk check reports
   it); repair it before writing to it (audit A2).
 
+## Hard disks (the Apple II SCSI Card)
+
+With the Apple II SCSI Card fitted and a hard disk on it, each of its
+ProDOS partitions is a volume after the floppy drives (five at most).
+They join `sys.path` as `/NAME` by the rules above, and with no floppy
+the first one is the root. Blocks are read through the card's own
+firmware (its SmartPort entry), so a disk that ProDOS 8 or GS/OS reads,
+Threadsnake reads.
+
+**Hard disks are read-only to Threadsnake.** `import`, `open()` for
+reading and `os.listdir` work; `open(path, 'w')` or `'a'` on a hard
+disk is `OSError: [Errno 30] Read-only file system`, and nothing on the
+disk is read or written for it. The reason: the writer above keeps a
+volume's bitmap in one block, which covers 4,096 blocks (2 MB); a hard
+disk partition is up to 65,535 blocks with sixteen. Write to a hard disk
+from ProDOS 8 or GS/OS meanwhile.
+
 ## A damaged disk
 
 A disk's own pointers aren't trusted. A directory whose chain of blocks

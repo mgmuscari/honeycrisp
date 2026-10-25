@@ -711,7 +711,7 @@ mod tests {
         let settings = Settings { model: "m".into(), params: Params { temperature: Some(0.3), seed: Some(7), ..Params::default() }, ..Settings::default() };
         let (backend, driver) = link(settings);
         let mut m = Iigs::new(crate::rom::image().unwrap(), 18);
-        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend))));
+        m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(backend)))).unwrap();
         m.reset();
         let watch = start_palimpsest(&mut m, 4, goal);
         (m, driver, watch)

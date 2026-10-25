@@ -368,3 +368,19 @@ body:not(.mobile) .phone-only { display: none !important; }
 #win-library .disk p { margin: 0 0 calc(2 * var(--u)); }
 #win-library .disk .row { flex-wrap: wrap; }
 body.mobile #win-library { width: auto; height: auto; }
+
+/* Activity lights (crate::leds): a lit lamp bright in its colour, a dark
+   one dim (the core's colours, as the desktop's); the floppy icons' lamp is
+   there while a disk is in. */
+.icon svg .disk-led { fill: none; stroke: none; }
+.icon:not(.empty) svg .disk-led { fill: #000; stroke: #000; }
+.icon.lit525 svg .disk-led { fill: #ff3020; }
+.icon.lit35 svg .disk-led { fill: #40ff40; }
+.icon.lit svg .hd-led { fill: #40ff40; }
+.led { display: inline-block; width: calc(12 * var(--u)); height: calc(8 * var(--u)); border: var(--u) solid #000; background: #fff; vertical-align: middle; margin-right: calc(2 * var(--u)); }
+.led.lit { background: #40ff40; }
+.lamps { display: flex; gap: calc(4 * var(--u)); align-items: center; margin-left: auto; }
+.lamps:empty { display: none; }
+.lamps .lamp { display: flex; align-items: center; }
+.infobar > .t { min-width: 0; overflow: hidden; }
+.infobar > .lamps { flex: none; }

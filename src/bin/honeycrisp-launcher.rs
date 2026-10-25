@@ -206,6 +206,27 @@ struct Config {
     /// `changes` says, since there's no original to protect.
     #[serde(default)]
     fresh: [bool; 2],
+    /// Hard disks on the Apple II SCSI Card, by SCSI ID 0-6: Remove leaves
+    /// a gap and Add takes the lowest free ID, so a disk keeps its ID and
+    /// its place in the boot order (scsi mailbox #4).
+    #[serde(default)]
+    hard_disks: [Option<String>; 7],
+    /// Each hard disk was made here (New Blank): it saves in place.
+    #[serde(default)]
+    hd_fresh: [bool; 7],
+    /// The card's ROM, 341-0437-A; None: the emulator's default,
+    /// roms/341-0437-A.bin. The card is fitted only with a hard disk.
+    #[serde(default)]
+    scsi_rom: Option<String>,
+    #[serde(default = "default_scsi_slot")]
+    scsi_slot: usize,
+    /// The hard disks' sound, 0-100% (50: as tuned; 0: off).
+    #[serde(default = "default_drive_volume")]
+    drive_volume: u8,
+    /// Where the hard disks are heard from (scsi::room::Place's name);
+    /// None: never chosen, so the default, whatever it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_place: Option<String>,
     ram_kb: usize,
     joystick: bool,
     /// The monitor look (display only; the agent sees clean pixels).
@@ -332,6 +353,12 @@ impl Config {
             rom: None,
             disks: [None, None],
             fresh: [false, false],
+            hard_disks: Default::default(),
+            hd_fresh: [false; 7],
+            scsi_rom: None,
+            scsi_slot: default_scsi_slot(),
+            drive_volume: default_drive_volume(),
+            drive_place: None,
             ram_kb: 1152,
             joystick: false,
             crt: Monitor::Clean,
@@ -446,18 +473,96 @@ fn make_blank(path: &Path, kb: u32) -> Result<(), String> {
     let blocks = if kb == 140 { BLOCKS_140K } else { BLOCKS_800K };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let img = blank_at(&volume_for(path), blocks, prodos_stamp(now))?;
-    std::fs::write(path, img).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+    honeycrisp::frontend::write_atomic(path, &img).map_err(|e| format!("couldn't write {e}"))
+}
+
+fn default_scsi_slot() -> usize {
+    honeycrisp::slot::scsi::DEFAULT_SLOT
+}
+
+fn default_drive_volume() -> u8 {
+    honeycrisp::slot::scsi::DEFAULT_DRIVE_VOLUME
+}
+
+fn default_drive_place() -> String {
+    honeycrisp::scsi::room::Place::default().name().into()
+}
+
+/// The place a config hears its drives from: its choice, or the default.
+fn drive_place(cfg: &Config) -> String {
+    cfg.drive_place.clone().unwrap_or_else(default_drive_place)
+}
+
+/// What a hard-disk file is: a partitioned disk, a ProDOS volume, a blank.
+fn describe_hd(path: &str) -> String {
+    let Ok(d) = std::fs::read(path) else { return "missing".into() };
+    let mb = d.len() as f64 / 1_048_576.0;
+    match honeycrisp::scsi::apm::format_of(&d) {
+        Ok(f) => format!("{mb:.1} MB {}", honeycrisp::scsi::apm::format_words(f)),
+        Err(e) => e,
+    }
+}
+
+/// A new blank hard disk's partitions' names, from its file's name: the
+/// one name alone, or numbered (WORK1, WORK2, ...) within ProDOS's 15.
+fn hd_volume_names(path: &Path, parts: usize) -> Vec<String> {
+    let base = volume_for(path);
+    if parts == 1 { return vec![base]; }
+    (1..=parts).map(|i| {
+        let n = i.to_string();
+        format!("{}{n}", base.chars().take(15 - n.len()).collect::<String>())
+    }).collect()
+}
+
+/// Write a new blank hard disk of `blocks` at `path` (an .hda: Apple
+/// Partition Map, ProDOS partitions of at most 65,535 blocks, named for the
+/// file). The names it got.
+fn make_blank_hd(path: &Path, blocks: u32) -> Result<Vec<String>, String> {
+    use honeycrisp::scsi::apm::{blank, blank_layout};
+    let names = hd_volume_names(path, blank_layout(blocks).len());
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let img = blank(blocks, &refs, honeycrisp::prodos::prodos_stamp(now))?;
+    honeycrisp::frontend::write_atomic(path, &img).map_err(|e| format!("couldn't write {e}"))?;
+    Ok(names)
+}
+
+/// The hard disks' flags: each at its ID, from a private copy or saved
+/// back as `changes` says (a disk made here saves in place), and the card's
+/// ROM and slot. Nothing when there's no hard disk: no card is fitted.
+fn hd_args(cfg: &Config) -> Result<Vec<String>, String> {
+    let mut a: Vec<String> = Vec::new();
+    for (id, d) in cfg.hard_disks.iter().enumerate() {
+        let Some(d) = d else { continue };
+        if !Path::new(d).exists() {
+            return Err(format!("hard disk {id} not found: {d}"));
+        }
+        let (copy, save) = if cfg.hd_fresh[id] { (false, true) } else { disk_mode_for(cfg.changes) };
+        let path = if copy { private_copy(cfg, d)? } else { PathBuf::from(d) };
+        a.extend(["--hd-id".into(), id.to_string(), path.to_string_lossy().into_owned()]);
+        if save { a.extend(["--writeback-hd-id".into(), id.to_string()]); }
+    }
+    if a.is_empty() { return Ok(a); }
+    if let Some(r) = &cfg.scsi_rom { a.extend(["--scsi-rom".into(), r.clone()]); }
+    if cfg.scsi_slot != default_scsi_slot() { a.extend(["--scsi-slot".into(), cfg.scsi_slot.to_string()]); }
+    if cfg.drive_volume != default_drive_volume() { a.extend(["--drive-volume".into(), cfg.drive_volume.to_string()]); }
+    if drive_place(cfg) != default_drive_place() { a.extend(["--drive-place".into(), drive_place(cfg)]); }
+    Ok(a)
+}
+
+fn disk_mode_for(changes: Changes) -> (bool, bool) {
+    match changes {
+        Changes::Discard => (false, false),
+        Changes::PrivateCopy => (true, true),
+        Changes::Original => (false, true),
+    }
 }
 
 /// How drive `i`'s disk launches: (from a private copy, saved back). A
 /// disk made here saves in place; the others follow `changes`.
 fn disk_mode(cfg: &Config, i: usize) -> (bool, bool) {
     if cfg.fresh[i] { return (false, true); }
-    match cfg.changes {
-        Changes::Discard => (false, false),
-        Changes::PrivateCopy => (true, true),
-        Changes::Original => (false, true),
-    }
+    disk_mode_for(cfg.changes)
 }
 
 fn file_name(path: &str) -> String {
@@ -638,6 +743,7 @@ fn launch(cfg: &Config) -> Result<Child, String> {
         if save { cmd.arg("--writeback-drive").arg((i + 1).to_string()); }
     }
     cmd.args(deck_args(cfg, &support_dir())?);
+    cmd.args(hd_args(cfg)?);
     cmd.args(modem_args(cfg));
     cmd.args(accel_args(cfg));
     if cfg.joystick {
@@ -970,6 +1076,102 @@ impl App {
                 });
                 ui.end_row();
             }
+
+            ui.label("Hard disks");
+            ui.vertical(|ui| {
+                for id in 0..7 {
+                    let Some(p) = cfg.hard_disks[id].clone() else { continue };
+                    ui.horizontal(|ui| {
+                        ui.label(format!("ID {id}"));
+                        if ui.button("Remove").on_hover_text("Off the card. The others keep their IDs.").clicked() {
+                            cfg.hard_disks[id] = None;
+                            cfg.hd_fresh[id] = false;
+                            changed = true;
+                        }
+                        let made = if cfg.hd_fresh[id] { ", made here: saves in place" } else { "" };
+                        ui.label(format!("{}  ({}{made})", file_name(&p), describe_hd(&p))).on_hover_text(&p);
+                    });
+                }
+                let free = (0..7).find(|&i| cfg.hard_disks[i].is_none());
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(free.is_some(), |ui| {
+                        if ui.button("Add…").on_hover_text("A hard disk image: a partitioned disk (.hda, .img), a ProDOS volume (.hdv, .po, .2mg) or a blank one. It takes the lowest free SCSI ID; ID 6 boots first.").clicked() {
+                            if let (Some(id), Some(p)) = (free, rfd::FileDialog::new()
+                                .set_title("Hard disk image")
+                                .add_filter("Hard disk images", &["hda", "hdv", "po", "2mg", "img", "HDA", "HDV", "PO", "2MG", "IMG"])
+                                .add_filter("All files", &["*"])
+                                .pick_file())
+                            {
+                                cfg.hard_disks[id] = Some(p.to_string_lossy().into_owned());
+                                cfg.hd_fresh[id] = false;
+                                changed = true;
+                            }
+                        }
+                        ui.menu_button("New Blank…", |ui| {
+                            for (i, (label, blocks)) in honeycrisp::scsi::apm::PRESETS.iter().enumerate() {
+                                let text = if i == honeycrisp::scsi::apm::DEFAULT_PRESET { format!("{label} (default)") } else { label.to_string() };
+                                if ui.button(text).clicked() {
+                                    ui.close();
+                                    if let (Some(id), Some(p)) = (free, rfd::FileDialog::new()
+                                        .set_title("New blank hard disk")
+                                        .add_filter("Hard disk", &["hda"])
+                                        .set_file_name("HD.hda")
+                                        .save_file())
+                                    {
+                                        let p = if p.extension().is_none() { p.with_extension("hda") } else { p };
+                                        match make_blank_hd(&p, *blocks) {
+                                            Ok(names) => {
+                                                status = Some(format!("made {} ({label}: /{}) at SCSI ID {id}", p.display(), names.join(", /")));
+                                                cfg.hard_disks[id] = Some(p.to_string_lossy().into_owned());
+                                                cfg.hd_fresh[id] = true;
+                                                changed = true;
+                                            }
+                                            Err(e) => status = Some(e),
+                                        }
+                                    }
+                                }
+                            }
+                        }).response.on_hover_text("A new hard disk: ProDOS partitions of up to 32 MB, named for its file, saved where you choose");
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Card ROM");
+                    match &cfg.scsi_rom {
+                        Some(r) => { ui.label(file_name(r)).on_hover_text(r); }
+                        None => { ui.weak("roms/341-0437-A.bin"); }
+                    }
+                    if ui.button("Choose…").on_hover_text("The Apple II SCSI Card's ROM, 341-0437-A (16K), which Honeycrisp doesn't include. The card is fitted only when there's a hard disk.").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().set_title("Choose the SCSI card ROM (341-0437-A)").pick_file() {
+                            cfg.scsi_rom = Some(p.to_string_lossy().into_owned());
+                            changed = true;
+                        }
+                    }
+                    ui.label("Slot");
+                    egui::ComboBox::from_id_salt("scsi_slot").selected_text(cfg.scsi_slot.to_string()).show_ui(ui, |ui| {
+                        for n in 1..=7usize {
+                            if ui.selectable_value(&mut cfg.scsi_slot, n, n.to_string()).changed() { changed = true; }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Drive sound");
+                    let r = ui.add(egui::Slider::new(&mut cfg.drive_volume, 0..=100).suffix("%"))
+                        .on_hover_text("The hard disks' seeks and spindle, mixed beside the IIgs's own audio. 50% is as tuned; 0 is silent.");
+                    if r.changed() { changed = true; }
+                    use honeycrisp::scsi::room::Place;
+                    let now = drive_place(cfg);
+                    let shown = now.parse::<Place>().map_or(now.clone(), |p| p.label().into());
+                    egui::ComboBox::from_id_salt("drive_place").selected_text(shown).show_ui(ui, |ui| {
+                        for p in Place::ALL {
+                            if ui.selectable_label(now == p.name(), p.label()).clicked() && now != p.name() {
+                                cfg.drive_place = Some(p.name().into());
+                                changed = true;
+                            }
+                        }
+                    }).response.on_hover_text("Where the drive is heard from: alone and dry, or in the 40SC's case on the desk, in a small room, or under the desk.");
+                });
+            });
+            ui.end_row();
 
             ui.label("Memory");
             egui::ComboBox::from_id_salt("ram")
@@ -1823,4 +2025,135 @@ mod tests {
         assert_eq!(s.configs[0].agent.as_ref().unwrap().model, "deepseek/deepseek-v4.1-flash-1017", "the old default: moved");
         assert_eq!(s.configs[1].agent.as_ref().unwrap().model, "qwen/qwen3", "a choice: kept");
     }
+
+    #[test]
+    fn hard_disks_keep_their_ids_through_a_save_and_old_configs_have_none() {
+        let mut c = Config::new("a");
+        c.hard_disks[0] = Some("/x/a.hda".into());
+        c.hard_disks[2] = Some("/x/c.hdv".into());
+        c.hd_fresh[2] = true;
+        c.scsi_rom = Some("/r/341-0437-A.bin".into());
+        c.scsi_slot = 5;
+        let saved = Saved { configs: vec![c], selected: 0 };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let b = &back.configs[0];
+        assert_eq!(b.hard_disks[0].as_deref(), Some("/x/a.hda"));
+        assert_eq!(b.hard_disks[1], None, "#4: a gap stays a gap");
+        assert_eq!(b.hard_disks[2].as_deref(), Some("/x/c.hdv"));
+        assert_eq!((b.hd_fresh[2], b.scsi_slot, b.scsi_rom.as_deref()), (true, 5, Some("/r/341-0437-A.bin")));
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let o: Saved = serde_json::from_str(old).unwrap();
+        assert!(o.configs[0].hard_disks.iter().all(Option::is_none));
+        assert_eq!((o.configs[0].scsi_slot, o.configs[0].scsi_rom.clone()), (7, None));
+        assert!(hd_args(&o.configs[0]).unwrap().is_empty(), "no hard disk: no card, no flags");
+    }
+
+    #[test]
+    fn the_drive_volume_is_saved_and_passed_with_the_hard_disks() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let o: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(o.configs[0].drive_volume, 50, "older settings: the default");
+        let dir = std::env::temp_dir().join(format!("hc-dvol-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.hda");
+        std::fs::write(&a, [0u8; 1024]).unwrap();
+        let mut cfg = Config::new("dv");
+        cfg.drive_volume = 20;
+        assert!(hd_args(&cfg).unwrap().is_empty(), "no hard disk: no card, no flags");
+        cfg.hard_disks[0] = Some(a.to_string_lossy().into_owned());
+        cfg.hd_fresh[0] = true;
+        assert!(hd_args(&cfg).unwrap().ends_with(&["--drive-volume".into(), "20".into()]));
+        cfg.drive_volume = 0;
+        assert!(hd_args(&cfg).unwrap().ends_with(&["--drive-volume".into(), "0".into()]));
+        cfg.drive_volume = 50;
+        assert!(!hd_args(&cfg).unwrap().contains(&"--drive-volume".to_string()), "the default needs no flag");
+        cfg.drive_volume = 70;
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.drive_volume, 70);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A config that never chose a place follows the default (under the
+    /// desk, Maddy's pick, 2026-10-25), even after it's saved; a chosen
+    /// one is kept and passed unless it is the default.
+    #[test]
+    fn the_drive_place_is_saved_and_passed_with_the_hard_disks() {
+        let old = r#"{"configs":[{"name":"a","rom":null,"disks":[null,null],"ram_kb":1152,"joystick":false,"changes":"Discard"}],"selected":0}"#;
+        let o: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(o.configs[0].drive_place, None, "older settings: never chose");
+        assert_eq!(drive_place(&o.configs[0]), "under-desk");
+        let dir = std::env::temp_dir().join(format!("hc-dplace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.hda");
+        std::fs::write(&a, [0u8; 1024]).unwrap();
+        let mut cfg = Config::new("dp");
+        assert_eq!(cfg.drive_place, None, "a new config follows the default");
+        let saved: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.drive_place, None, "and still does once saved");
+        cfg.drive_place = Some("room".into());
+        assert!(hd_args(&cfg).unwrap().is_empty(), "no hard disk: no card, no flags");
+        cfg.hard_disks[0] = Some(a.to_string_lossy().into_owned());
+        cfg.hd_fresh[0] = true;
+        assert!(hd_args(&cfg).unwrap().ends_with(&["--drive-place".into(), "room".into()]));
+        cfg.drive_place = Some("under-desk".into());
+        assert!(!hd_args(&cfg).unwrap().contains(&"--drive-place".to_string()), "the default needs no flag");
+        cfg.drive_place = None;
+        assert!(!hd_args(&cfg).unwrap().contains(&"--drive-place".to_string()));
+        cfg.drive_place = Some("desk".into());
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.drive_place.as_deref(), Some("desk"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_disks_launch_at_their_ids_and_save_as_their_mode_says() {
+        let dir = std::env::temp_dir().join(format!("hc-hd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, c) = (dir.join("a.hda"), dir.join("c.hdv"));
+        std::fs::write(&a, [0u8; 1024]).unwrap();
+        std::fs::write(&c, [0u8; 1024]).unwrap();
+        let mut cfg = Config::new("hd");
+        cfg.hard_disks[0] = Some(a.to_string_lossy().into_owned());
+        cfg.hard_disks[2] = Some(c.to_string_lossy().into_owned());
+        cfg.hd_fresh[2] = true;
+        cfg.changes = Changes::Discard;
+        let args = hd_args(&cfg).unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(args, ["--hd-id".to_string(), "0".into(), s(&a), "--hd-id".into(), "2".into(), s(&c), "--writeback-hd-id".into(), "2".into()],
+            "ID 0 discards; ID 2 was made here and saves in place");
+        cfg.changes = Changes::Original;
+        cfg.scsi_slot = 4;
+        cfg.scsi_rom = Some("/r/rom.bin".into());
+        let args = hd_args(&cfg).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--writeback-hd-id", "0"]));
+        assert!(args.ends_with(&["--scsi-rom".into(), "/r/rom.bin".into(), "--scsi-slot".into(), "4".into()]));
+        cfg.hard_disks[5] = Some("/nowhere/x.hda".into());
+        assert!(hd_args(&cfg).unwrap_err().contains("hard disk 5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_blank_hard_disk_is_apples_40sc_by_default_named_for_its_file() {
+        let dir = std::env::temp_dir().join(format!("hc-blankhd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("Work.hda");
+        let (_, blocks) = honeycrisp::scsi::apm::PRESETS[honeycrisp::scsi::apm::DEFAULT_PRESET];
+        assert_eq!(make_blank_hd(&p, blocks).unwrap(), ["WORK1", "WORK2"]);
+        let img = std::fs::read(&p).unwrap();
+        assert_eq!(img.len(), 82_020 * 512);
+        let parts = honeycrisp::scsi::apm::partitions(&img);
+        assert_eq!(parts.len(), 3, "the map and two volumes");
+        for (q, name) in parts[1..].iter().zip(["WORK1", "WORK2"]) {
+            let vol = &img[q.start as usize * 512..(q.start + q.size) as usize * 512];
+            assert!(honeycrisp::prodos::check(vol).ok());
+            assert_eq!(honeycrisp::prodos::Volume::new(vol).name(), name);
+        }
+        assert!(describe_hd(&p.to_string_lossy()).contains("partitioned disk"));
+        let raw = dir.join("raw.img");
+        std::fs::write(&raw, vec![0u8; 4096 * 512]).unwrap();
+        assert!(describe_hd(&raw.to_string_lossy()).contains("raw disk (no partition map)"));
+        assert_eq!(hd_volume_names(Path::new("/x/a.very.long.name.hda"), 2), ["A.VERY.LONG.NA1", "A.VERY.LONG.NA2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

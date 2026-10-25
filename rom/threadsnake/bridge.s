@@ -28,6 +28,7 @@ BR_WRBLK = br_wrblk & $FFFF
 BR_CLOCK = br_clock & $FFFF
 BR_WPCHK = br_wpchk & $FFFF
 BR_RDTRK = br_rdtrk & $FFFF
+BR_SPCALL = br_spcall & $FFFF
 
         .org $FFF000
 
@@ -105,6 +106,12 @@ br_wpchk:                       ; slot 6 drive 1 write-protected? A = 0, or
         sta f:br_a
         lda #$0014
         bra br_go
+br_spcall:                      ; the SCSI card's SmartPort call sp_cmd with
+        php                     ; sp_pl (scsi U8): A = 0, or its error;
+        rep #$30                ; sp_cmd $FF finds the card (sp_slot)
+        sta f:br_a
+        lda #$0018
+        bra br_go
 br_rdtrk:                       ; block A's track into the track buffer:
         php                     ; A = 0, PD_BUSY, or rdblk's errors (rdtrk,
         rep #$30                ; trackread)
@@ -152,7 +159,7 @@ br_go:  sta f:br_fn
         lda f:br_a
         plp
         rtl
-br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk, wpchk, rdtrk
+br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, wrblk, br_clk, wpchk, rdtrk, spcall
 
 ; GETLN for the REPL (Threadsnake's ts_repl): while it waits for a key, the
 ; Pythia card in slot 4 may ask for its driver (ATTACH, mailbox #54).
@@ -634,6 +641,143 @@ PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
         .assert rh_ag + 2 <= pd_ht && pd_ep + 2 <= pd_clk && pd_clk + 4 <= pd_tf && pd_tf < pd_mt && pd_mt + 2 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
         .assert PD_BUF + 512 <= pd_wn && pd_wn + 86 = pd_wm && (pd_wm & $FF) = 0 && pd_wm + 256 <= $7000, "wrblk's nibbles in bank 0"
+; ---------------------------------------------------------------------
+; The Apple II SCSI Card's hard disks (scsi U8; design scsi-hard-disk.md,
+; mailbox #2, #7): Threadsnake calls the card's own SmartPort entry,
+; $Cn00 + ($CnFF) + 3, as ProDOS 8 and GS/OS's generated driver do, so
+; Palimpsest holds no SCSI code. The card is found by its ID bytes
+; ($Cn01/03/05/07 = $20/$00/$03/$00, SmartPort; $CnFB bit 1: SCSI).
+; Around every call: interrupts off, the card's slot selected in $C02D
+; for the call alone, and the card's footprint in bank 0 (zero page
+; $19-$1C, $46-$47, $F6-$FD and $07F8: verifier #10) saved and put back
+; (the lead's rule, U8): Palimpsest's own values there survive. Then
+; $CFFF, so the card's $C800 window is given back.
+sp_slot  = $6A40            ; the card's slot; 0: not looked for; $FF: none
+sp_cmd   = $6A41            ; the call: $00 STATUS, $01 READ BLOCK,
+                            ; $02 WRITE BLOCK; $FF: find the card
+sp_pl    = $6A42            ; its parameter list (count, unit, a buffer's
+                            ; address, then a block (3) or status code (1))
+sp_tr    = $6A49            ; JSR entry / .byte cmd / .word sp_pl / RTS
+sp_st    = $6A50            ; STATUS's list (8 bytes)
+sp_zp    = $6A58            ; the footprint while the card runs (15 bytes)
+sp_res   = $6A67            ; the call's result
+        .assert pd_mt + 2 <= sp_slot && sp_pl + 7 <= sp_tr && sp_tr + 7 <= sp_st && sp_st + 8 <= sp_zp && sp_zp + 15 <= sp_res && sp_res < (vt_seen & $FFFF) && (vt_t2 & $FFFF) + 2 <= pd_aux, "the SCSI call's state, and prodos.s's vt_seen, in bank 0"
+sc_bits: .byte $00, $02, $04, $08, $10, $20, $40, $80
+; Emulation mode, A8 X8, D = 0, DBR = 0. A = 0, or the card's error.
+spcall: php
+        sei
+sc_enter:                       ; (tests: the footprint as Palimpsest left it)
+        ldx #$00
+@sv1:   lda $19,x
+        sta sp_zp,x
+        inx
+        cpx #$04
+        bne @sv1
+        lda $46
+        sta sp_zp+4
+        lda $47
+        sta sp_zp+5
+        ldx #$00
+@sv2:   lda $F6,x
+        sta sp_zp+6,x
+        inx
+        cpx #$08
+        bne @sv2
+        lda $07F8
+        sta sp_zp+14
+        lda $C02D
+        pha
+        lda sp_cmd
+        cmp #$FF
+        bne @call
+        ldx #$07                ; find the card: slot 7 down to 1
+@slot:  pla
+        pha
+        ora sc_bits,x
+        sta $C02D
+        txa
+        ora #$C0
+        sta $F7
+        stz $F6
+        ldy #$01
+        lda ($F6),y
+        cmp #$20
+        bne @no
+        ldy #$03
+        lda ($F6),y
+        bne @no
+        ldy #$05
+        lda ($F6),y
+        cmp #$03
+        bne @no
+        ldy #$07
+        lda ($F6),y
+        bne @no
+        ldy #$FB
+        lda ($F6),y
+        and #$02
+        bne @found
+@no:    dex
+        bne @slot
+        ldx #$FF                ; (none)
+@found: stx sp_slot
+        lda #$00
+        bra @done
+@call:  ldx sp_slot
+        pla
+        pha
+        ora sc_bits,x
+        sta $C02D
+        txa                     ; the entry: $Cn00 + ($CnFF) + 3
+        ora #$C0
+        sta $F7
+        sta sp_tr+2
+        stz $F6
+        ldy #$FF
+        lda ($F6),y
+        clc
+        adc #$03
+        sta sp_tr+1
+        lda #$20                ; JSR
+        sta sp_tr
+        lda sp_cmd
+        sta sp_tr+3
+        lda #<sp_pl
+        sta sp_tr+4
+        lda #>sp_pl
+        sta sp_tr+5
+        lda #$60                ; RTS
+        sta sp_tr+6
+        jsr sp_tr
+        bcs @done               ; (carry: A the error)
+        lda #$00
+@done:  sta sp_res
+        lda $CFFF               ; (the card's $C800 window given back)
+        pla
+        sta $C02D
+        ldx #$00
+@rs1:   lda sp_zp,x
+        sta $19,x
+        inx
+        cpx #$04
+        bne @rs1
+        lda sp_zp+4
+        sta $46
+        lda sp_zp+5
+        sta $47
+        ldx #$00
+@rs2:   lda sp_zp+6,x
+        sta $F6,x
+        inx
+        cpx #$08
+        bne @rs2
+        lda sp_zp+14
+        sta $07F8
+sc_leave:                       ; (tests: the footprint as it goes back)
+        lda sp_res
+        plp
+        rts
+
 rdblk:  php
         sei
         lda #$00                ; (a read)
@@ -1334,3 +1478,225 @@ pd_d12: rts
 msg_hint:
         .byte 13,"monitor() GOES TO THE * MONITOR",13,0
         .assert * <= $FFFB2F, "the bridge runs into the Apple II entry points"
+
+
+; ---------------------------------------------------------------------
+; The SCSI card's units, prodos.s's side (scsi U8). Native code, in the
+; gap between the monitor's INIT and HOME entries (palimpsest.s): bank
+; $FF's Threadsnake runs to $FF:C100, and the bridge to INIT's $FB2F.
+; Reached by prodos.s's and pdwrite.s's jsr, in the same bank.
+        .org $FFFB32
+        .a16
+        .i16
+; ---------------------------------------------------------------------
+; The SCSI card's hard disks (scsi U8): its SmartPort units 1-5 are units
+; 3-7. Everything goes through bridge.s spcall, the card's own entry.
+
+; Carry clear, A = how many SmartPort units the card has (its STATUS of
+; unit 0), at most SC_UNITS ([INF]: a disk with more partitions shows the
+; first SC_UNITS); carry set: no card (it's looked for once a reset:
+; sp_slot).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sc_count:
+        lda f:sp_slot
+        and #$00FF
+        bne @have
+        M8
+        lda #$FF
+        sta f:sp_cmd
+        M16
+        jsl BR_SPCALL
+        lda f:sp_slot
+        and #$00FF
+@have:  cmp #$00FF
+        beq @no
+        M8
+        lda #$00                ; STATUS unit 0, code 0: the count
+        sta f:sp_cmd
+        lda #$03
+        sta f:sp_pl
+        lda #$00
+        sta f:sp_pl+1
+        sta f:sp_pl+4
+        lda #<sp_st
+        sta f:sp_pl+2
+        lda #>sp_st
+        sta f:sp_pl+3
+        M16
+        jsl BR_SPCALL
+        and #$00FF
+        bne @no
+        lda f:sp_st
+        and #$00FF
+        cmp #SC_UNITS
+        bcc @ok
+        lda #SC_UNITS
+@ok:    clc
+        rts
+@no:    sec
+        rts
+
+        .assert * <= $FFFBB3, "the SCSI helpers run into the ID bytes at $FBB3"
+
+; (Past the ID bytes $FBB3, $FBBF and $FBC0, which Apple software reads to
+; tell what machine it's on: they stay as main has them, reviewer #54.)
+        .org $FFFBC1
+; The card's partitions read into the table, once a reset (a hard disk
+; isn't swapped): each unit the card has gets its name read (vt_read,
+; through sc_rdblk), the rest are no volume. No card: none.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sc_scan:
+        lda f:vt_ent+16*SC_FIRST
+        and #$00FF
+        cmp #$00FF
+        bne @x                  ; (read this reset)
+        jsr sc_count
+        bcc @n
+        lda #$0000
+@n:     pha                     ; (3,s: the card's units)
+        lda #SC_FIRST
+@u:     pha                     ; (1,s: the unit)
+        sec
+        sbc #SC_FIRST
+        cmp 3,s
+        bcs @none
+        lda 1,s
+        jsr vt_read
+        bra @nx
+@none:  lda 1,s
+        jsr vt_off
+        lda #$0000
+        M8
+        sta f:vt_ent,x
+        M16
+@nx:    pla
+        inc a
+        cmp #VT_UNITS
+        bcc @u
+        pla
+@x:     rts
+
+; Block A of hard-disk unit pd_unit into PD_BUF (the card's READ BLOCK):
+; A = 0, or the card's error (ProDOS's numbers: $27, $28, $2D).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sc_rdblk:
+        pha
+        M8
+        lda #$01
+        sta f:sp_cmd
+        lda #$03
+        sta f:sp_pl
+        lda f:pd_unit
+        sec
+        sbc #SC_FIRST-1         ; (unit 3 is the card's unit 1)
+        sta f:sp_pl+1
+        lda #<PD_BUF
+        sta f:sp_pl+2
+        lda #>PD_BUF
+        sta f:sp_pl+3
+        lda 1,s
+        sta f:sp_pl+4
+        lda 2,s
+        sta f:sp_pl+5
+        lda #$00
+        sta f:sp_pl+6
+        M16
+        pla
+        jsl BR_SPCALL
+        and #$00FF
+        rts
+
+        .assert * <= $FFFC58, "the SCSI helpers run into the monitor's HOME"
+
+; (In the gap between the monitor's COUT1 and SETKBD entries.)
+        .org $FFFDF3
+
+; prodos.s's, moved here for bank $FF's room (scsi U8):
+
+; The lookup's unit := A (pd_unit); a name map kept from another unit's
+; folder is forgotten (pd_mkey is a folder's key block, which every
+; volume has).
+; Entry A16 I16; exit A16 I16.
+pd_setunit:
+        sta f:pd_unit
+        eor f:pd_munit
+        and #$00FF
+        beq @x
+        lda f:pd_unit
+        M8
+        sta f:pd_munit
+        M16
+        lda #$0000
+        sta f:pd_mkey
+@x:     rts
+
+        .assert * <= $FFFE1F, "the SCSI helpers run into IDROUTINE at $FE1F"
+
+; (Past $FE1F, the IIgs's IDROUTINE: as main has it, reviewer #54.)
+        .org $FFFE20
+
+; pd_blk's: carry clear when pd_unit isn't a hard disk (pd_blk goes on);
+; else block 3,s (pd_blk's 1,s) read by the card, cached as pd_blk caches
+; (pd_cblk, pd_cunit, pd_cerr; pd_ferr on an error), carry set, A = 0 or
+; the error. Here so bank $FF's Threadsnake keeps its room.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sc_blk:
+        lda f:pd_unit
+        and #$00FF
+        cmp #SC_FIRST
+        bcs @hd
+        clc
+        rts
+@hd:    lda 3,s
+        jsr sc_rdblk
+        pha                     ; (1,s: the result; 5,s: the block)
+        lda 5,s
+        sta f:pd_cblk
+        lda f:pd_unit
+        M8
+        sta f:pd_cunit
+        M16
+        lda 1,s
+        sta f:pd_cerr
+        beq @ok
+        sta f:pd_ferr
+@ok:    pla
+        sec
+        rts
+
+; Carry set, A = $2B (pd_ferr too) when pd_unit is a hard disk: read-only
+; to Threadsnake in v1 (lead #49: the writer knows one-block bitmaps, a
+; partition has up to sixteen). Else carry clear, A kept.
+; Entry A16 I16; exit A16 I16.
+sc_ro:
+        pha
+        lda f:pd_unit
+        and #$00FF
+        cmp #SC_FIRST
+        bcs @ro
+        pla
+        clc
+        rts
+@ro:    pla
+        lda #$002B
+        sta f:pd_ferr
+        sec
+        rts
+
+; Unit A's '/NAME' not in sys.path (its name changed, or went).
+vt_unsync:
+        tax
+        lda #$0001
+@s:     dex
+        bmi @m
+        asl a
+        bra @s
+@m:     eor #$FFFF
+        M8
+        and f:vt_sync
+        sta f:vt_sync
+        M16
+        rts
+
+        .assert * <= $FFFE89, "the SCSI helpers run into the monitor's SETKBD"
+

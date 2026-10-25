@@ -33,6 +33,11 @@
       <li data-act="blank-disk-1"><span class="t">New Blank Disk 2...</span></li>
       <li data-act="library"><span class="t">Disk Library...</span></li>
       <li data-act="open-rom"><span class="t">Choose ROM...</span></li>
+      <li class="sep"></li>
+      <li data-act="open-hd"><span class="t">Attach Hard Disk...</span></li>
+      <li data-act="blank-hd"><span class="t">New Blank Hard Disk...</span></li>
+      <li data-act="open-scsi-rom"><span class="t">Choose SCSI ROM...</span></li>
+      <li class="sep"></li>
       <li data-act="open-board"><span class="t">Import Board Twin...</span></li>
       <li class="sep"></li>
       <li data-act="save-disk-0" data-need="disk0"><span class="t">Save Disk 1 Copy</span></li>
@@ -100,13 +105,21 @@
       <g fill="#fff" stroke="#000" shape-rendering="crispEdges">
         <path d="M5.5 4.5h19l3 3v20h-22z"/><path d="M10.5 4.5v8h11v-8"/><path d="M17.5 6.5h2v4h-2z" fill="#000"/>
         <path d="M8.5 16.5h15v11h-15z"/><path d="M10.5 19.5h11M10.5 22.5h11M10.5 25.5h7" fill="none"/>
+        <path class="disk-led" d="M19.5 23.5h4v3h-4z"/>
       </g></svg><span class="label t" id="label-disk0">Disk 1</span></button>
 
     <button class="icon" id="icon-disk1" data-slot="disk1" draggable="true"><svg viewBox="0 0 32 32" aria-hidden="true">
       <g fill="#fff" stroke="#000" shape-rendering="crispEdges">
         <path d="M5.5 4.5h19l3 3v20h-22z"/><path d="M10.5 4.5v8h11v-8"/><path d="M17.5 6.5h2v4h-2z" fill="#000"/>
         <path d="M8.5 16.5h15v11h-15z"/><path d="M10.5 19.5h11M10.5 22.5h11M10.5 25.5h7" fill="none"/>
+        <path class="disk-led" d="M19.5 23.5h4v3h-4z"/>
       </g></svg><span class="label t" id="label-disk1">Disk 2</span></button>
+
+    <button class="icon" id="icon-hd" data-slot="hd" draggable="true"><svg viewBox="0 0 32 32" aria-hidden="true">
+      <g fill="#fff" stroke="#000" shape-rendering="crispEdges">
+        <path d="M3.5 11.5h25v10h-25z"/><path d="M5.5 14.5h15M5.5 17.5h11" fill="none"/>
+        <path class="hd-led" d="M22.5 15.5h4v3h-4z" fill="#000"/><path d="M4.5 21.5v2h23v-2" fill="none"/>
+      </g></svg><span class="label t" id="label-hd">Hard Disks</span></button>
 
     <button class="icon" id="icon-monitor" data-slot="monitor"><svg viewBox="0 0 32 32" aria-hidden="true">
       <g fill="#fff" stroke="#000" shape-rendering="crispEdges">
@@ -137,7 +150,7 @@
 
   <section class="window" id="win-machine" aria-label="Machine">
     <header class="titlebar"><button class="close" aria-label="Power off"></button><span class="name t b">Honeycrisp</span><button class="zoom" data-act="fullscreen" aria-label="Full screen"></button></header>
-    <div class="infobar"><span class="t" id="info-rom">Palimpsest</span><span class="t" id="info-ram">1 MB</span><span class="t" id="info-accel"></span><span class="t" id="info-fps"></span></div>
+    <div class="infobar"><span class="t" id="info-rom">Palimpsest</span><span class="t" id="info-ram">1 MB</span><span class="t" id="info-accel"></span><span class="t" id="info-fps"></span><span class="lamps" id="lamps" aria-label="Activity lights"></span></div>
     <div class="screen" id="screen">
       <canvas id="canvas" tabindex="0" aria-label="The machine's screen"></canvas>
       <div class="off" id="off">

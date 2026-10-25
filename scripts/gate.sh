@@ -17,7 +17,7 @@
 #                                              tests/*.rs, the web crate
 #   the compiler, vm, verify,   and corpus     tsverify_corpus and tscache_corpus
 #   cache (.s, their .rs and                   (24 of ~35 min: they check every
-#   their corpus suites)                       program through the compiler,
+#   their corpus suites), defs.s               program through the compiler,
 #                                              verifier and cache; Maddy,
 #                                              2026-10-18: test what's touched)
 #   --milestone                 workspace      everything, and then
@@ -38,7 +38,9 @@ select_suites() {
     while IFS= read -r p || [ -n "$p" ]; do
         [ -z "$p" ] && continue
         case "$p" in
-        rom/threadsnake/compiler.s|rom/threadsnake/vm.s|rom/threadsnake/verify.s|rom/threadsnake/cache.s|\
+        # defs.s: the VM's memory layout and its opcode and builtin numbers,
+        # what compiled and cached code depend on (scsi #56)
+        rom/threadsnake/compiler.s|rom/threadsnake/vm.s|rom/threadsnake/verify.s|rom/threadsnake/cache.s|rom/threadsnake/defs.s|\
         src/tsverify.rs|src/tscache.rs|tests/tsverify_corpus.rs|tests/tscache_corpus.rs)
             [ -z "$corpus" ] && corpus="$p"; [ -z "$why" ] && why="$p" ;;
         esac

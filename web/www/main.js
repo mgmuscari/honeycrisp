@@ -1,7 +1,7 @@
 // Honeycrisp in the browser: the desktop is the launcher, the machine runs
 // in a window on it. Files are read locally and never leave the browser.
 
-import init, { Emulator, blank_volume, board_catalog, board_describe, board_random, catalog, font, keyEvent } from "./pkg/honeycrisp_web.js";
+import init, { Emulator, blank_hd, blank_volume, board_catalog, board_describe, board_random, catalog, drive_places, font, led_layout, hd_format, hd_presets, keyEvent } from "./pkg/honeycrisp_web.js";
 import * as ui from "./ui.js";
 import * as store from "./store.js";
 import * as softkb from "./softkb.js";
@@ -13,8 +13,11 @@ import * as blank from "./blank.js";
 import * as library from "./library.js";
 import * as coach from "./coach.js";
 import * as accel from "./accel.js";
+import * as hd from "./harddisk.js";
 
 const $ = (id) => document.getElementById(id);
+// The activity lights shown now, and every light shown since load (showLeds).
+let ledsShown = -1, ledsSeen = 0;
 const wasm = await init();
 ui.setFont(font());
 ui.drawText();
@@ -43,13 +46,16 @@ const files = { rom: null, disk0: null, disk1: null, board: null };
 const canvas = $("canvas"), ctx = canvas.getContext("2d");
 canvas.width = 704; canvas.height = 464;
 let emu = null, audio = null, raf = 0, last = null;
+// The hard disks on the card's bus, by SCSI ID, while the machine runs
+// (null when off). `files` is what the next power-on attaches (#54.1).
+let live = null;
 // The Pythia card is in this machine (it goes in at power on).
 let card = false;
 /** The running machine booted an Apple ROM (a ROM chosen later applies at the next power on). */
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get leds() { return ledsShown; }, get ledsSeen() { return ledsSeen; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -63,11 +69,16 @@ function slotLabel(slot) {
 }
 
 function refresh() {
+  ledsShown = -1; // what's present may have changed: the lamp row again
   for (const slot of ["rom", "disk0", "disk1", "board"]) {
     const label = slotLabel(slot);
     ui.setText($(`label-${slot}`), label.length > 12 ? label.slice(0, 9) + "..." : label);
     $(`icon-${slot}`).classList.toggle("empty", !files[slot] && slot !== "rom");
   }
+  const hds = hd.attached(files).length;
+  if (itemSlot === "hd" && !$("win-item").classList.contains("hidden")) itemFill("hd");
+  ui.setText($("label-hd"), hds ? `${hds} Hard Disk${hds > 1 ? "s" : ""}` : "Hard Disks");
+  $("icon-hd").classList.toggle("empty", !hds);
   ui.setText($("label-monitor"), S.monitor === "rgb" ? "RGB" : S.monitor.replace(/^./, (c) => c.toUpperCase()));
   ui.setText($("info-rom"), slotLabel("rom"));
   ui.setText($("info-ram"), ramLabel(S.ram));
@@ -82,6 +93,7 @@ function refresh() {
     ui.t("Accelerator"), ui.t(accelLabel() || "none"),
     ui.t("Disk 1"), ui.t(files.disk0?.name ?? "none"), ui.t("Disk 2"), ui.t(files.disk1?.name ?? "none"),
     ui.t("Board"), ui.t(slotLabel("board")),
+    ui.t("Hard disks"), ui.t(hd.attached(files).map((id) => `${id}: ${files[hd.slotFor(id)].name}`).join(", ") || "none"),
   );
 }
 
@@ -99,11 +111,15 @@ function pick(accept) {
 function guess(file) {
   if (/\.json$/i.test(file.name)) return "board";
   if (file.size === 0x20000 || file.size === 0x40000) return "rom";
+  if (file.size === 0x4000) return "scsirom";
+  if (hd.looksLikeHd(file.name, file.size)) return "hd";
   return !files.disk0 ? "disk0" : !files.disk1 ? "disk1" : "disk0";
 }
 
 async function load(slot, file) {
   if (!file) return;
+  if (slot === "hd") return attachHd(file);
+  if (slot === "scsirom") return chooseScsiRom(file);
   try {
     if (slot === "board") {
       const text = await file.text();
@@ -174,6 +190,139 @@ async function trash(slot) {
     refresh();
     if (emu) note(`Back to the ${slot === "rom" ? "built-in ROM" : "stock board"} at the next power on.`);
   }
+}
+
+// ---------- Hard disks (the Apple II SCSI Card) ---------------------------
+
+/** Keep a hard disk (or the card's ROM) in this browser when files are
+ * remembered; a big one is announced, a failure (a full quota) said (#9a). */
+async function rememberHd(slot) {
+  const f = files[slot];
+  if (!S.remember || !f) return;
+  const n = hd.storingNote(f.name, f.bytes.length);
+  if (n) note(n);
+  try { await store.putHd(slot, f); } catch (e) { note(hd.failedNote(f.name, f.bytes.length, e)); }
+}
+
+async function chooseScsiRom(file) {
+  if (!file) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length !== 0x4000) { await ui.alertBox(`Can't use ${file.name}`, `The SCSI card's ROM (341-0437-A) is 16K; ${file.name} is ${bytes.length} bytes.`); return; }
+  files.scsirom = { name: file.name, format: "rom", bytes };
+  if (emu) try { emu.set_scsi_rom(bytes); } catch (e) { await ui.alertBox(`Can't use ${file.name}`, String(e)); return; }
+  await rememberHd("scsirom");
+  refresh();
+}
+
+/** Attach a hard-disk file at the lowest free SCSI ID (or `id`). */
+async function attachHd(file, id = hd.freeId(files)) {
+  if (!file) return;
+  if (id === null) { await ui.alertBox("No free SCSI ID", "All seven IDs (0-6) hold a hard disk. Remove one first."); return; }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let format;
+  try { format = hd_format(bytes); } catch (e) { await ui.alertBox(`Can't use ${file.name}`, String(e)); return; }
+  if (emu) {
+    // A drive changes only with the power off (#54.1): it goes on at the
+    // restart, which is offered.
+  } else if (!files.scsirom) {
+    note("Choose the SCSI card's ROM (File > Choose SCSI ROM...) before power on.");
+  } else if (format === "raw") {
+    note(`${file.name} goes on as a raw disk (no partition map).`);
+  }
+  files[hd.slotFor(id)] = { name: file.name, format, bytes };
+  await rememberHd(hd.slotFor(id));
+  refresh();
+  if (emu) await offerRestart();
+}
+
+/** While hard-disk changes wait (#54.1): say what, and offer the restart
+ * (a power off, with its save offers, and on). */
+async function offerRestart() {
+  const waiting = hd.changes(files, live);
+  if (!waiting.length) return;
+  const v = await ui.ask("Restart the machine?", [...waiting.map(hd.changeWords), "A hard disk changes only with the power off."], [["Later", false], ["Restart Now", true]]);
+  if (v) await restartForHd();
+}
+
+async function restartForHd() {
+  await powerOff();
+  if (!emu) await powerOn();
+}
+
+/** The disk at `id` as a file to download, in the form it came in; what's
+ * remembered becomes this copy too. */
+async function saveHd(id, f = files[hd.slotFor(id)]) {
+  if (!f) return;
+  // Only the disk on the bus has newer bytes than its file (#54.1: the one
+  // waiting to go on doesn't).
+  const now = emu && live?.[id] === f ? emu.hd_image(id) : null;
+  if (now) {
+    f.bytes = now;
+    if (files[hd.slotFor(id)] === f) await rememberHd(hd.slotFor(id));
+  }
+  download(f.name, f.bytes);
+}
+
+/** Before a disk goes, or the machine stops: save its changes? false if
+ * cancelled. */
+async function offerSaveHd(id, why) {
+  const f = live?.[id];
+  if (!emu || !f || !emu.hd_dirty(id)) return true;
+  const v = await ui.ask(`Save changes to ${f.name}?`, [why], [["Cancel", null], ["Don't Save", "drop"], ["Save", "save"]]);
+  if (v === null) return false;
+  if (v === "save") await saveHd(id, f);
+  return true;
+}
+
+/** Take the disk at `id` off the card; the other disks keep their IDs. */
+async function removeHd(id) {
+  const slot = hd.slotFor(id), f = files[slot];
+  if (!f) return true;
+  // Running, it comes off at the restart (#54.1); its changes so far are
+  // offered now, and again at the power off.
+  if (emu && live?.[id] === f && !(await offerSaveHd(id, "The disk was written to since it was attached."))) return false;
+  files[slot] = null;
+  store.dropFile(slot);
+  refresh();
+  if (emu) await offerRestart();
+  return true;
+}
+
+/** New Blank Hard Disk: a size (Apple's 40SC first) and a name its
+ * partitions are named from, formatted by the core and attached. */
+async function newBlankHd() {
+  const presets = JSON.parse(hd_presets());
+  const made = await ui.dialog((inner, done) => {
+    let pick = presets.find((p) => p.default) ?? presets[0];
+    const name = textField("Volume name", "HD", { autocapitalize: "characters", "aria-describedby": "hd-problem" });
+    const problem = ui.el("p", { class: "note problem", id: "hd-problem", role: "alert" });
+    const say = (text) => ui.setText(problem, text);
+    const check = () => say(hd.namesProblem(name.input.value, pick.parts));
+    name.input.addEventListener("input", () => {
+      const at = name.input.selectionStart;
+      name.input.value = name.input.value.toUpperCase();
+      name.input.setSelectionRange(at, at);
+      check();
+    });
+    const accept = () => {
+      const v = name.input.value, p = hd.namesProblem(v, pick.parts);
+      if (p) { say(p); name.input.focus(); return; }
+      const names = hd.partitionNames(v, pick.parts);
+      try { done({ name: hd.fileName(v), bytes: blank_hd(pick.blocks, names.join(","), Date.now() / 1000) }); } catch (e) { say(String(e)); }
+    };
+    name.input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); accept(); } });
+    inner.append(
+      ui.el("h2", {}, ui.t("New Blank Hard Disk", "b")),
+      ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Size")),
+        presets.map((p) => ui.radio("hd-size", `${p.label}${p.parts > 1 ? `, ${p.parts} volumes` : ""}`, p === pick, () => { pick = p; check(); }))),
+      name.row, problem,
+      ui.el("p", { class: "note" }, ui.t("Up to 32 MB a volume; several are numbered (HD1, HD2...).")),
+      ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Create", accept, "default")),
+    );
+    setTimeout(() => name.input.select());
+    return { cancelValue: null };
+  });
+  if (made) await attachHd(new File([made.bytes], made.name));
 }
 
 /** New Blank Disk: a size and a ProDOS volume name (checked as it is
@@ -289,6 +438,10 @@ function applyLook() {
   emu.set_age(S.age);
   emu.set_crt_faults(faultList(S.crt));
   emu.set_audio_faults(faultList(S.audio));
+  // Kept by the core for the SCSI card, which goes in with the first hard disk.
+  emu.set_drive_volume(S.driveVolume);
+  // Never chosen (null): the core's default stands.
+  if (S.drivePlace) { try { emu.set_drive_place(S.drivePlace); } catch { /* unknown: keep the default */ } }
 }
 
 async function startAudio(ac) {
@@ -339,6 +492,13 @@ async function powerOn() {
     if (!f) continue;
     try { emu.insert_disk(d, f.bytes, f.name); } catch (e) { files[`disk${d}`] = null; await ui.alertBox(`Can't use ${f.name}`, String(e)); }
   }
+  // The SCSI card goes in with its first hard disk (none: no card, #24.2).
+  if (files.scsirom) try { emu.set_scsi_rom(files.scsirom.bytes); } catch (e) { await ui.alertBox(`Can't use ${files.scsirom.name}`, String(e)); }
+  live = {};
+  for (const id of hd.attached(files)) {
+    const f = files[hd.slotFor(id)];
+    try { emu.attach_hd(id, f.bytes); live[id] = f; } catch (e) { await ui.alertBox(`Can't attach ${f.name}`, String(e)); }
+  }
   audio = ac ? await startAudio(ac) : null;
   if (!audio) note("No sound: running on the clock.");
   last = null;
@@ -353,6 +513,7 @@ async function powerOff() {
   keys.clear();
   if (!emu) return;
   for (const d of [0, 1]) if (!(await offerSave(d))) return;
+  for (const id of hd.IDS) if (!(await offerSaveHd(id, "Turning the machine off loses them."))) return;
   cancelAnimationFrame(raf);
   if (document.pointerLockElement) document.exitPointerLock();
   if (document.fullscreenElement) document.exitFullscreen();
@@ -362,8 +523,10 @@ async function powerOff() {
   link.closeAll();
   emu.free();
   emu = null;
+  live = null;
   held.clear();
   ui.setText($("info-fps"), "");
+  showLamps([]);
   refresh();
 }
 
@@ -394,6 +557,7 @@ function tick(t) {
     emu.run(n);
     const s = emu.samples();
     if (live) audio.push(s);
+    showLeds(emu.leds());
     const ptr = emu.render();
     ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, 704 * 464 * 4), 704, 464), 0, 0);
   }
@@ -690,12 +854,22 @@ async function preferences() {
       CAT.ages.map(([n, l]) => ui.radio("age", l, draft.age === n, () => { draft.age = n; })));
     const crt = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Picture Faults")), faultRows(CAT.crt_faults, draft.crt));
     const snd = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Sound Faults")), faultRows(CAT.audio_faults, draft.audio));
+    const volText = ui.t(`${draft.driveVolume}%`);
+    const volRange = ui.el("input", { type: "range", min: 0, max: 100, step: 1, value: draft.driveVolume, "aria-label": "Drive sound volume" });
+    volRange.title = "The hard disks' seeks and spindle, beside the IIgs's own audio. 50% is as tuned; 0 is silent.";
+    volRange.addEventListener("input", () => { draft.driveVolume = Number(volRange.value); ui.setText(volText, `${draft.driveVolume}%`); });
+    const placeList = JSON.parse(drive_places());
+    const places = placeList.map((p) => [p.name, p.label]);
+    const placeNow = draft.drivePlace ?? placeList.find((p) => p.default).name;
+    const placePop = ui.popup(places, placeNow, (v) => { draft.drivePlace = v; }, "Drive sound place");
+    placePop.title = "Where the drive is heard from: alone and dry, or in the 40SC's case on the desk, in a small room, or under the desk.";
+    const driveSound = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Drive Sound")), ui.el("div", { class: "row" }, volRange, volText), ui.el("div", { class: "row" }, placePop));
     const files = ui.el("fieldset", {}, ui.el("legend", {}, ui.t("Files")),
       ui.check("Remember ROM and disks on this browser", draft.remember, (on) => { draft.remember = on; }),
       ui.el("div", { class: "row" }, ui.button("Forget Them Now", () => forget())));
     inner.append(
       ui.el("h2", {}, ui.t("Honeycrisp Preferences", "b")),
-      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, accelBox, monitor, tube), ui.el("div", {}, crt, snd, files, setupsBox(draft, () => done(null)))),
+      ui.el("div", { class: "cols" }, ui.el("div", {}, memory, accelBox, monitor, tube), ui.el("div", {}, crt, snd, driveSound, files, setupsBox(draft, () => done(null)))),
       ui.el("p", { class: "note" }, ui.t(emu ? "Memory and accelerator changes take effect at the next power on." : "")),
       ui.el("div", { class: "buttons" }, ui.button("Cancel", () => done(null)), ui.button("Accept", () => done(draft), "default")),
     );
@@ -703,8 +877,11 @@ async function preferences() {
   });
   if (!applied) return;
   if (!applied.remember && S.remember) await forget();
-  if (applied.remember && !S.remember) for (const [slot, f] of Object.entries(files)) if (f) store.putFile(slot, f);
+  const rememberHdsNow = applied.remember && !S.remember;
+  if (applied.remember && !S.remember) for (const [slot, f] of Object.entries(files)) if (f && !slot.startsWith("hd") && slot !== "scsirom") store.putFile(slot, f);
   setLook(applied);
+  // Hard disks through putHd, whose failure (a full quota) is said.
+  if (rememberHdsNow) for (const slot of ["scsirom", ...store.HD_SLOTS]) await rememberHd(slot);
 }
 
 /** Saved setups: settings by name, as the desktop launcher keeps them. */
@@ -748,8 +925,22 @@ async function forget() {
 
 // ---------- Item windows (double-click an icon) -------------------------
 
+/** Which item the item window shows ("rom", "disk0", "hd", ...). */
+let itemSlot = null;
+
 function itemWindow(slot) {
-  const win = $("win-item"), body = $("item-body");
+  itemSlot = slot;
+  itemFill(slot);
+  const win = $("win-item");
+  ui.openWindow(win, { x: innerWidth, y: 60 });
+  // Beside the icons, and on screen however wide its contents made it.
+  win.style.left = `${Math.max(8, Math.min(win.offsetLeft, innerWidth - win.offsetWidth - 150))}px`;
+}
+
+/** The item window's contents for `slot` (kept current by refresh while
+ * it shows the hard disks: verifier #41). */
+function itemFill(slot) {
+  const body = $("item-body");
   const f = files[slot];
   const rows = [];
   const act = (label, fn, cls) => ui.button(label, async () => { await fn(); itemWindow(slot); }, cls);
@@ -762,6 +953,29 @@ function itemWindow(slot) {
         ui.el("p", {}, ui.el("a", { href: "#", class: "linkish", onclick: (e) => { e.preventDefault(); show("links"); } }, ui.t("Where to Get ROMs and Software"))));
     }
     rows.push(ui.el("div", { class: "buttons" }, f ? act("Use Palimpsest", () => trash("rom")) : null, act("Choose ROM...", async () => load("rom", await pick(".bin,.rom,*")), "default")));
+  } else if (slot === "hd") {
+    ui.setText($("item-title"), "Hard Disks");
+    const ids = hd.attached(files);
+    if (!ids.length) rows.push(ui.el("p", {}, ui.t("None: drop a hard disk image here (.hda, .hdv, .po, .2mg),")), ui.el("p", {}, ui.t("or make a blank one.")));
+    for (const id of ids) {
+      const g = files[hd.slotFor(id)];
+      rows.push(ui.el("p", {}, ui.t(`ID ${id}: ${g.name}, ${(g.bytes.length / 1_048_576).toFixed(1)} MB ${hd.words(g.format)}`)),
+        ui.el("div", { class: "buttons" }, act("Remove", () => removeHd(id)), act("Save a Copy", () => saveHd(id))));
+      rows[rows.length - 2].prepend(ui.el("span", { class: "led", "data-hdled": String(id), "aria-hidden": "true" }));
+    }
+    // #54.1: what waits for the restart; a disk coming off stays saveable.
+    const waiting = hd.changes(files, live);
+    for (const c of waiting) {
+      rows.push(ui.el("p", { class: "note hd-waiting" }, ui.t(hd.changeWords(c))));
+      if (c.now && !c.next) rows.push(ui.el("div", { class: "buttons" }, act(`Save a Copy of ${c.now.name}`, () => saveHd(c.id, c.now))));
+    }
+    if (waiting.length) rows.push(ui.el("div", { class: "buttons" }, act("Restart Now", () => restartForHd(), "default")));
+    rows.push(ui.el("p", {}, ui.t("Apple II SCSI Card, slot 7. Its ROM:")),
+      ui.el("p", {}, ui.t(files.scsirom ? files.scsirom.name : "not chosen (341-0437-A, 16K)")));
+    rows.push(ui.el("p", { class: "note" }, ui.t("GS/OS needs Apple's SCSI drivers")), ui.el("p", { class: "note" }, ui.t("on its startup disk; ProDOS 8 doesn't.")));
+    rows.push(ui.el("div", { class: "buttons" }, act("Choose SCSI ROM...", async () => chooseScsiRom(await pick(".bin,.rom,*")))),
+      ui.el("div", { class: "buttons" }, act("New Blank...", () => newBlankHd()),
+        hd.freeId(files) !== null ? act("Attach...", async () => attachHd(await pick(".hda,.hdv,.po,.2mg,.2img,.img,*")), "default") : null));
   } else if (slot === "monitor") {
     ui.setText($("item-title"), "Monitor");
     rows.push(...CAT.monitors.map((m) => ui.radio("mon-win", monitorLabel(m), S.monitor === m[0], () => setLook({ monitor: m[0] }))));
@@ -776,9 +990,45 @@ function itemWindow(slot) {
       act(f ? "Other Disk..." : "Choose Disk...", async () => load(slot, await pick(".po,.2mg,.2img,.dsk,.do,.hdv,*")), "default")));
   }
   body.replaceChildren(...rows);
-  ui.openWindow(win, { x: innerWidth, y: 60 });
-  // Beside the icons, and on screen however wide its contents made it.
-  win.style.left = `${Math.max(8, Math.min(win.offsetLeft, innerWidth - win.offsetWidth - 150))}px`;
+  ledsShown = -1; // the window's lamps are new: show the lights again
+}
+
+// ---------- Activity lights (crate::leds) --------------------------------
+
+// The bits, from the core. Each display tick shows the lights lit in any
+// frame it ran; nothing changes in the page while they don't. The info
+// bar's row is the desktop's (the core's Leds::lamps): a lamp a present
+// drive, the Hayes panel with the modem on; nothing present, nothing.
+const LED = JSON.parse(led_layout());
+let lampsKey = "";
+
+function showLeds(l) {
+  if (l === ledsShown) return;
+  ledsShown = l;
+  ledsSeen |= l;
+  for (const d of [0, 1]) {
+    const icon = $(`icon-disk${d}`);
+    icon.classList.toggle("lit525", !!(l & LED.disk525[d]));
+    icon.classList.toggle("lit35", !!(l & LED.disk35[d]));
+  }
+  $("icon-hd").classList.toggle("lit", !!((l >> LED.hd_shift) & 0x7F));
+  for (const el of document.querySelectorAll("[data-hdled]")) el.classList.toggle("lit", !!((l >> (LED.hd_shift + Number(el.dataset.hdled))) & 1));
+  showLamps(emu ? JSON.parse(emu.lamps(l)) : []);
+}
+
+/** The info bar's lamp row: rebuilt when what's present changes. */
+function showLamps(row) {
+  const bar = $("lamps");
+  const key = row.map((x) => x.label).join(" ");
+  if (key !== lampsKey) {
+    lampsKey = key;
+    bar.replaceChildren(...row.map((x) => ui.el("span", { class: "lamp", "data-lamp": x.label }, ui.el("span", { class: "led", "aria-hidden": "true" }), ui.t(x.label))));
+  }
+  row.forEach((x, i) => {
+    const led = bar.children[i].firstChild;
+    led.classList.toggle("lit", x.lit);
+    led.style.background = x.lit ? x.color : x.dark;
+  });
 }
 
 // ---------- The board editor --------------------------------------------
@@ -1042,10 +1292,12 @@ function pythiaKill() {
 }
 
 // Leaving the page (a reload, a stray F5 off the screen) asks first while
-// runs aren't saved or an agent is running: the runs live only in this tab.
+// runs aren't saved or an agent is running: the runs live only in this tab;
+// and while a hard disk has changes (reviewer #40.2: they'd be lost, and a
+// remembered copy would quietly stay at its old bytes).
 addEventListener("beforeunload", (e) => {
   if (emu && card) pythiaDrain();
-  if (runs.unsaved() || emu?.agent_running?.()) e.preventDefault();
+  if (runs.unsaved() || emu?.agent_running?.() || hd.IDS.some((id) => live?.[id] && emu?.hd_dirty(id))) e.preventDefault();
 });
 
 function pythiaSave() {
@@ -1195,6 +1447,10 @@ async function action(act) {
     case "library": return libraryWindow();
     case "window-reset": return resetWindow();
     case "open-rom": return load("rom", await pick(".bin,.rom,*"));
+    case "open-hd": return attachHd(await pick(".hda,.hdv,.po,.2mg,.2img,.img,*"));
+    case "blank-hd": return newBlankHd();
+    case "open-scsi-rom": return chooseScsiRom(await pick(".bin,.rom,*"));
+    case "hard-disks": return itemWindow("hd");
     case "open-board": return load("board", await pick(".json"));
     case "save-disk-0": return saveDisk(0);
     case "save-disk-1": return saveDisk(1);
@@ -1268,6 +1524,7 @@ ui.initMenus(fromControl, beforeMenu);
 ui.initWindows((win) => {
   if (win.id === "win-machine") { if (emu) powerOff(); } else if (win.id === "win-coach") coachEnd(); else win.classList.add("hidden");
 }, (win) => {
+  if (win.id === "win-coach") { win.dataset.placed = "user"; return; }
   // A drag of the machine's window: kept on the desktop, and remembered.
   if (win !== machine || phone()) return;
   const r = frame.clampRect(rectOf(), deskBox());
@@ -1528,17 +1785,28 @@ function coachOpen(first = false) {
   CO.floor = first ? 0 : Math.max(CO.floor, 1);
   CO.shown = -1;
   win.classList.remove("hidden");
-  // Floating at the desktop's right, over the icons; the machine stays the front window.
-  if (!win.dataset.placed) {
-    const d = $("desktop").getBoundingClientRect();
-    win.style.left = `${Math.max(0, d.width - win.offsetWidth - 12)}px`;
-    win.style.top = "16px";
-    win.dataset.placed = "1";
-  }
+  if (!win.dataset.placed) { win.dataset.placed = "auto"; coachPlace(); }
   coachDraw();
   clearInterval(CO.timer);
   CO.timer = setInterval(coachDraw, 250);
 }
+
+/** Floating at the desktop's right, over the icons (the machine stays the
+ * front window), and never over the machine window's info bar (its lamp
+ * row): where they'd overlap, it starts below the bar. Placed by the page
+ * it follows the machine window as that grows (power on); dragged, it
+ * stays where the user put it. */
+function coachPlace() {
+  const win = $("win-coach");
+  if (win.dataset.placed !== "auto" || win.classList.contains("hidden")) return;
+  const d = $("desktop").getBoundingClientRect();
+  const left = Math.max(0, d.width - win.offsetWidth - 12);
+  const bar = document.querySelector("#win-machine .infobar").getBoundingClientRect();
+  const overlaps = bar.width > 0 && d.left + left < bar.right && d.left + left + win.offsetWidth > bar.left;
+  win.style.left = `${left}px`;
+  win.style.top = `${overlaps ? Math.max(16, bar.bottom - d.top + 8) : 16}px`;
+}
+new ResizeObserver(() => coachPlace()).observe($("win-machine"));
 
 /** Skip, Not Now, Done or the close box: the walkthrough ends; Help brings it back. */
 function coachEnd() {
