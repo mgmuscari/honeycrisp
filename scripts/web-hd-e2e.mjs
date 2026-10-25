@@ -224,5 +224,20 @@ check("nothing half-stored", (await stored("hd2")) === null);
 check("and the disk is still attached", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0,1,2]");
 console.log(`     ${await shot("hd-quota")}`);
 
+// #4: IDs are stable. Remove ID 0 (the window's first Remove), reload:
+// ID 1 is still ID 1, in its format; the next attach fills the gap at 0.
+await page$(`() => { document.getElementById("icon-hd").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); return true; }`);
+await sleep(400);
+check("Remove ID 0", await clickText("button.btn", "Remove"));
+await sleep(800);
+check("ID 0 is off the card, the others keep theirs", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[1,2]",
+  JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)));
+check("and forgotten", (await stored("hd0")) === null);
+await load();
+const one = await stored("hd1");
+check("after a reload, ID 1 is still the 40SC .hda", (await label()) === "1 Hard Disk" && one?.format === "hda" && one?.name === "WORK.hda", `${await label()} ${JSON.stringify(one)}`);
+await choose("open-hd", HDV);
+check("the next attach takes the gap, ID 0", (await stored("hd0"))?.name === "P8BOOT.hdv" && (await label()) === "2 Hard Disks", await label());
+
 console.log(failed ? `${failed} FAILED` : "all passed");
 process.exit(failed ? 1 : 0);
