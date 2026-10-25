@@ -21,7 +21,7 @@ pub const SPEAKER_WEIGHT: f32 = (10.0 / 470.0) * (5.0 / 5.0);
 /// [SCH] SC2 = 22 uF couples the node into UM12; with ~10K behind it the DC
 /// decays with tau = 0.22 s (a 0.7 Hz high-pass).
 const COUPLING_TAU_S: f32 = 10_000.0 * 22e-6;
-const TICKS_PER_OUT: f64 = crate::timing::TICKS_PER_SECOND as f64 / OUT_RATE as f64;
+pub const TICKS_PER_OUT: f64 = crate::timing::TICKS_PER_SECOND as f64 / OUT_RATE as f64;
 
 #[derive(Clone, Copy, Default)]
 pub struct Osc {
@@ -214,6 +214,12 @@ impl Sound {
             .map(|o| (o.data as i32 - 128) * o.vol as i32)
             .sum();
         s as f32 / (128.0 * 255.0 * 4.0)
+    }
+
+    /// The machine tick of the last sample appended (the one before it is
+    /// TICKS_PER_OUT earlier, and so on).
+    pub fn last_sample_tick(&self) -> f64 {
+        self.clock as f64 - self.out_ticks
     }
 
     /// Run the DOC for `ticks` 14M ticks, appending host-rate samples.

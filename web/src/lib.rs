@@ -238,6 +238,11 @@ impl Emulator {
         self.m.fit_scsi(honeycrisp::slot::scsi::DEFAULT_SLOT, rom, vec![(id, bytes)])
     }
 
+    /// The hard disks' sound (seeks, spindle) on or off; on by default.
+    pub fn set_drive_sound(&mut self, on: bool) {
+        if let Some(c) = self.m.scsi_mut() { c.set_drive_sound(on); }
+    }
+
     /// The SCSI IDs holding a disk, in order (none: no card).
     pub fn hd_ids(&mut self) -> Vec<u8> {
         self.m.scsi_mut().map_or(Vec::new(), |c| c.ids())

@@ -41,6 +41,8 @@ const USAGE: &str = "usage: honeycrisp [--rom FILE] [--disk FILE] [--disk2 FILE]
                     free ID
   --writeback-hd    save hard-disk changes only (not the floppies')
   --writeback-hd-id N   the same, for the hard disk at SCSI ID N only
+  --no-drive-sound  keep the hard disks quiet (their seeks and spindle are
+                    heard by default, mixed after the IIgs's own audio)
   --scsi-slot N     the SCSI card's slot (default 7, the boot scan's first)
   --scsi-rom FILE   the card's ROM, 341-0437-A (default roms/341-0437-A.bin);
                     the card is fitted only when a hard disk is given
@@ -143,6 +145,7 @@ struct Args {
     hd_writeback_ids: Vec<u8>,
     scsi_slot: usize,
     scsi_rom: Option<String>,
+    drive_sound: bool,
     joystick: bool,
     pythia: bool,
     agent: Option<String>,
@@ -220,7 +223,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], hd: Vec::new(), hd_writeback: false, hd_writeback_ids: Vec::new(), scsi_slot: 7, scsi_rom: None, joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
+    let mut a = Args { rom: None, accel: None, disks: [None, None], ram_kb: 1152, frames: None, typed: String::new(), type_delay: 30, screenshot: None, writeback: [false, false], hd: Vec::new(), hd_writeback: false, hd_writeback_ids: Vec::new(), scsi_slot: 7, scsi_rom: None, drive_sound: true, joystick: false, pythia: false, agent: None, agent_steps: honeycrisp::slot::pythia::machine::DEFAULT_STEPS, agent_dma: false, agent_revise: false, agent_keyboard: false, agent_palimpsest: false, agent_debug: false, agent_notes: None, agent_user: None, agent_log: None, agent_params: Default::default(), agent_context: None, crt: Default::default(), crt_age: Default::default(), crt_faults: Vec::new(), audio_faults: Vec::new(), board: None, fullscreen: false, self_test: false, adb_rom: None, modem: false, modem_deny: Default::default(), modem_pins: Default::default() };
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -258,6 +261,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 _ => return Err("--scsi-slot: a slot 1-7".into()),
             },
             "--scsi-rom" => a.scsi_rom = Some(val()?),
+            "--no-drive-sound" => a.drive_sound = false,
             "--writeback-drive" => match val()?.as_str() {
                 "1" => a.writeback[0] = true,
                 "2" => a.writeback[1] = true,
@@ -391,6 +395,7 @@ fn build_machine(args: &Args) -> Result<Machine, String> {
             disks.push((*id, std::fs::read(p).map_err(|e| format!("{p}: {e}"))?));
         }
         m.fit_scsi(args.scsi_slot, rom, disks)?;
+        if let Some(c) = m.scsi_mut() { c.set_drive_sound(args.drive_sound); }
         for (id, p) in &args.hd {
             eprintln!("hard disk {id}: {p}");
         }

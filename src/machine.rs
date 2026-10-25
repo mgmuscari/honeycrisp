@@ -70,6 +70,8 @@ pub fn splice_image(old: &[u8], img: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 pub struct Machine {
+    /// Where this frame's audio samples start (the drives' sound mixes in).
+    sound_mark: usize,
     pub cpu: Cpu,
     pub sys: System,
     mouse_button: bool,
@@ -97,7 +99,7 @@ pub struct Machine {
 impl Machine {
     /// `ram_banks` counts all fast RAM banks (2 = the stock 128 KB board).
     pub fn new(rom: Vec<u8>, ram_banks: usize) -> Self {
-        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0) };
+        let mut m = Machine { cpu: Cpu::new(), sys: System::new(rom, ram_banks), mouse_button: false, key_hold: 0, agent_keys: None, agent_key_inflight: None, agent_key_wait: 0, agent_mouse: Default::default(), agent_mouse_wait: 0, agent_mouse_steer: (u32::MAX, 0), sound_mark: 0 };
         m.reset();
         m
     }
@@ -122,6 +124,7 @@ impl Machine {
 
     /// Run until the video beam finishes the current frame.
     pub fn run_frame(&mut self) {
+        self.sound_mark = self.sys.sound.samples.len();
         self.sys.frame_done = false;
         while !self.sys.frame_done {
             self.cpu.step(&mut self.sys);
@@ -133,6 +136,7 @@ impl Machine {
     /// the instruction at long address `bp` (a test's: T7b U10a's live
     /// compare at the VM's dispatch).
     pub fn run_frame_hook(&mut self, bp: u32, at: &mut dyn FnMut(&mut Machine)) {
+        self.sound_mark = self.sys.sound.samples.len();
         self.sys.frame_done = false;
         while !self.sys.frame_done {
             if (self.cpu.pbr as u32) << 16 | self.cpu.pc as u32 == bp {
@@ -146,6 +150,7 @@ impl Machine {
     /// `run_frame`, with `at` run before every instruction (a test's: T7b
     /// U10a's live compare, which watches vm_sp between dispatches).
     pub fn run_frame_each(&mut self, at: &mut dyn FnMut(&mut Machine)) {
+        self.sound_mark = self.sys.sound.samples.len();
         self.sys.frame_done = false;
         while !self.sys.frame_done {
             at(self);
@@ -155,6 +160,16 @@ impl Machine {
     }
 
     fn frame_end(&mut self) {
+        // The hard disks' sound (an external box: after the IIgs's own
+        // audio stage), into this frame's samples at their machine ticks.
+        let n = self.sys.sound.samples.len().saturating_sub(self.sound_mark);
+        if n > 0 {
+            let t0 = self.sys.sound.last_sample_tick() - (n - 1) as f64 * crate::sound::TICKS_PER_OUT;
+            let (slots, sound) = (&mut self.sys.slots, &mut self.sys.sound);
+            if let Some(card) = slots.iter_mut().flatten().find_map(|c| c.as_any_mut()?.downcast_mut::<crate::slot::scsi::ScsiCard>()) {
+                card.mix_sound(&mut sound.samples[self.sound_mark..], t0);
+            }
+        }
         // A card pulling /RES (slot::SlotCard::reset_line): a reset, as
         // from Ctrl-Reset, once per frame.
         if self.sys.slots.iter().flatten().any(|c| c.reset_line()) {

@@ -38,8 +38,10 @@ const SPIN_UP_S: f64 = 4.0;
 /// ([R] Roush); IBM saw activity from 100 Hz to 1 kHz and a resonance
 /// near 2 kHz. The 6.2 kHz mode is a short, bright tick.
 const MODES: [(f64, f64, f64); 4] = [(900.0, 8.0, 0.6), (2100.0, 20.0, 1.0), (3400.0, 25.0, 0.5), (6200.0, 10.0, 0.35)];
-/// [INF] A click's scale against the spindle's idle level.
-const CLICK_GAIN: f64 = 0.05;
+/// [INF] A click's scale against the spindle's idle level: a reversal
+/// peaks near -20 dBFS, 20 dB over the spindle's hum (0.05 first peaked at
+/// 0.68 of full scale in a real boot, louder than the IIgs).
+const CLICK_GAIN: f64 = 0.0075;
 /// [INF] A position-mode (one-cylinder) seek's tick, against a full step.
 const TICK: f64 = 0.2;
 /// [INF] The idle spindle's RMS (about -40 dBFS): 45 dBA at a foot has no

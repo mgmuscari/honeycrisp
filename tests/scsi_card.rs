@@ -684,3 +684,33 @@ fn the_cli_boots_a_hard_disk_and_writes_it_back_as_an_hdv() {
     let v = honeycrisp::prodos::Volume::new(&after);
     assert!(v.entries(2).iter().any(|e| e.name == "CLITEST"), "{log}");
 }
+
+// ---- U7b: the drive's sound in the output ----
+
+/// The same boot from the hard disk with the drive's sound on and off: the
+/// difference is the drive alone, mixed into the machine's own output in
+/// machine time: the spindle at its idle level, and seek clicks well above
+/// it; off, the output is the stock machine's.
+#[test]
+fn the_drives_sound_reaches_the_output_and_can_be_turned_off() {
+    let Some(sys) = read(&[SYSTEM]) else { return };
+    let run = |on: bool| -> Option<Vec<f32>> {
+        let mut m = machine("roms/rom01.bin", vec![p8_disk(&sys[0])])?;
+        m.scsi_mut().unwrap().set_drive_sound(on);
+        let mut all = Vec::new();
+        for _ in 0..600 {
+            m.run_frame();
+            all.append(&mut m.sys.sound.samples);
+        }
+        Some(all)
+    };
+    let (Some(on), Some(off)) = (run(true), run(false)) else { return };
+    assert_eq!(on.len(), off.len());
+    let diff: Vec<f64> = on.iter().zip(&off).map(|(a, b)| (a - b) as f64).collect();
+    let rms = (diff.iter().map(|d| d * d).sum::<f64>() / diff.len() as f64).sqrt();
+    let peak = diff.iter().fold(0f64, |m, d| m.max(d.abs()));
+    let idle = honeycrisp::scsi::acoustic::IDLE_RMS;
+    eprintln!("drive sound: rms {rms:.4} (idle {idle}), peak {peak:.3}");
+    assert!((rms - idle).abs() < 0.3 * idle, "the spindle, about its idle level: {rms}");
+    assert!(peak > 3.0 * idle, "and seek clicks above it: {peak}");
+}

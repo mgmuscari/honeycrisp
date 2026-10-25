@@ -50,6 +50,9 @@ pub struct ScsiCard {
     /// When each byte-moving `$C0n8` read happened, while asked (U6's
     /// rate measurement). Not bus-visible.
     dack_log: Option<Vec<u64>>,
+    /// What the drives sound like (U7b): one box beside the computer.
+    acoustic: crate::scsi::acoustic::Acoustic,
+    sound_on: bool,
 }
 
 impl ScsiCard {
@@ -58,7 +61,7 @@ impl ScsiCard {
         if rom.len() != ROM_SIZE {
             return Err(format!("the SCSI card ROM is {ROM_SIZE} bytes, not {}", rom.len()));
         }
-        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None })
+        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, acoustic: Default::default(), sound_on: true })
     }
 
     /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6).
@@ -115,6 +118,26 @@ impl ScsiCard {
             }
         }
         out
+    }
+
+    /// The drives' sound on or off (on by default).
+    pub fn set_drive_sound(&mut self, on: bool) {
+        self.sound_on = on;
+    }
+
+    /// Add the drives' sound to `out`, host samples whose first is at
+    /// machine tick `t0` (the machine's frame end calls this). The
+    /// mechanisms' events are taken either way, so none pile up.
+    pub fn mix_sound(&mut self, out: &mut [f32], t0: f64) {
+        for (_, e) in self.drain_events() {
+            self.acoustic.push(e);
+        }
+        if self.sound_on {
+            self.acoustic.render(out, t0);
+        } else {
+            let mut sink = vec![0.0; out.len()];
+            self.acoustic.render(&mut sink, t0);
+        }
     }
 
     /// Start (or stop) timestamping the `$C0n8` reads that move a byte.
