@@ -41,3 +41,15 @@ test("a raw disk is said to be one", () => {
   assert.equal(hd.words("raw"), "raw disk (no partition map)");
   assert.equal(hd.words("hdv"), "ProDOS volume");
 });
+
+test("#54.1: a disk changed while running waits for the restart, and says so", () => {
+  const a = { name: "a.hda" }, b = { name: "b.hda" }, c = { name: "c.hdv" };
+  const files = { hd0: b, hd1: null, hd2: c, hd3: a };
+  const live = { 0: a, 1: c, 3: a };
+  assert.deepEqual(hd.changes(files, live), [
+    { id: 0, now: a, next: b }, { id: 1, now: c, next: null }, { id: 2, now: null, next: c }]);
+  assert.deepEqual(hd.changes(files, null), [], "powered off: nothing waits");
+  assert.equal(hd.changeWords({ id: 0, now: a, next: b }), "ID 0: b.hda replaces a.hda at the next restart");
+  assert.equal(hd.changeWords({ id: 1, now: c, next: null }), "ID 1: c.hdv comes off at the next restart");
+  assert.equal(hd.changeWords({ id: 2, now: null, next: c }), "ID 2: c.hdv goes on at the next restart");
+});

@@ -756,3 +756,30 @@ fn the_drives_sound_reaches_the_output_and_can_be_turned_off() {
     assert!((rms - idle).abs() < 0.3 * idle, "the spindle, about its idle level: {rms}");
     assert!(peak > 3.0 * idle, "and seek clicks above it: {peak}");
 }
+
+// ---- #54.1: a drive changes only with the power off ----
+
+/// Reviewer #54.1: swap disk A for B at the same ID while the machine
+/// runs, then have BASIC save a file without a restart. The card's
+/// firmware still holds A's partition table (card RAM, kept across /RST,
+/// #6), so a swap made then is written at A's offsets. A drive changes
+/// only with the power off: the swap is refused, the save goes to A, and
+/// a Ctrl-Reset changes nothing.
+#[test]
+fn a_disk_cant_be_swapped_while_the_machine_runs() {
+    let Some(sys) = read(&[SYSTEM]) else { return };
+    let a = honeycrisp::scsi::apm::from_volumes(&[p8_disk(&sys[0]), honeycrisp::prodos::build(&[], "SECOND", 280).unwrap()]).unwrap();
+    let b = honeycrisp::scsi::apm::from_volumes(&[honeycrisp::prodos::build(&[], "OTHER", 4000).unwrap()]).unwrap();
+    let Some(mut m) = machine("roms/rom01.bin", vec![a.clone()]) else { return };
+    boot_p8(&mut m);
+    assert!(card(&mut m).detach(0).unwrap_err().contains("power off"));
+    assert!(card(&mut m).attach(1, b.clone()).unwrap_err().contains("power off"));
+    m.reset();
+    for _ in 0..120 { m.run_frame(); }
+    assert!(card(&mut m).detach(0).is_err(), "a Ctrl-Reset isn't the power off");
+    let saved = basic(&mut m, "SAVE /SYSTEM.DISK/SWAPPED");
+    assert!(!saved.contains("ERR") && !saved.contains("NOT FOUND"), "{saved}");
+    let now = card(&mut m).save(0).unwrap().unwrap();
+    assert_eq!(now.len(), a.len(), "A, still");
+    assert!(honeycrisp::prodos::Volume::new(&now[4 * 512..]).entries(2).iter().any(|e| e.name == "SWAPPED"), "saved to A");
+}

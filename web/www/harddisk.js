@@ -61,3 +61,20 @@ export function failedNote(name, bytes, err) {
 /** A disk's form in words, as the window and notes say it. */
 export const WORDS = { hda: "partitioned disk", raw: "raw disk (no partition map)", hdv: "ProDOS volume", "2mg": "2IMG volume" };
 export const words = (format) => WORDS[format] ?? "disk";
+
+/** Reviewer #54.1: a drive changes only with the power off. While the
+ * machine runs, `files` is what the next power-on attaches and `live` (by
+ * ID; null when off) is what's on the card's bus now; where they differ, a
+ * change waits for the restart. */
+export function changes(files, live) {
+  if (!live) return [];
+  return IDS.map((id) => ({ id, now: live[id] ?? null, next: files[slotFor(id)] ?? null }))
+    .filter((c) => c.now !== c.next);
+}
+
+/** One waiting change in words. */
+export function changeWords({ id, now, next }) {
+  const when = "at the next restart";
+  if (now && next) return `ID ${id}: ${next.name} replaces ${now.name} ${when}`;
+  return next ? `ID ${id}: ${next.name} goes on ${when}` : `ID ${id}: ${now.name} comes off ${when}`;
+}

@@ -58,6 +58,13 @@ pub struct ScsiCard {
     /// relies on that hold would read a stale byte, so these are counted
     /// (reviewer #40.1) and pinned at zero.
     stale_dacks: u64,
+    /// Reviewer #54.1: a drive changes only with the power off. Once the
+    /// machine has touched the card (its firmware may have built its
+    /// tables), attach and detach are refused: a /RST keeps the firmware's tables in card RAM (#6) and
+    /// leaves the resident OS running, so a disk changed then would be
+    /// read and written through the old one's partition table. The page
+    /// queues the change and restarts the machine.
+    powered: bool,
 }
 
 impl ScsiCard {
@@ -66,11 +73,13 @@ impl ScsiCard {
         if rom.len() != ROM_SIZE {
             return Err(format!("the SCSI card ROM is {ROM_SIZE} bytes, not {}", rom.len()));
         }
-        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, acoustic: Default::default(), sound_on: true, stale_dacks: 0 })
+        Ok(ScsiCard { rom, ram: vec![0; RAM_SIZE], bank: 0, chip: Ncr5380::new(), images: Default::default(), dack_log: None, acoustic: Default::default(), sound_on: true, stale_dacks: 0, powered: false })
     }
 
-    /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6).
+    /// Attach a hard-disk file (`apm::open`) at SCSI ID `id` (0-6), with
+    /// the power off (#54.1).
     pub fn attach(&mut self, id: u8, file: Vec<u8>) -> Result<(), String> {
+        self.off()?;
         if id >= HOST_ID {
             return Err(format!("SCSI ID {id} is the card's own; disks take 0-6"));
         }
@@ -83,10 +92,19 @@ impl ScsiCard {
         Ok(())
     }
 
-    /// Take the disk at `id` off the bus (refused mid-transfer).
+    /// Take the disk at `id` off the bus, with the power off (#54.1; and
+    /// not mid-transfer).
     pub fn detach(&mut self, id: u8) -> Result<(), String> {
+        self.off()?;
         self.chip.detach(id)?;
         self.images[id as usize] = None;
+        Ok(())
+    }
+
+    fn off(&self) -> Result<(), String> {
+        if self.powered {
+            return Err("a hard disk changes only with the power off: restart the machine".into());
+        }
         Ok(())
     }
 
@@ -168,6 +186,7 @@ impl ScsiCard {
 
 impl SlotCard for ScsiCard {
     fn devsel(&mut self, reg: u8, write: Option<u8>, now: u64) -> u8 {
+        self.powered = true;
         self.chip.set_time(now);
         match (reg, write) {
             (0..=7, Some(v)) => { self.chip.write(reg, v); 0 }
@@ -193,10 +212,12 @@ impl SlotCard for ScsiCard {
     }
 
     fn iosel(&mut self, off: u8, _write: Option<u8>, _now: u64) -> u8 {
+        self.powered = true;
         self.rom[((self.bank & 0x08) as usize) << 10 | off as usize]
     }
 
     fn iostrobe(&mut self, off: u16, write: Option<u8>, _now: u64) -> u8 {
+        self.powered = true;
         let off = off as usize & 0x7FF;
         if off < 0x400 {
             let a = ((self.bank >> 4) & 7) as usize * 0x400 + off;
@@ -348,6 +369,27 @@ mod tests {
         t
     }
 
+    /// Reviewer #54.1: once the machine has touched the card (here, one
+    /// `$Cn00` read: the boot scan's first) its disks stay as they are,
+    /// across /RST; the one there stays saveable. Before that, a disk can
+    /// still come and go (the page attaches its disks one at a time).
+    #[test]
+    fn scsi_card_disks_change_only_with_the_power_off() {
+        let mut c = card();
+        let a = crate::prodos::build(&[], "A", 280).unwrap();
+        let b = crate::prodos::build(&[], "B", 400).unwrap();
+        c.attach(0, a.clone()).unwrap();
+        c.reset();
+        c.attach(1, b.clone()).unwrap();
+        c.detach(1).unwrap();
+        c.iosel(0, None, 0);
+        assert!(c.attach(1, b.clone()).unwrap_err().contains("power off"));
+        assert!(c.detach(0).unwrap_err().contains("power off"));
+        c.reset();
+        assert!(c.detach(0).is_err(), "a /RST isn't the power off");
+        assert_eq!((c.ids(), c.save(0).unwrap().unwrap()), (vec![0], a));
+    }
+
     #[test]
     fn scsi_card_pdma_reads_a_block_through_c0n8_with_drq_on_d7() {
         let mut c = card();
@@ -420,15 +462,14 @@ mod tests {
         let want: Vec<u8> = (0..BLOCK).map(|i| i as u8 ^ 0x3C).collect();
         assert_eq!(&saved[9 * BLOCK..10 * BLOCK], &want[..]);
         assert_eq!(&saved[..9 * BLOCK], &vol[..9 * BLOCK]);
-        assert!(c.detach(3).is_err(), "mid-command: STATUS still holds BSY");
+        assert!(c.detach(3).is_err(), "never while running (#54.1), mid-command least of all");
         c.devsel(3, Some(Phase::Status as u8), 0);
         assert_eq!(c.devsel(4, None, 0) & cbs::REQ, 0, "STATUS waits for the media write");
         let t = crate::timing::TICKS_PER_SECOND;
         assert_eq!(pio_in_at(&mut c, t), 0, "GOOD");
         c.devsel(3, Some(Phase::MsgIn as u8), t);
         pio_in_at(&mut c, t);
-        assert!(c.detach(3).is_ok());
-        assert!(c.save(3).is_none());
+        assert!(c.detach(3).unwrap_err().contains("power off"), "#54.1 (the BSY refusal: ncr5380's own pin)");
     }
 
     #[test]

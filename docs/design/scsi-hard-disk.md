@@ -134,6 +134,15 @@ to 6, from the attach order.
     keys `hd0..hd6`, with **no schema change** (see Consequences);
   - Emulator: `attach_hd(id, bytes, name)`, `hd_image(id)` and
     `set_scsi_rom(bytes)`.
+- **A drive changes only with the power off (reviewer #54.1).** Once the
+  machine has touched the card, `ScsiCard::attach`/`detach` are refused.
+  A /RST isn't enough: the firmware's tables stay in card RAM (#6) and the
+  resident OS keeps running. Measured: with a swap applied at a warm reset,
+  ProDOS 8 went on to read the new disk through the old one's tables. The
+  page queues the change: `files` is the next power-on and the card's bus
+  is what's attached now. It lists what waits ("…at the next restart") and
+  offers Restart Now, which is Power Off (with its save offers) and then
+  Power On. A disk coming off stays saveable until then.
 
 ### Palimpsest (Threadsnake sees it)
 

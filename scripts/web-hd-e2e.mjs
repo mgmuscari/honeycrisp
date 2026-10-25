@@ -153,6 +153,8 @@ const stored = (key) => page$(`(key) => new Promise((resolve) => {
     g.onsuccess = () => resolve(g.result ? { name: g.result.name, format: g.result.format, size: g.result.bytes.length } : null); g.onerror = () => resolve(null); };
   r.onerror = () => resolve(null);
 })`, key);
+const dialogText = () => page$(`() => [...document.querySelectorAll("#dialog .t")].map((t) => t.dataset.text).join(" | ")`);
+const ids = (what) => page$(`() => JSON.stringify(window.honeycrisp.${what})`);
 const clickText = (sel, text) => page$(`(sel, text) => {
   const el = [...document.querySelectorAll(sel)].find((e) => (e.querySelector(".t")?.dataset.text ?? e.dataset.text) === text);
   if (!el) return false;
@@ -224,10 +226,16 @@ check("the 40SC is the default", /40SC/.test(def ?? "") && /2 volumes/.test(def 
 await page$(`() => { const i = document.querySelector('#dialog input[type="text"], .dialog input[type="text"]'); i.value = "WORK"; i.dispatchEvent(new Event("input")); return true; }`);
 console.log(`     ${await shot("hd-new-blank")}`);
 check("Create", await clickText("button.btn", "Create"));
-await sleep(3000);
-check("attached at ID 1", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0,1]", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)));
+await until("the restart offer", `() => [...document.querySelectorAll("#dialog .t")].some((t) => t.dataset.text === "Restart Now")`);
+// #54.1: a drive changes only with the power off. Running, it waits.
+const offer = await dialogText();
+check("running, the new disk waits for the restart, and the page says so (#54.1)", /ID 1: WORK\.hda goes on at the next restart/.test(offer), offer);
+console.log(`     ${await shot("hd-restart-offer")}`);
+check("Later", await clickText("button.btn", "Later"));
+await sleep(300);
+check("the card still has only ID 0; ID 1 waits", (await ids("hardDisks")) === "[0]" && (await ids("hdChanges")) === "[1]", `${await ids("hardDisks")} ${await ids("hdChanges")}`);
 const listed = await page$(`() => [...document.querySelectorAll("#item-body .t")].map((t) => t.dataset.text).join(" | ")`);
-check("the open Hard Disks window lists it too (verifier #41)", /ID 1: WORK\.hda/.test(listed), listed);
+check("the open Hard Disks window lists it too (verifier #41), waiting, with Restart Now", /ID 1: WORK\.hda/.test(listed) && /goes on at the next restart/.test(listed) && /Restart Now/.test(listed), listed);
 const blank = await stored("hd1");
 check("remembered as hd1: an .hda of 82,020 blocks", blank?.format === "hda" && blank?.size === 82020 * 512, JSON.stringify(blank));
 
@@ -255,17 +263,35 @@ const t1 = Date.now();
 while (Date.now() - t1 < 15_000 && !/Couldn't remember/.test(said)) { said = await noteText(); await sleep(200); }
 check("the failure is said, with the size", /Couldn't remember BIG\.hda \(40\.0 MB\)/.test(said), said);
 check("nothing half-stored", (await stored("hd2")) === null);
-check("and the disk is still attached", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[0,1,2]");
+await until("the restart offer", `() => [...document.querySelectorAll("#dialog .t")].some((t) => t.dataset.text === "Later")`);
+await clickText("button.btn", "Later");
+check("and the disk is still attached, waiting for the restart", (await ids("hdChanges")) === "[1,2]", await ids("hdChanges"));
 console.log(`     ${await shot("hd-quota")}`);
+
+// Restart Now (the window's): a power off, with its save offers, and on;
+// the waiting disks are on the card.
+await page$(`() => { document.getElementById("icon-hd").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); return true; }`);
+await sleep(400);
+check("Restart Now", await clickText("button.btn", "Restart Now"));
+await sleep(500);
+if (/Save changes/.test(await dialogText())) await clickText("button.btn", "Don't Save");
+await until("the restart", `() => window.honeycrisp.running && JSON.stringify(window.honeycrisp.hardDisks) === "[0,1,2]"`);
+check("after the restart all three are on the card, nothing waits", (await ids("hdChanges")) === "[]", await ids("hdChanges"));
 
 // #4: IDs are stable. Remove ID 0 (the window's first Remove), reload:
 // ID 1 is still ID 1, in its format; the next attach fills the gap at 0.
 await page$(`() => { document.getElementById("icon-hd").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); return true; }`);
 await sleep(400);
 check("Remove ID 0", await clickText("button.btn", "Remove"));
-await sleep(800);
-check("ID 0 is off the card, the others keep theirs", JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)) === "[1,2]",
-  JSON.stringify(await page$(`() => window.honeycrisp.hardDisks`)));
+await sleep(500);
+if (/Save changes/.test(await dialogText())) await clickText("button.btn", "Don't Save");
+await until("the restart offer", `() => [...document.querySelectorAll("#dialog .t")].some((t) => t.dataset.text === "Later")`);
+const off = await dialogText();
+check("running, ID 0 comes off at the restart (#54.1)", /ID 0: P8BOOT\.hdv comes off at the next restart/.test(off), off);
+await clickText("button.btn", "Later");
+await sleep(300);
+check("until then it stays on the card, the others keep theirs", (await ids("hardDisks")) === "[0,1,2]" && (await ids("hdChanges")) === "[0]",
+  `${await ids("hardDisks")} ${await ids("hdChanges")}`);
 check("and forgotten", (await stored("hd0")) === null);
 await load();
 const one = await stored("hd1");

@@ -44,13 +44,16 @@ const files = { rom: null, disk0: null, disk1: null, board: null };
 const canvas = $("canvas"), ctx = canvas.getContext("2d");
 canvas.width = 704; canvas.height = 464;
 let emu = null, audio = null, raf = 0, last = null;
+// The hard disks on the card's bus, by SCSI ID, while the machine runs
+// (null when off). `files` is what the next power-on attaches (#54.1).
+let live = null;
 // The Pythia card is in this machine (it goes in at power on).
 let card = false;
 /** The running machine booted an Apple ROM (a ROM chosen later applies at the next power on). */
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -216,8 +219,8 @@ async function attachHd(file, id = hd.freeId(files)) {
   let format;
   try { format = hd_format(bytes); } catch (e) { await ui.alertBox(`Can't use ${file.name}`, String(e)); return; }
   if (emu) {
-    try { emu.attach_hd(id, bytes); } catch (e) { await ui.alertBox(`Can't attach ${file.name}`, String(e)); return; }
-    note(`${file.name} (${hd.words(format)}) is at SCSI ID ${id}; the boot scan sees it at the next restart.`);
+    // A drive changes only with the power off (#54.1): it goes on at the
+    // restart, which is offered.
   } else if (!files.scsirom) {
     note("Choose the SCSI card's ROM (File > Choose SCSI ROM...) before power on.");
   } else if (format === "raw") {
@@ -226,26 +229,45 @@ async function attachHd(file, id = hd.freeId(files)) {
   files[hd.slotFor(id)] = { name: file.name, format, bytes };
   await rememberHd(hd.slotFor(id));
   refresh();
+  if (emu) await offerRestart();
+}
+
+/** While hard-disk changes wait (#54.1): say what, and offer the restart
+ * (a power off, with its save offers, and on). */
+async function offerRestart() {
+  const waiting = hd.changes(files, live);
+  if (!waiting.length) return;
+  const v = await ui.ask("Restart the machine?", [...waiting.map(hd.changeWords), "A hard disk changes only with the power off."], [["Later", false], ["Restart Now", true]]);
+  if (v) await restartForHd();
+}
+
+async function restartForHd() {
+  await powerOff();
+  if (!emu) await powerOn();
 }
 
 /** The disk at `id` as a file to download, in the form it came in; what's
  * remembered becomes this copy too. */
-async function saveHd(id) {
-  const slot = hd.slotFor(id), f = files[slot];
+async function saveHd(id, f = files[hd.slotFor(id)]) {
   if (!f) return;
-  const now = emu ? emu.hd_image(id) : null;
-  if (now) { f.bytes = now; await rememberHd(slot); }
+  // Only the disk on the bus has newer bytes than its file (#54.1: the one
+  // waiting to go on doesn't).
+  const now = emu && live?.[id] === f ? emu.hd_image(id) : null;
+  if (now) {
+    f.bytes = now;
+    if (files[hd.slotFor(id)] === f) await rememberHd(hd.slotFor(id));
+  }
   download(f.name, f.bytes);
 }
 
 /** Before a disk goes, or the machine stops: save its changes? false if
  * cancelled. */
 async function offerSaveHd(id, why) {
-  if (!emu || !emu.hd_dirty(id)) return true;
-  const f = files[hd.slotFor(id)];
+  const f = live?.[id];
+  if (!emu || !f || !emu.hd_dirty(id)) return true;
   const v = await ui.ask(`Save changes to ${f.name}?`, [why], [["Cancel", null], ["Don't Save", "drop"], ["Save", "save"]]);
   if (v === null) return false;
-  if (v === "save") await saveHd(id);
+  if (v === "save") await saveHd(id, f);
   return true;
 }
 
@@ -253,13 +275,13 @@ async function offerSaveHd(id, why) {
 async function removeHd(id) {
   const slot = hd.slotFor(id), f = files[slot];
   if (!f) return true;
-  if (emu) {
-    if (!(await offerSaveHd(id, "The disk was written to since it was attached."))) return false;
-    try { emu.detach_hd(id); } catch (e) { await ui.alertBox(`Can't remove ${f.name} now`, String(e)); return false; }
-  }
+  // Running, it comes off at the restart (#54.1); its changes so far are
+  // offered now, and again at the power off.
+  if (emu && live?.[id] === f && !(await offerSaveHd(id, "The disk was written to since it was attached."))) return false;
   files[slot] = null;
   store.dropFile(slot);
   refresh();
+  if (emu) await offerRestart();
   return true;
 }
 
@@ -465,9 +487,10 @@ async function powerOn() {
   }
   // The SCSI card goes in with its first hard disk (none: no card, #24.2).
   if (files.scsirom) try { emu.set_scsi_rom(files.scsirom.bytes); } catch (e) { await ui.alertBox(`Can't use ${files.scsirom.name}`, String(e)); }
+  live = {};
   for (const id of hd.attached(files)) {
     const f = files[hd.slotFor(id)];
-    try { emu.attach_hd(id, f.bytes); } catch (e) { await ui.alertBox(`Can't attach ${f.name}`, String(e)); }
+    try { emu.attach_hd(id, f.bytes); live[id] = f; } catch (e) { await ui.alertBox(`Can't attach ${f.name}`, String(e)); }
   }
   audio = ac ? await startAudio(ac) : null;
   if (!audio) note("No sound: running on the clock.");
@@ -483,7 +506,7 @@ async function powerOff() {
   keys.clear();
   if (!emu) return;
   for (const d of [0, 1]) if (!(await offerSave(d))) return;
-  for (const id of hd.attached(files)) if (!(await offerSaveHd(id, "Turning the machine off loses them."))) return;
+  for (const id of hd.IDS) if (!(await offerSaveHd(id, "Turning the machine off loses them."))) return;
   cancelAnimationFrame(raf);
   if (document.pointerLockElement) document.exitPointerLock();
   if (document.fullscreenElement) document.exitFullscreen();
@@ -493,6 +516,7 @@ async function powerOff() {
   link.closeAll();
   emu.free();
   emu = null;
+  live = null;
   held.clear();
   ui.setText($("info-fps"), "");
   refresh();
@@ -919,6 +943,13 @@ function itemFill(slot) {
       rows.push(ui.el("p", {}, ui.t(`ID ${id}: ${g.name}, ${(g.bytes.length / 1_048_576).toFixed(1)} MB ${hd.words(g.format)}`)),
         ui.el("div", { class: "buttons" }, act("Remove", () => removeHd(id)), act("Save a Copy", () => saveHd(id))));
     }
+    // #54.1: what waits for the restart; a disk coming off stays saveable.
+    const waiting = hd.changes(files, live);
+    for (const c of waiting) {
+      rows.push(ui.el("p", { class: "note hd-waiting" }, ui.t(hd.changeWords(c))));
+      if (c.now && !c.next) rows.push(ui.el("div", { class: "buttons" }, act(`Save a Copy of ${c.now.name}`, () => saveHd(c.id, c.now))));
+    }
+    if (waiting.length) rows.push(ui.el("div", { class: "buttons" }, act("Restart Now", () => restartForHd(), "default")));
     rows.push(ui.el("p", {}, ui.t("Apple II SCSI Card, slot 7. Its ROM:")),
       ui.el("p", {}, ui.t(files.scsirom ? files.scsirom.name : "not chosen (341-0437-A, 16K)")));
     rows.push(ui.el("p", { class: "note" }, ui.t("GS/OS needs Apple's SCSI drivers")), ui.el("p", { class: "note" }, ui.t("on its startup disk; ProDOS 8 doesn't.")));
@@ -1207,7 +1238,7 @@ function pythiaKill() {
 // remembered copy would quietly stay at its old bytes).
 addEventListener("beforeunload", (e) => {
   if (emu && card) pythiaDrain();
-  if (runs.unsaved() || emu?.agent_running?.() || hd.attached(files).some((id) => emu?.hd_dirty(id))) e.preventDefault();
+  if (runs.unsaved() || emu?.agent_running?.() || hd.IDS.some((id) => live?.[id] && emu?.hd_dirty(id))) e.preventDefault();
 });
 
 function pythiaSave() {

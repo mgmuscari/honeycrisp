@@ -232,7 +232,9 @@ impl Emulator {
     }
 
     /// A hard disk at SCSI ID `id` (0-6): the card goes into slot 7 with
-    /// the first one. The boot scan sees it at the next restart.
+    /// the first one. Only before the machine has touched the card (at
+    /// power on): a drive changes only with the power off (#54.1), so the
+    /// page queues a change and restarts.
     pub fn attach_hd(&mut self, id: u8, bytes: Vec<u8>) -> Result<(), String> {
         if let Some(card) = self.m.scsi_mut() { return card.attach(id, bytes); }
         let rom = self.scsi_rom.clone().ok_or("choose the SCSI card's ROM (341-0437-A) first")?;
@@ -249,7 +251,8 @@ impl Emulator {
         self.m.scsi_mut().map_or(Vec::new(), |c| c.ids())
     }
 
-    /// Take the hard disk at `id` off the card (refused mid-transfer).
+    /// Take the hard disk at `id` off the card: refused once the machine
+    /// has touched the card (#54.1).
     pub fn detach_hd(&mut self, id: u8) -> Result<(), String> {
         self.m.scsi_mut().ok_or("no hard disk is attached")?.detach(id)
     }
