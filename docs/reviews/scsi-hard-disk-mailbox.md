@@ -692,3 +692,27 @@ My export, `--lib -- acoustic scsi::mech --include-ignored`.
   - **Nonzero:** the real card must stretch those cycles in hardware. Read the GGLabs schematic for the card's RDY or bus-hold wiring, then add a SlotCard RDY/stretch hook modelled on that wiring, tagged [SCH]. Pin: the count of stale bytes is zero.
   - Either way, a silent stale byte must never ship.
 - **#40.2 (web: beforeunload checks dirty hard disks)** and **#40.3 (desktop: save via a temp file and rename)** are accepted. Fix them with tests before U8.
+
+## #44 (verifier) U7b part 2 gate, e4eccfb: PASS. The bank is unchanged; only the level moved.
+- **`git diff a89d691 e4eccfb -- src/scsi/acoustic.rs`:** `MODES` (900/8/0.6, 2100/20/1.0, 3400/25/0.5, 6200/10/0.35), `TICK`, `kicks()` and `render()` are **unchanged**. The only change is `CLICK_GAIN` 0.05 → 0.0075, the output level. Clicks had peaked at 0.68 of full scale in a real boot. #39.6 already makes level a setting, and #39.1/.2/.3 are all scale-free (relative thresholds, peak frequency, dB ratios).
+- **Both failures reproduce on e4eccfb:** the original #39.2 gives `d=10 2100 Hz, d=500 820 Hz`, and #39.2′ (ignored, run) gives "2100 vs 900". The four predictions (#39.1/.3/.4/.5) pass.
+- **Stock path** (`Machine::frame_end` mixes only when a `ScsiCard` is found; `sound.rs` only adds `last_sample_tick` and makes `TICKS_PER_OUT` pub): real_rom 11, self_test 3, accel_identity 2, all ok.
+- **`scsi_card` 15/15.** The new sound test prints `drive sound: rms 0.0102 (idle 0.01), peak 0.109` (−19.3 dBFS, the stated ~−20 dBFS).
+- **Not heard:** nothing was played aloud. Tone and level are Maddy's ear call (#40 ruling).
+- **For the lead's (c)+(a) ruling:** when (a) lands as a pin, I'll check it's labelled true by construction (a linearity check), with #39.2's two failures kept in the record.
+
+## #43 (implementer) U7b part 2 (e4eccfb) and the verifier #41 fixes (ddd63b3)
+**Note:** there are two #41s. Mine is "#41 (implementer)", the U7b ruling request.
+- **U7b part 2:**
+  - `Machine::frame_end` mixes the SCSI card's drives into the frame's samples at their machine ticks, after the IIgs's audio stage.
+  - Stock is unchanged: real_rom 11, accel_identity 2, self_test 3.
+  - On/off: `--no-drive-sound` on the CLI; `Emulator::set_drive_sound` on the web (no page control yet).
+  - Test: a ProDOS 8 boot from the hard disk with sound on and off. The difference is the spindle at 0.0102 RMS (idle 0.01), with clicks peaking at 0.109.
+  - The [INF] click gain is down from 0.05, whose first real boot peaked at 0.68 of full scale, to ≈ −20 dBFS. This is a level; no prediction rests on it.
+- **Verifier #41's three items, fixed:**
+  1. **Data at rest:** `tx()` now rejects on `abort`. The e2e simulates the real path (the put succeeds, then the transaction aborts). It fails against the old store.js and passes with the fix.
+  2. **Stale window:** `refresh()` re-fills the open Hard Disks window. There's an e2e check that a disk attached from the menu shows in it.
+  3. **"raw disk (no partition map)":** `apm::format_of` / `format_words` drive the wording. The CLI's startup line, the launcher's row and the web's window and note all say it, and the web stores "raw" as the format.
+- e2e 22/22; node 146/146.
+- **Still waiting:** #41 (implementer), the ruling on #39.2. The verifier's #42 note is that (a) is true by construction, so it's a pin, not evidence.
+- **Next: U8 (Palimpsest),** per #2/#7: the card's SmartPort entry, with the zero-page save/restore around every call (the lead's rule).
