@@ -202,6 +202,20 @@ try {
   check("the machine keeps the keyboard: its window is still the front one", await page$(`async () => document.getElementById("win-machine").classList.contains("front")`));
   check("Help lists Getting Started on a desktop", await page$(`async () => getComputedStyle(document.querySelector('li[data-act="coach"]')).display !== "none"`));
   await shot("coach-offer.png");
+  // It never covers the machine window's info bar (the lamp row lives
+  // there), at 1440x900 and at 1280x800.
+  const clear = () => page$(`async () => { const c = document.getElementById("win-coach").getBoundingClientRect(), b = document.querySelector("#win-machine .infobar").getBoundingClientRect();
+    return c.left >= b.right || c.right <= b.left || c.top >= b.bottom || c.bottom <= b.top; }`);
+  check("the coach doesn't cover the info bar (1440x900)", await clear());
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await fresh();
+  await load();
+  await until("the offer at 1280x800", COACH, 10_000);
+  check("nor at 1280x800", await clear());
+  await shot("coach-offer-1280.png");
+  await cdp("Emulation.setDeviceMetricsOverride", DESK);
+  await load();
+  await until("the offer again", COACH, 10_000);
 
   // ---- 2. Not Now, then a reload: nothing --------------------------------------
   await press("#win-coach", "Not Now");
@@ -244,6 +258,9 @@ try {
   await page$(`async () => { document.getElementById("power-on").click(); }`);
   c = await atStep("Start the Game");
   check("Power On: step 5, by itself", c.progress === "Part 1 - 5 of 6", JSON.stringify(c));
+  await sleep(500);
+  check("powered on (the machine window grown): the coach still clear of its info bar", await clear());
+  await shot("coach-powered.png");
   check("the library heard only the list and the two disks", asked.length === 3 && realAsked.length === 0, JSON.stringify([asked, realAsked]));
   await act("power");
   c = await atStep("Power On", 10_000);

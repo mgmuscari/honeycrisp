@@ -1524,6 +1524,7 @@ ui.initMenus(fromControl, beforeMenu);
 ui.initWindows((win) => {
   if (win.id === "win-machine") { if (emu) powerOff(); } else if (win.id === "win-coach") coachEnd(); else win.classList.add("hidden");
 }, (win) => {
+  if (win.id === "win-coach") { win.dataset.placed = "user"; return; }
   // A drag of the machine's window: kept on the desktop, and remembered.
   if (win !== machine || phone()) return;
   const r = frame.clampRect(rectOf(), deskBox());
@@ -1784,17 +1785,28 @@ function coachOpen(first = false) {
   CO.floor = first ? 0 : Math.max(CO.floor, 1);
   CO.shown = -1;
   win.classList.remove("hidden");
-  // Floating at the desktop's right, over the icons; the machine stays the front window.
-  if (!win.dataset.placed) {
-    const d = $("desktop").getBoundingClientRect();
-    win.style.left = `${Math.max(0, d.width - win.offsetWidth - 12)}px`;
-    win.style.top = "16px";
-    win.dataset.placed = "1";
-  }
+  if (!win.dataset.placed) { win.dataset.placed = "auto"; coachPlace(); }
   coachDraw();
   clearInterval(CO.timer);
   CO.timer = setInterval(coachDraw, 250);
 }
+
+/** Floating at the desktop's right, over the icons (the machine stays the
+ * front window), and never over the machine window's info bar (its lamp
+ * row): where they'd overlap, it starts below the bar. Placed by the page
+ * it follows the machine window as that grows (power on); dragged, it
+ * stays where the user put it. */
+function coachPlace() {
+  const win = $("win-coach");
+  if (win.dataset.placed !== "auto" || win.classList.contains("hidden")) return;
+  const d = $("desktop").getBoundingClientRect();
+  const left = Math.max(0, d.width - win.offsetWidth - 12);
+  const bar = document.querySelector("#win-machine .infobar").getBoundingClientRect();
+  const overlaps = bar.width > 0 && d.left + left < bar.right && d.left + left + win.offsetWidth > bar.left;
+  win.style.left = `${left}px`;
+  win.style.top = `${overlaps ? Math.max(16, bar.bottom - d.top + 8) : 16}px`;
+}
+new ResizeObserver(() => coachPlace()).observe($("win-machine"));
 
 /** Skip, Not Now, Done or the close box: the walkthrough ends; Help brings it back. */
 function coachEnd() {
