@@ -25,6 +25,7 @@ pw_bmap  = pw_base + 4      ; and its bitmap's block
 pw_k     = pw_base + 6      ; a block being looked at
 pw_got   = pw_base + 8      ; pw_alloc: blocks found so far
 pw_i     = pw_base + 10     ; a loop's index
+pw_nb    = pw_base + 12     ; pw_vol: the bitmap's blocks (1-16, hd-writer)
 pw_new   = pw_base + $10    ; the blocks (PW_FREEMAX words)
 ; U7d: pw_openpy's (by Python name), in the stashed range too:
 pw_pmode = pw_base + $40    ; 1 'w', 2 'a'

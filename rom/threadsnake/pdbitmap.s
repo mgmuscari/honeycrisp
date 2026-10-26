@@ -7,6 +7,8 @@
         .a16
         .i16
 
+        LONG pw_vol_l, pw_vol
+
 pw_bits: .byte $80, $40, $20, $10, $08, $04, $02, $01
 
 ; pw_alloc: A blocks (1 to PW_NMAX) of unit pd_unit's volume, marked
@@ -150,11 +152,13 @@ pw_bitmap:
         rts
 @ok:    jmp pw_sane
 
-; The volume header (block 2 of unit pd_unit) into pw_tot and pw_bmap.
-; Carry set, A = $5A when it can't be the volume's: its storage type not
-; $F, a total other than the drive's (280 blocks on unit 0, 1,600 on 1
-; and 2: one bitmap block either way), or a bitmap block before 3 or
-; past the total; or pd_blk's error.
+; The volume header (block 2 of unit pd_unit) into pw_tot, pw_bmap and
+; pw_nb. Carry set, A = $5A when it can't be the volume's: its storage
+; type not $F; a total other than the drive's (280 blocks on unit 0,
+; 1,600 on 1 and 2) or, on a hard disk (SC_FIRST up), other than its
+; partition's (the card's STATUS, sc_size); or its bitmap's blocks,
+; pw_nb = ceil(total / 4096) from pw_bmap, starting before block 3 or
+; running past the total (hd-writer U1); or pd_blk's error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_vol:
         lda #2
@@ -166,26 +170,79 @@ pw_vol:
         and #$00F0
         cmp #$00F0
         bne @bad
-        lda f:PD_BUF_L+4+$25    ; the total: the drive's
+        lda f:PD_BUF_L+4+$23    ; the bitmap's first block,
+        sta f:pw_bmap
+        lda f:PD_BUF_L+4+$25    ; and the total: the drive's
         sta f:pw_tot
-        ldx #280
         lda f:pd_unit
         and #$00FF
-        beq @u0
-        ldx #SN_BLOCKS
-@u0:    txa
-        cmp f:pw_tot
+        cmp #SC_FIRST
+        bcc @fl
+        jsr sc_size             ; (a hard disk: its partition's)
+        bcs @bad
+        bra @cmp
+@fl:    tax
+        lda #280
+        cpx #$0000
+        beq @cmp
+        lda #SN_BLOCKS
+@cmp:   cmp f:pw_tot
         bne @bad
-        lda f:PD_BUF_L+4+$23    ; the bitmap: from block 3, inside it
-        sta f:pw_bmap
+        dec a                   ; pw_nb: (total - 1) / 4096 + 1
+        xba
+        and #$00FF
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        inc a
+        sta f:pw_nb
+        lda f:pw_bmap           ; from block 3, all inside the volume
         cmp #3
         bcc @bad
+        clc
+        adc f:pw_nb
+        bcs @bad
+        dec a                   ; (its last block)
         cmp f:pw_tot
         bcs @bad
         clc
         rts
 @bad:   lda #$005A
         sec
+        rts
+
+; Hard-disk unit pd_unit's size in blocks (the card's STATUS, code 0:
+; its list in sp_st, the general status byte first). Carry clear, A =
+; the blocks; carry set: the call failed, or the unit is past 65,535
+; blocks (ProDOS's most).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sc_size:
+        M8
+        lda #$00
+        sta f:sp_cmd
+        sta f:sp_pl+4           ; (code 0: the device's status)
+        lda #$03
+        sta f:sp_pl
+        lda f:pd_unit
+        sec
+        sbc #SC_FIRST-1         ; (unit 3 is the card's unit 1)
+        sta f:sp_pl+1
+        lda #<sp_st
+        sta f:sp_pl+2
+        lda #>sp_st
+        sta f:sp_pl+3
+        M16
+        jsl BR_SPCALL
+        and #$00FF
+        bne @no
+        lda f:sp_st+3
+        and #$00FF
+        bne @no
+        lda f:sp_st+1
+        clc
+        rts
+@no:    sec
         rts
 
 ; The bitmap in PD_BUF can be this volume's: every block to the bitmap's

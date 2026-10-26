@@ -68,16 +68,24 @@ directory code keep their logic; they call the bitmap layer as now.
 8. **The agent's reference** (`src/slot/pythia/context.rs`) and
    `docs/threadsnake-disks.md` say hard disks are written like floppies.
 
-**Bank `$FF` is full** (42 bytes spare after U8). The generalisation
-needs more. **Before coding U2**, the implementer measures the growth
-and finds room. Options:
-- move the bitmap layer (`pw_mask`, `pw_sane`, `pw_alloc`, `pw_free`,
-  the count) to a bank with room, behind LONG veneers like prodos.s's;
-- shrink elsewhere without changing behaviour.
+**Bank `$FF`'s room** (mailbox #2, #3). U8 left 264 bytes free below
+`$C100` (the "42" first quoted was the margin of a lint's planted variant).
+The bitmap layer moved to `rom/threadsnake/pdbitmap.s`, in the same bank
+below the bridge (`$FF:E9A2` up, asserted `<= $FFF000`): plain `jsr` both
+ways, DBR = `$FF`, no veneers. Nothing in `$F000-$FFFF` moved, so the
+monitor's entries and the `$FBB3`/`$FBBF`/`$FBC0`/`$FE1F` ID bytes stay
+fenced.
 
-It reports the plan in the mailbox first. Fixed monitor entries and the
-\$FBB3/\$FBBF/\$FBC0/\$FE1F ID bytes stay fenced (the ID-byte lint pins
-them).
+**Deviations from the first draft** (mailbox #2, #3):
+- **The partition's size** isn't in U8's unit table. It comes from the
+  card's SmartPort STATUS (`sc_size`, about 8,000 cycles; a block read is
+  about 19,000).
+- **Hard-disk blocks are bounded** by that size (reviewer #2.4): the card
+  doesn't bound a block to its partition (verifier #6), so a block at or
+  past the partition's size gets `$2D` before the card is called, for
+  reads and writes.
+- **"Past the bitmap"** means past its *last* block (`pw_bmap + pw_nb - 1`)
+  everywhere, `pw_nextok` included (reviewer #2.1).
 
 ## Consequences
 
@@ -151,8 +159,7 @@ them).
 
 ## Open
 
-- **Bank room:** the plan for room in bank `$FF` comes before U2 (above).
-  It's the main risk.
+- **Bank room:** settled (above, mailbox #2).
 - **Speed:** `pw_alloc` rescans from the first data block. On a
   nearly-full 32 MB partition, that's up to 16 bitmap-block reads per
   pool refill (about 0.2 s). A "first non-full bitmap block" hint is a

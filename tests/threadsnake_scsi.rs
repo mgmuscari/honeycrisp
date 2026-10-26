@@ -123,3 +123,114 @@ fn the_apple_id_bytes_stay_out_of_the_scsi_helpers() {
         assert_eq!(at(a), 0xFF, "${:04X} as main has it", a & 0xFFFF);
     }
 }
+
+// ---- hd-writer: the writer on hard-disk partitions (docs/design/hd-writer.md)
+
+fn syms() -> std::collections::HashMap<String, u32> {
+    honeycrisp::asm::assemble(honeycrisp::rom::SOURCE, honeycrisp::rom::ROM_BASE, honeycrisp::rom::ROM_SIZE, 0xFF).unwrap().symbols
+}
+
+fn peek16(r: &mut Repl, at: u32) -> u16 {
+    use honeycrisp::cpu::Bus;
+    Bus::read(&mut r.m.sys, at) as u16 | (Bus::read(&mut r.m.sys, at + 1) as u16) << 8
+}
+
+fn poke16(r: &mut Repl, at: u32, v: u16) {
+    use honeycrisp::cpu::Bus;
+    Bus::write(&mut r.m.sys, at, v as u8);
+    Bus::write(&mut r.m.sys, at + 1, (v >> 8) as u8);
+}
+
+/// The volumes read, as any path to the writer reads them first: the
+/// card is looked for there (sc_scan). Before the first `wcall`: a
+/// statement after a `call` isn't supported.
+fn prime(r: &mut Repl) {
+    r.exec("import os; os.listdir('/')", 6000).unwrap();
+}
+
+/// A writer routine (`name`, a LONG entry) on unit `unit`, in a writer's
+/// session (pd_begin .. pd_done, pd_wchk set as the natives set it):
+/// (A, carry).
+fn wcall(r: &mut Repl, s: &std::collections::HashMap<String, u32>, unit: u8, name: &str, a: u16) -> (u16, bool) {
+    r.call(s["pd_begin_l"], 0, 20_000_000).unwrap();
+    poke16(r, s["pd_wchk"], 1);
+    poke16(r, s["pd_unit"], unit as u16);
+    let c = r.call(s[name], a, 400_000_000).unwrap();
+    r.call(s["pd_done_l"], 0, 20_000_000).unwrap();
+    (c.a, c.p & 1 != 0)
+}
+
+fn vol(blocks: usize) -> Vec<u8> {
+    build(&[file("a.txt", "a\n")], "HD1", blocks).unwrap()
+}
+
+/// U1: pw_vol takes a hard-disk partition's header when its total is the
+/// partition's size (the card's STATUS), with ceil(total / 4096) bitmap
+/// blocks inside the volume; else $5A.
+#[test]
+fn u1_pw_vol_takes_a_hard_disk_partitions_header() {
+    let s = syms();
+    for blocks in [4096usize, 4097, 32768, 65535] {
+        let Some(mut r) = repl(vec![(0, honeycrisp::scsi::apm::from_volumes(&[vol(blocks)]).unwrap())]) else { return };
+        prime(&mut r);
+        assert!(!wcall(&mut r, &s, 3, "pw_vol_l", 0).1, "{blocks} blocks");
+        assert_eq!(peek16(&mut r, s["pw_tot"]) as usize, blocks);
+        assert_eq!(peek16(&mut r, s["pw_bmap"]), 6);
+        assert_eq!(peek16(&mut r, s["pw_nb"]) as usize, blocks.div_ceil(4096), "{blocks}: its bitmap blocks");
+        assert!(!r.m.scsi_mut().unwrap().dirty(0), "nothing written");
+    }
+}
+
+/// U1: a header total that isn't the partition's, or a bitmap range
+/// outside the volume (or before block 3): $5A, nothing written.
+#[test]
+fn u1_pw_vol_refuses_a_hard_disk_header_that_cant_be_its_partitions() {
+    let s = syms();
+    let total = 4 + 0x25;
+    let bmap = 4 + 0x23;
+    let cases: Vec<(&str, usize, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+        ("the total one short", 4097, Box::new(|v: &mut Vec<u8>| { v[2 * 512 + total] = 0x00; })), // 4097 -> 4096
+        ("the total one over", 4096, Box::new(|v: &mut Vec<u8>| { v[2 * 512 + total] = 0x01; })),  // 4096 -> 4097
+        ("the bitmap's last block past the end", 4097, Box::new(|v: &mut Vec<u8>| { v[2 * 512 + bmap] = 0x00; v[2 * 512 + bmap + 1] = 0x10; })), // 4096 + 2 > 4097
+        ("the bitmap before block 3", 4097, Box::new(|v: &mut Vec<u8>| { v[2 * 512 + bmap] = 2; })),
+        // (reviewer #2.2: bmap + nb wraps 16 bits: $FFF8 + 16)
+        ("the bitmap at $FFF8 of 65,535", 65535, Box::new(|v: &mut Vec<u8>| { v[2 * 512 + bmap] = 0xF8; v[2 * 512 + bmap + 1] = 0xFF; })),
+    ];
+    for (what, blocks, patch) in cases {
+        let mut v = vol(blocks);
+        patch(&mut v);
+        let Some(mut r) = repl(vec![(0, honeycrisp::scsi::apm::from_volumes(&[v]).unwrap())]) else { return };
+        prime(&mut r);
+        assert_eq!(wcall(&mut r, &s, 3, "pw_vol_l", 0), (0x5A, true), "{what}");
+        assert!(!r.m.scsi_mut().unwrap().dirty(0), "{what}: nothing written");
+    }
+    // The last block of the bitmap may be the volume's last.
+    let mut v = vol(4097);
+    v[2 * 512 + bmap] = 0xFF;
+    v[2 * 512 + bmap + 1] = 0x0F; // 4095 + 2 = 4097
+    let Some(mut r) = repl(vec![(0, honeycrisp::scsi::apm::from_volumes(&[v]).unwrap())]) else { return };
+    prime(&mut r);
+    assert!(!wcall(&mut r, &s, 3, "pw_vol_l", 0).1, "the bitmap ending at the volume's last block");
+}
+
+/// U1: the floppies' totals are as they were (280 on unit 0, 1,600 on 1
+/// and 2), one bitmap block.
+#[test]
+fn u1_pw_vol_keeps_the_floppies_totals() {
+    let s = syms();
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(0, &build(&[file("a.txt", "a\n")], "FIVE", 280).unwrap()).unwrap();
+    r.insert_disk_at(0, &build(&[file("b.txt", "b\n")], "THREE", 1600).unwrap()).unwrap();
+    prime(&mut r);
+    for (unit, blocks) in [(0u8, 280u16), (1, 1600)] {
+        assert!(!wcall(&mut r, &s, unit, "pw_vol_l", 0).1, "unit {unit}");
+        assert_eq!(peek16(&mut r, s["pw_tot"]), blocks);
+        assert_eq!(peek16(&mut r, s["pw_nb"]), 1);
+    }
+    let mut bad = build(&[file("a.txt", "a\n")], "FIVE", 280).unwrap();
+    bad[2 * 512 + 4 + 0x25] = 0x19; // 281
+    let mut r = Repl::boot().unwrap();
+    r.insert_disk_at(0, &bad).unwrap();
+    prime(&mut r);
+    assert_eq!(wcall(&mut r, &s, 0, "pw_vol_l", 0), (0x5A, true));
+}
