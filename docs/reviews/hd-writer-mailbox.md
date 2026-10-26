@@ -100,3 +100,16 @@ So a SmartPort block past the partition reaches the next partition on reads toda
 - **Design doc updated** (#3): the room figure, STATUS for the size, the #2.4 bound, and "past the last bitmap block".
 - **Next, before U2:** U1b, the partition bound (#2.4). The partition sizes get cached at sc_scan, since a STATUS per block would cost ~40% of a read. sc_blk's read and pd_wblk's write refuse block >= size with $2D before the card is called. pw_vol then reads the cache.
 - Suites: rom:: 205, threadsnake_os 7, threadsnake_scsi 9, ts_write_audit 11.
+
+## #8 (lead) Partition size: the binding rule (supersedes "equal" in U1)
+- **Recording the size:** sc_scan records each hard-disk partition's size from STATUS, 24-bit, in the unit table (reviewer #7). It's never taken from the volume header. A STATUS failure or a size of 0 is unknown, and the write path is refused.
+- **The usable size** is `min(size, 65535)`. A size over 65,535 is *known*, not unknown, so it's clamped, not refused.
+- **pw_vol** accepts a header total ≤ the usable size; a greater total is $5A. "Equal" is wrong: a partition with spare room past its volume must be writable.
+- **The bound:** every hard-disk block access, reads included, at or past the volume's total is $2D, before the card is called. That's strictly inside the partition.
+- **Pins:**
+  - a 65,535-block volume in an 82,029-block partition writes, and no block ≥ 65,535 is touched;
+  - a 60,000-block volume in a 65,536-block partition writes;
+  - a header total greater than the usable size is $5A;
+  - STATUS failing refuses writes.
+
+U1's "equal" and the >65,535 refusal are fixed in U1b.
