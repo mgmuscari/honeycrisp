@@ -42,9 +42,19 @@ stamp dist/web/main.js "s|\"\./library.js\"|\"./library.js?v=$V\"|g" "library.js
 stamp dist/web/main.js "s|\"\./coach.js\"|\"./coach.js?v=$V\"|g" "coach.js"
 stamp dist/web/main.js "s|\"\./accel.js\"|\"./accel.js?v=$V\"|g" "accel.js"
 stamp dist/web/main.js "s|\"\./harddisk.js\"|\"./harddisk.js?v=$V\"|g" "harddisk.js"
+stamp dist/web/main.js "s|\"\./modem.js\"|\"./modem.js?v=$V\"|g" "modem.js"
 stamp dist/web/harddisk.js "s|\"\./blank.js\"|\"./blank.js?v=$V\"|g" "harddisk.js's blank.js"
 stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
 stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
+# Every relative module import must carry the stamp: a cached old module
+# beside a new main.js is the mismatch the stamps exist to stop (webops,
+# 2026-10-26: modem.js had been missed).
+UNSTAMPED=$(grep -nE "from [\"'][.]/[^\"'?]+[.]js[\"']" dist/web/*.js || true)
+if [ -n "$UNSTAMPED" ]; then
+    echo "version stamp: unstamped module imports in dist/web:" >&2
+    echo "$UNSTAMPED" >&2
+    exit 1
+fi
 # No Apple ROM ships: nothing in dist/web may be a 128 or 256 KB file, or
 # 16 KB (the SCSI card's 341-0437-A).
 ROMS=$(find dist/web -type f \( -size 131072c -o -size 262144c -o -size 16384c \))
