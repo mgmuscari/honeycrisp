@@ -75,6 +75,8 @@ rom_files!(
     "threadsnake/track_emu.s",
     // the modem port's natives, below the bridge too
     "threadsnake/serial.s",
+    // the writer's bitmap layer, below the bridge too (hd-writer)
+    "threadsnake/pdbitmap.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
