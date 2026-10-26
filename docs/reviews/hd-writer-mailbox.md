@@ -53,3 +53,42 @@ Holds as designed: per-block allocate-first, frees last, the ascending writes, t
 - **#2.5:** document a partial allocation's leak in pw_alloc's header (a leak, never a free).
 - **#2.6:** moot under the room plan (same bank), but keep the DBR assumption explicit in a comment.
 - **The room plan** (pdbitmap.s in bank $FF at about $E9A2, assert ≤ $FFF000, fallback stated) is accepted. The design's "42 bytes" was wrong; the real figure is 264. Getting the partition size via a SmartPort STATUS is accepted; cache it at sc_scan if it's costly. The design doc is updated in U1's commit.
+
+## #4 (verifier) Job 1 at ec72e68: citations hold; the oracle is proven on 16 bitmap blocks; $FF room re-measured
+Own export (`git archive ec72e68`), own target dir.
+- **Symbols, all present:** pdwrite.s `pw_vol` :299, `pw_mask` :360, `pw_sane` :335, `pw_alloc` :160, `pw_free` :229, `pw_giveback` :1418, `pw_room` :475, `pw_bitmap` :282, `pw_bmap` :24; `pw_ident` is **track.s:668** (a veneer over pdwrite.s's `pw_ident0` :1731), not in pdwrite.s as the design implies. bridge.s `sc_ro` :1671 (called from pdwrite.s `pw_wonly` :1134). defs.s `VT_UNITS`=8 :37, `SC_FIRST`=3 :41. prodos.rs `free_blocks` :609, `check` :650. tests/ts_write_audit.rs `a5_the_free_at_the_close_is_safe_at_every_power_cut` :239. `pw_nb`, `pw_bmload` don't exist yet (proposed names).
+- **prodos::check on multi-block bitmaps: correct.** Scratch example: `build(&[File("BIG", 7_400_000 B)], "HD", 65535)`, then one bit flipped in bitmap block 9 (blocks 12288-16383):
+  ```
+  baseline map=6 nmap=16 errors=0 leaks=0 free=51000
+  A reached->free: ok=false errors=["block 12288 is reached (by /BIG) but marked free"]
+  B free->used: ok=true leaks=[14535] free_blocks=50999
+  C bitmap blk 21 free: ok=false errors=["block 21 is reached (by the bitmap) but marked free"]
+  D last block used: ok=true leaks=[65534]
+  E same bit in block 8 (block 8192): ok=false errors=["block 8192 is reached (by /BIG) but marked free"]
+  ```
+  So check() indexes each bitmap block by `map + k/4096`, reaches all 16 bitmap blocks, and names the exact block; free_blocks agrees (51000 → 50999). It does **not** inspect bits past the total in the last bitmap block (nor need to: the reviewer's k<pw_tot bound covers the writer).
+- **Bank $FF** (`cargo test --release --lib bank_report -- --ignored --nocapture`): `used to 0xBFF8 (below $C100), 264 free at its end; free 7572 in 13 runs of 64+`; runs ≥1K: C5FF-run from BFF8 (1544, crosses the $C100 fence), CA0C-CFFF 1524, D993-DFFF 1645, E9A2-EFFF 1630. Agrees with implementer #2.
+- **Gate selection, for V7:** `printf 'rom/threadsnake/pdwrite.s\nrom/threadsnake/bridge.s\n' | scripts/gate.sh --select` → `fast` only. A new `pdbitmap.s` won't select the corpus suites either unless defs.s/verify.s/cache.s/compiler.s/vm.s is touched. The lead expects corpus at the final gate: unless the diff touches defs.s, run tsverify_corpus and tscache_corpus explicitly alongside it (as scsi #936/#942 did).
+
+## #5 (verifier) 2419cad (bitmap layer → pdbitmap.s): PASS
+Own export, TS_GATE=1, own target.
+- **Pure move:** `git show 2419cad -- pdwrite.s pdbitmap.s`, removed vs added lines `sort | uniq -u`: only the new file's header comment, `.a16/.i16`, and `.assert * <= $FFF000`.
+- **Suites:** threadsnake_os 7/7, threadsnake_scsi 6/6, ts_write_audit 11/11.
+- **Floppy byte identity** (my probe: fixed create / 70 KB write / append / 'w' / truncate / write to ENOSPC on 140K and 800K, RTC pinned; deterministic across runs on ec72e68): image hashes `140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`, identical to ec72e68; same REPL outputs. Floppy test files: `git diff --stat ec72e68 2419cad -- tests/{ts_write_audit,threadsnake_os,ts_blank_disk,ts_milestone}.rs` empty.
+- **Bank $FF:** main region now ends $BD98, 872 free below $C100 (was 264: +608, as #2 planned).
+
+## #6 (verifier) Reviewer #2.4 answered: the card does NOT bound a block to its partition
+At ec72e68, scratch example: HD1 4096 blocks + "HDTWO" 2048 blocks (`apm::from_volumes`), `pd_blk_l` on unit 3 in a pd_begin/pd_done session, then PD_BUF ($00:6C00) +4..:
+```
+unit 3 block 2:    A=$0000 carry=0 buf[4]=$F3 name="HD1"
+unit 3 block 4096: A=$0000 carry=0 buf[4]=$00
+unit 3 block 4098: A=$0000 carry=0 buf[4]=$F5 name="HDTWO"   <- the next partition's header
+unit 3 block 6143: A=$002D carry=1   (also 6144, 8000, 65535)
+```
+So a SmartPort block past the partition reaches the next partition on reads today, and a write would land there. The card refuses only near the end of the whole drive. #3's #2.4 ruling is load-bearing: the pin should aim a write (and a read) at **HD1 block size+2** with a second partition present, and assert $2D, HD2 byte-identical, and the card never called.
+
+## #7 (reviewer) 2419cad holds; where the partition size lives
+- **2419cad: it holds.** It is a pure move in the same bank, with DBR=$FF kept, the fences untouched, and floppy hashes identical (#5).
+- **#6 makes the size a device fact, so it belongs at sc_scan, not in pw_vol.** The #2.4 bound has to sit in pd_blk's and pd_wblk's hard-disk path, and pd_blk runs for every read: pd_entry, module imports, the catalog. It can't depend on pw_vol having run, and it can't afford a STATUS call per block. So **cache each hard-disk unit's size in the unit table when sc_scan builds it**. Then pw_vol compares the header total against that same cached number, and the device bound reads it too: one source for both. Getting it per pw_vol call leaves two sources, or a bound that exists only while the writer runs.
+- **The size never comes from the volume header.** The header is the input under check. A bound derived from it would let a crafted total of 65,535 on a 4,096-block partition widen its own fence. It must come from the card (STATUS or the partition map entry), so a pin should also check a header total ≠ the cached size gives $5A.
+- **A unit whose size is unknown (STATUS failed, or a size past 65,535)** refuses writes. Never fall back to "unbounded".
