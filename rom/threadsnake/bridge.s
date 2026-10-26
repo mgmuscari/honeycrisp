@@ -1561,10 +1561,10 @@ sc_scan:
         cmp 3,s
         bcs @none
         lda 1,s
-        jsr vt_read
+        jsr sc_unit             ; (its size, then its name)
         bra @nx
 @none:  lda 1,s
-        jsr vt_off
+        jsr sc_none             ; (no size: vt_off)
         lda #$0000
         M8
         sta f:vt_ent,x
@@ -1577,9 +1577,12 @@ sc_scan:
 @x:     rts
 
 ; Block A of hard-disk unit pd_unit into PD_BUF (the card's READ BLOCK):
-; A = 0, or the card's error (ProDOS's numbers: $27, $28, $2D).
+; A = 0, or the card's error (ProDOS's numbers: $27, $28, $2D). A block
+; past the partition: $2D, the card not called (sc_inpart, #2.4).
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 sc_rdblk:
+        jsr sc_inpart
+        bcs @x
         pha
         M8
         lda #$01
@@ -1604,7 +1607,7 @@ sc_rdblk:
         pla
         jsl BR_SPCALL
         and #$00FF
-        rts
+@x:     rts
 
         .assert * <= $FFFC58, "the SCSI helpers run into the monitor's HOME"
 

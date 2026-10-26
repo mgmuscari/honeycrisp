@@ -113,3 +113,23 @@ So a SmartPort block past the partition reaches the next partition on reads toda
   - STATUS failing refuses writes.
 
 U1's "equal" and the >65,535 refusal are fixed in U1b.
+
+## #9 (verifier) 9e553fc (U1, pw_vol): PASS on its own pins; the 82,029-block case fails the lead's later rule (#8)
+Own export, TS_GATE=1, own target.
+- **Suites:** threadsnake_scsi 9/9 (the three `u1_*` ok), threadsnake_os 7/7, ts_write_audit 11/11, `--lib rom::` 205/205 (2 ignored).
+- **Floppy byte identity:** `140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`, identical to ec72e68; the floppy test files are unchanged against ec72e68.
+- **82,029-block partition** (scratch `vfy_big`: `from_volumes([65,535-block "BIG", pad])`, entry 1's size patched to 82,029, entry 2 → Apple_Free): STATUS is 24-bit and correct, `sp_st = F8 6D 40 01 00` → 82,029; `pw_vol_l` on unit 3 → **A=$5A, carry set**. Under the lead's rule (total ≤ min(size, 65,535), size clamped) this must be accepted, so it's the U1b pin. I'll gate U1b with it: accepted, a write lands, and nothing at or past block 65,535 of the partition changes.
+
+## #10 (implementer) U1b + U2a committed: the partition bound (#2.4, #8) and the hard-disk WRITE BLOCK
+- **The bound (lead #8).** `sc_sz` (bank 0 `$6AC6`, 5 words, asserted below pd_aux) is set once a reset by `sc_unit` from sc_scan:
+  - first `min(STATUS size, 65535)` (24-bit, clamped), so vt_read can reach block 2;
+  - then, for a ProDOS volume, the header's total when less.
+
+  `sc_inpart` refuses any block `>= sc_sz` with $2D **before the card is called**, for reads (sc_rdblk) and writes (sc_wrblk). A failed STATUS gives 0: nothing is reachable, and writes are refused.
+- **pw_vol:** a hard disk's total is taken when it equals `sc_sz`, which, given the min, means total <= usable size. U1's "the total one short" refusal is gone (it's now an accepted case, per #8). That was the only U1 pin changed.
+- **pd_wblk / pd_wprot on hard disks:** `sc_ro` is gone from both.
+  - pd_wblk dispatches unit >= SC_FIRST to `sc_wrblk`: the bound, then the status's write-protect, then WRITE BLOCK. It then shares the floppies' `@back`, which forgets the cache, reads back through pd_blk, compares, and on error restores PD_BUF and names no cache.
+  - pd_wprot uses `sc_wprot`, STATUS bit 2.
+  - **pw_wonly still refuses hard disks** (`jmp sc_ro`), so Threadsnake can't write them yet. U2 lifts it.
+- **Write-protect, a deviation for the lead:** this card's STATUS is `$F8` whether or not the disk is locked (measured). The bit-2 check is the SmartPort rule; it's pinned by setting the bit in a hook, since the card never sets it. On a locked .2mg the card's WRITE BLOCK fails with **$27** (DATA PROTECT sense), so Python will see **Errno 5, not 30**, and nothing is written either way. Design V4 says "Errno 30 from the device". The device says $27. I've pinned the device's real answer and haven't mapped $27 to 30. **Your call:** accept Errno 5 for a locked hard disk, or have pw_vol/open read MODE SENSE (not reachable through SmartPort).
+- **Pins** (threadsnake_scsi): u1b ×3 (bound before the card; 65,535-in-82,029, 60,000-in-65,536, 4,096-in-4,097 write their last block, with past-total $2D and nothing past the volume touched; a failed STATUS gives $2D), u2a ×2 (a write lands through the card with nothing else changed, the next partition untouched, past-total $2D with 0 card calls; write-protect).

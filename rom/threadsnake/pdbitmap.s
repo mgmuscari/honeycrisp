@@ -156,7 +156,8 @@ pw_bitmap:
 ; pw_nb. Carry set, A = $5A when it can't be the volume's: its storage
 ; type not $F; a total other than the drive's (280 blocks on unit 0,
 ; 1,600 on 1 and 2) or, on a hard disk (SC_FIRST up), other than its
-; partition's (the card's STATUS, sc_size); or its bitmap's blocks,
+; bound (sc_sz: equal when the total is at most the partition's usable
+; size, lead #8); or its bitmap's blocks,
 ; pw_nb = ceil(total / 4096) from pw_bmap, starting before block 3 or
 ; running past the total (hd-writer U1); or pd_blk's error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
@@ -178,8 +179,10 @@ pw_vol:
         and #$00FF
         cmp #SC_FIRST
         bcc @fl
-        jsr sc_size             ; (a hard disk: its partition's)
-        bcs @bad
+        sbc #SC_FIRST           ; (a hard disk: its partition's, sc_sz)
+        asl a
+        tax
+        lda f:sc_sz,x
         bra @cmp
 @fl:    tax
         lda #280
@@ -212,12 +215,106 @@ pw_vol:
         sec
         rts
 
-; Hard-disk unit pd_unit's size in blocks (the card's STATUS, code 0:
-; its list in sp_st, the general status byte first). Carry clear, A =
-; the blocks; carry set: the call failed, or the unit is past 65,535
-; blocks (ProDOS's most).
+; ---- the hard disks' partitions (hd-writer, reviewer #2.4) -----------
+; The card doesn't bound a block to its partition (verifier #6): a block
+; past one is the next one's. So each unit's size is read once a reset
+; (sc_scan: sc_unit, sc_none) and every block is checked against it
+; before the card is called (sc_inpart).
+
+; Unit A (a hard disk the card has): its bound into sc_sz (lead #8):
+; the partition's usable size, min(size, 65,535) (sc_size); its name
+; read (vt_read, inside that); then, for a ProDOS volume, its header's
+; total when less, so every block at or past the volume's total is $2D
+; and pw_vol takes a total equal to the bound (one at most the usable
+; size). A failed STATUS: 0, nothing reached.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+sc_unit:
+        pha                     ; (1,s: the unit)
+        jsr pd_setunit
+        jsr sc_size
+        bcc @k
+        lda #$0000
+@k:     pha                     ; (1,s: its size; 3,s: the unit)
+        lda 3,s
+        jsr sc_szat
+        pla
+        sta f:sc_sz,x
+        lda 1,s
+        jsr vt_read
+        lda #2                  ; (block 2 as vt_read read it: no read)
+        jsr pd_blk
+        bcs @x
+        lda f:PD_BUF_L+4
+        and #$00F0
+        cmp #$00F0
+        bne @x
+        lda 1,s
+        jsr sc_szat
+        lda f:PD_BUF_L+4+$25    ; the volume's total, if less
+        cmp f:sc_sz,x
+        bcs @x
+        sta f:sc_sz,x
+@x:     pla
+        rts
+
+; Unit A (one the card hasn't): size 0; then vt_off's X.
+; Entry A16 I16; exit A16 I16. A, X clobbered.
+sc_none:
+        pha
+        jsr sc_szat
+        lda #$0000
+        sta f:sc_sz,x
+        pla
+        jmp vt_off
+
+; X = hard-disk unit A's offset in sc_sz.
+; Entry A16 I16; exit A16 I16.
+sc_szat:
+        sec
+        sbc #SC_FIRST
+        asl a
+        tax
+        rts
+
+; Block A inside hard-disk unit pd_unit's partition: carry clear, A
+; kept; carry set, A = $2D (past it).
+; Entry A16 I16; exit A16 I16. X clobbered.
+sc_inpart:
+        pha
+        lda f:pd_unit
+        and #$00FF
+        jsr sc_szat
+        pla
+        cmp f:sc_sz,x
+        bcs @out
+        rts
+@out:   lda #$002D
+        rts
+
+; Hard-disk unit pd_unit's size in blocks (sc_stat). Carry clear, A =
+; the blocks ($FFFF for more: ProDOS reaches no further); carry set: the
+; call failed.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 sc_size:
+        jsr sc_stat
+        bne @no
+        lda f:sp_st+3
+        and #$00FF
+        bne @big
+        lda f:sp_st+1
+        clc
+        rts
+@big:   lda #$FFFF
+        clc
+        rts
+@no:    sec
+        rts
+
+; Hard-disk unit pd_unit's STATUS (code 0: its list in sp_st, the general
+; status byte first, then its blocks, 3 bytes). A = 0 (Z set), or the
+; card's error.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sc_stat:
         M8
         lda #$00
         sta f:sp_cmd
@@ -234,15 +331,64 @@ sc_size:
         sta f:sp_pl+3
         M16
         jsl BR_SPCALL
-        and #$00FF
-        bne @no
-        lda f:sp_st+3
-        and #$00FF
-        bne @no
-        lda f:sp_st+1
-        clc
+@res:   and #$00FF
         rts
-@no:    sec
+
+; pd_wprot's: carry clear when pd_unit isn't a hard disk; else carry set,
+; A = 0, $2B (its status says write-protected: bit 2) or the card's
+; error. Nothing is written.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sc_wprot:
+        lda f:pd_unit
+        and #$00FF
+        cmp #SC_FIRST
+        bcc @x
+        jsr sc_stat
+        bne @r
+@st:    lda f:sp_st
+        and #$0004
+        beq @r
+        lda #$002B
+@r:     sec
+@x:     rts
+
+; pd_wblk's, for a hard disk: PD_BUF to block A of unit pd_unit, by the
+; card's WRITE BLOCK. Past the partition: $2D, the card not called
+; (sc_inpart, #2.4); write-protected (its status, sc_wprot): $2B, before
+; any write. A = 0, or the error (pd_wblk reads the block back after).
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+sc_wrblk:
+        jsr sc_inpart
+        bcs @x
+        pha
+        jsr sc_wprot
+        cmp #$0000
+        beq @w
+        plx
+@x:     rts
+@w:     M8
+        lda #$02                ; WRITE BLOCK
+        sta f:sp_cmd
+        lda #$03
+        sta f:sp_pl
+        lda f:pd_unit
+        sec
+        sbc #SC_FIRST-1
+        sta f:sp_pl+1
+        lda #<PD_BUF
+        sta f:sp_pl+2
+        lda #>PD_BUF
+        sta f:sp_pl+3
+        lda 1,s
+        sta f:sp_pl+4
+        lda 2,s
+        sta f:sp_pl+5
+        lda #$00
+        sta f:sp_pl+6
+        M16
+        pla
+        jsl BR_SPCALL
+        and #$00FF
         rts
 
 ; The bitmap in PD_BUF can be this volume's: every block to the bitmap's
