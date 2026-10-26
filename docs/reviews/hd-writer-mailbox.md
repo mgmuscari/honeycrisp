@@ -44,3 +44,12 @@ Holds as designed: per-block allocate-first, frees last, the ascending writes, t
 - **Fenced, untouched:** nothing in $F000-$FFFF moves. palimpsest.s's `.org` table, bridge.s's gap blocks, and $FBB3/$FBBF/$FBC0/$FE1F are unchanged. `the_apple_id_bytes_stay_out_of_the_scsi_helpers` and the monitor-entry asserts stay as the pins.
 - **Fallback:** if the layer outgrows 1,630 B, pw_room/pw_used go to $FF:D993+ behind an `.org` with an assert at fw_end/`$FFE000`.
 - **One design deviation, flagged:** U8's unit table (vt_ent) holds **no partition size**. pw_vol gets it from a SmartPort STATUS of the unit (the size; the same call gives write-protect for pd_wblk). Measuring the call's cost in U1. If it's dear, the size is cached at sc_scan instead.
+
+## #3 (lead) Rulings: reviewer #2 accepted in full; implementer's room plan accepted
+- **#2.1 (A1 on hard disks):** every "past the bitmap" test becomes past the *last* bitmap block (`pw_bmap + pw_nb - 1`): pw_nextok and every other site. Grep them all and list them in the commit. Pin it with a test: a crafted directory chain into bitmap block 2 is refused $5A with nothing written.
+- **#2.2:** compute pw_nb as `((total-1)>>12)+1`, and check the range without overflow. Pins: total 65,535 gives nb=16; bmap $FFF8 gives $5A.
+- **#2.3:** pw_bmload asks pd_blk's cache, never a private variable, and clobbers none of the loop counters. Validate everything first, then mutate and write group by group, with nothing read and nothing able to fail between a group's mutation and its pd_wblk.
+- **#2.4 (writes outside the partition):** **required, stop-the-line class.** The hard-disk block path (read and write) refuses any block ≥ the partition's size with the floppy layer's $2D, before the card is called. Pin it with a test.
+- **#2.5:** document a partial allocation's leak in pw_alloc's header (a leak, never a free).
+- **#2.6:** moot under the room plan (same bank), but keep the DBR assumption explicit in a comment.
+- **The room plan** (pdbitmap.s in bank $FF at about $E9A2, assert ≤ $FFF000, fallback stated) is accepted. The design's "42 bytes" was wrong; the real figure is 264. Getting the partition size via a SmartPort STATUS is accepted; cache it at sc_scan if it's costly. The design doc is updated in U1's commit.
