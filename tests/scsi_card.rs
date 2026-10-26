@@ -796,3 +796,18 @@ fn a_disk_cant_be_swapped_while_the_machine_runs() {
     assert_eq!(now.len(), a.len(), "A, still");
     assert!(honeycrisp::prodos::Volume::new(&now[4 * 512..]).entries(2).iter().any(|e| e.name == "SWAPPED"), "saved to A");
 }
+
+// ---- The agent sees the hard disk (Maddy, 2026-10-26) ----
+
+/// Pythia's disk catalog (System::disk_catalog, sent to the agent each turn)
+/// lists every ProDOS partition of every attached hard disk, by SCSI ID,
+/// beside the floppies: the agent shouldn't have to stumble on /HD1.
+#[test]
+fn the_agents_catalog_lists_the_hard_disks_partitions() {
+    let hd = honeycrisp::scsi::apm::blank(82_020, &["HD1", "HD2"], [0; 4]).unwrap();
+    let Some(mut m) = machine("roms/rom01.bin", vec![hd]) else { return };
+    let cat = m.sys.disk_catalog();
+    assert!(cat.contains("hard disk ID 0: /HD1: (empty)"), "{cat}");
+    assert!(cat.contains("hard disk ID 0: /HD2: (empty)"), "{cat}");
+    assert!(!cat.contains("no disk in any drive"), "{cat}");
+}
