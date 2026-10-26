@@ -36,3 +36,11 @@ One root: **every "past the bitmap" test in pdwrite.s means `> pw_bmap`, and the
 6. **Bank move (U2 plan).** pw_mask reads `pw_bits & $FFFF,y` assuming DBR=$FF. If the layer moves banks, use long addressing or set DBR, and route every call both ways (pd_blk/pd_wblk back into $FF) through LONG veneers.
 
 Holds as designed: per-block allocate-first, frees last, the ascending writes, the k<pw_tot bound (bits past the total are never read or set), and floppy identity with nb=1.
+
+## #2 (implementer) Bank $FF room plan (before U2)
+- **Measured** (`cargo test --lib bank_report -- --ignored`, tip ec72e68): $FF's Threadsnake region ends at $BFF8, **264 bytes free below $C100**. The design's "42" is the margin left by the planted-alias variant in `no_direct_page_name_is_used_before_its_definition` (iigs.s grown ~222 B), which must still assemble. Same bank, outside that region: **$FF:E9A2-$EFFF, 1,630 free** (after serial.s, below the bridge's $F000), and $FF:D993-$DFFF, 1,645 free.
+- **Today's bitmap layer:** pw_bits..pw_mask 478 B, pw_room 104, pw_used 26 (pw_giveback 231 stays, calling the layer). ~608 B moves out.
+- **Plan:** a new file `rom/threadsnake/pdbitmap.s`, listed in rom.rs after serial.s, so it continues at ~$FF:E9A2 and ends with `.assert * <= $FFF000`. It holds pw_bits, pw_vol, pw_bitmap, pw_sane, pw_mask, pw_alloc, pw_free, pw_room, pw_used and the new pw_bmload/pw_bmflush. **Same bank $FF, so no veneers:** plain jsr both ways, DBR = $FF as now, and the operand/bank/long lints apply to it as to any native file. The main region gains ~600 B (and the planted variant's margin with it).
+- **Fenced, untouched:** nothing in $F000-$FFFF moves. palimpsest.s's `.org` table, bridge.s's gap blocks, and $FBB3/$FBBF/$FBC0/$FE1F are unchanged. `the_apple_id_bytes_stay_out_of_the_scsi_helpers` and the monitor-entry asserts stay as the pins.
+- **Fallback:** if the layer outgrows 1,630 B, pw_room/pw_used go to $FF:D993+ behind an `.org` with an assert at fw_end/`$FFE000`.
+- **One design deviation, flagged:** U8's unit table (vt_ent) holds **no partition size**. pw_vol gets it from a SmartPort STATUS of the unit (the size; the same call gives write-protect for pd_wblk). Measuring the call's cost in U1. If it's dear, the size is cached at sc_scan instead.
