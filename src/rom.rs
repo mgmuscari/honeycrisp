@@ -75,6 +75,8 @@ rom_files!(
     "threadsnake/track_emu.s",
     // the modem port's natives, below the bridge too
     "threadsnake/serial.s",
+    // the writer's bitmap layer, below the bridge too (hd-writer)
+    "threadsnake/pdbitmap.s",
 );
 
 /// `SOURCE` line number (1-based) -> "file:line".
@@ -6375,6 +6377,43 @@ pea0:   php
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// hd-writer U2b (reviewer #21): pd_wblk's body writes past the bitmap
+    /// fence; every caller but the bitmap layer's flush goes through the
+    /// fenced entry, pd_wblkf. Over `files`: the calls (jsr/jmp/jsl) of
+    /// pd_wblk outside pdbitmap.s's pw_bmflush.
+    fn unfenced_writes(files: &[(&str, &str)]) -> Vec<String> {
+        let mut bad = Vec::new();
+        for (name, text) in files {
+            let mut label = String::new();
+            for (n, raw) in text.lines().enumerate() {
+                let code = raw.split(';').next().unwrap();
+                if let Some((l, _)) = code.split_once(':') {
+                    if !l.is_empty() && !l.starts_with(char::is_whitespace) && !l.contains(' ') && !l.starts_with('@') {
+                        label = l.to_string();
+                    }
+                }
+                let toks: Vec<&str> = code.split_whitespace().collect();
+                let call = toks.windows(2).any(|w| ["jsr", "jmp", "jsl", "jml"].contains(&w[0].to_ascii_lowercase().as_str()) && w[1] == "pd_wblk");
+                if call && !(*name == "threadsnake/pdbitmap.s" && label == "pw_bmflush") {
+                    bad.push(format!("{name}:{}: {} (in {label})", n + 1, raw.trim()));
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn only_the_bitmap_layer_calls_pd_wblk_past_the_fence() {
+        let bad = unfenced_writes(FILES);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        let planted: Vec<(&str, String)> = FILES.iter().map(|(n, t)| {
+            let t = if *n == "threadsnake/pdwrite.s" { t.replacen("jsr pd_wblkf", "jsr pd_wblk", 1) } else { t.to_string() };
+            (*n, t)
+        }).collect();
+        let refs: Vec<(&str, &str)> = planted.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        assert_eq!(unfenced_writes(&refs).len(), 1, "a planted direct call is caught");
     }
 
     #[test]

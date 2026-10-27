@@ -133,6 +133,32 @@ impl ScsiCard {
         t.downcast_mut::<Target<Disk>>().map(|t| &mut t.dev)
     }
 
+    /// For Pythia's disk catalog (System::disk_catalog): each attached
+    /// disk's ProDOS partitions as `hard disk ID n: <catalog>` lines, and
+    /// their library cards, read in place (no image is copied). A disk
+    /// with no partition map is read as one volume.
+    pub fn catalog(&mut self) -> (Vec<String>, Vec<(String, String)>) {
+        let (mut lines, mut cards) = (Vec::new(), Vec::new());
+        for id in self.ids() {
+            let Some(d) = self.disk_mut(id) else { continue };
+            let img = d.image();
+            let parts = crate::scsi::apm::partitions(img);
+            let vols: Vec<&[u8]> = if parts.is_empty() {
+                vec![img]
+            } else {
+                parts.iter().filter(|p| crate::scsi::apm::rom_takes_as_prodos(&p.kind)).filter_map(|p| {
+                    img.get(p.start as usize * 512..(p.start as usize + p.size as usize) * 512)
+                }).collect()
+            };
+            for v in vols {
+                let Some(what) = crate::prodos::catalog(v) else { continue };
+                lines.push(format!("hard disk ID {id}: {what}"));
+                cards.extend(crate::prodos::cards(v));
+            }
+        }
+        (lines, cards)
+    }
+
     /// Whether the guest has changed the disk at `id` since the last save.
     pub fn dirty(&mut self, id: u8) -> bool {
         self.disk_mut(id).is_some_and(|d| d.dirty())

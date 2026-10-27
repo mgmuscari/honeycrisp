@@ -14,8 +14,8 @@ pub const PALIMPSEST_CAP: usize = 9100;
 /// The machine the Keyboard profile drives.
 pub const IIGS: &str = "\n\nThe machine: an Apple IIgs (1986), a 65C816 at 2.8 MHz with an ADB keyboard and mouse. \
 Text screens are 40 or 80 columns; graphics are lo-res, hi-res, double hi-res and super hi-res (320 or 640 \
-pixels across: the GS/OS desktop). The Open-Apple key is Command. Software loads from 5.25\" and 3.5\" disks: \
-while a drive runs, a load or save is under way.";
+pixels across: the GS/OS desktop). The Open-Apple key is Command. Software loads from 5.25\" and 3.5\" disks, and from a SCSI hard disk \
+when one is attached (its partitions are volumes such as /HD1): while a drive runs, a load or save is under way.";
 
 /// The machine the Applesoft profile drives.
 pub const APPLESOFT: &str = "\n\nThe machine: an Apple IIgs in ROM 01's Applesoft BASIC. Lines typed with a number \
@@ -108,5 +108,13 @@ mod tests {
         // Stale since T7b: "no ProDOS, no disk writes".
         assert!(!PALIMPSEST.contains("no disk writes"), "{PALIMPSEST}");
         assert!(PALIMPSEST.contains("no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save)"), "{PALIMPSEST}");
+    }
+
+    #[test]
+    fn the_reference_says_a_hard_disk_is_the_root_without_a_floppy() {
+        // hd-writer U4: with no floppy the first hard-disk volume is '/',
+        // and it's written like a floppy (no read-only caveat).
+        assert!(PALIMPSEST.contains("else the hard disk's (/HD1); no disk: OSError [Errno 19]."), "{PALIMPSEST}");
+        assert!(!PALIMPSEST.to_lowercase().contains("read-only"), "{PALIMPSEST}");
     }
 }

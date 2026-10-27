@@ -25,6 +25,8 @@ pw_bmap  = pw_base + 4      ; and its bitmap's block
 pw_k     = pw_base + 6      ; a block being looked at
 pw_got   = pw_base + 8      ; pw_alloc: blocks found so far
 pw_i     = pw_base + 10     ; a loop's index
+pw_nb    = pw_base + 12     ; pw_vol: the bitmap's blocks (1-16, hd-writer)
+pw_j     = pw_base + 14     ; pw_apply: the bitmap block it's on (0 up)
 pw_new   = pw_base + $10    ; the blocks (PW_FREEMAX words)
 ; U7d: pw_openpy's (by Python name), in the stashed range too:
 pw_pmode = pw_base + $40    ; 1 'w', 2 'a'
@@ -66,6 +68,12 @@ pw_need  = pw_base + $9E    ; U12: the blocks the next 'w' open needs free
 pd_wchk  = pw_base + $A0    ; #104: a writer's session (1): prodos.s pd_entry
                             ; checks the chain's prev links; plain reads
                             ; (0, pd_begin) keep T7a's tolerance
+; hd-writer: the bitmap layer's (pdbitmap.s), one operation's own
+pw_bmb   = pw_base + $A2    ; the bitmap block last loaded ($FFFF: none),
+pw_bmd   = pw_base + $A4    ; its bits changed and not yet written (1)
+pw_bmn   = pw_base + $A6    ; pw_bmload: the one wanted
+pw_bk    = pw_base + $A8    ; pw_bit: the block
+pw_op    = pw_base + $AA    ; pw_apply: bit 0 set (free), bit 1 pw_tk's list
 pw_pyl   = $033500          ; and its Python name: the length,
 pw_pyn   = $033502          ; and up to 255 characters (in the gap after
                             ; TS_STATE_END, outside pw_crpy's stash)
@@ -132,7 +140,7 @@ pw_tk    = $033682          ; they stay leaked), and which (PW_TKMAX words,
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_bmb && pw_op + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -146,229 +154,6 @@ pw_mst   = $033E00          ; a tree's master block (512)
         LONG pw_reset_l, pw_reset
         LONG pw_dropped_l, pw_dropped
         LONG pw_stamp_l, pw_stamp
-
-pw_bits: .byte $80, $40, $20, $10, $08, $04, $02, $01
-
-; pw_alloc: A blocks (1 to PW_NMAX) of unit pd_unit's volume, marked
-; used in its bitmap and the bitmap written (pd_wblk: read back), their
-; numbers in pw_new: the first free ones after the bitmap, as ProDOS
-; takes them. Carry clear, A = 0. Carry set, A = $53 (a count past
-; 1 to PW_NMAX), $48 (fewer free: nothing written), $5A (a header or
-; bitmap that can't be: pw_vol, pw_sane; nothing written), or pd_blk's
-; and pd_wblk's errors.
-; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pw_alloc:
-        cmp #PW_NMAX+1
-        bcs @parm
-        cmp #$0000
-        beq @parm
-        sta f:pw_n
-        jsr pw_bitmap           ; the header, then the bitmap, in PD_BUF
-        bcc @go
-        rts
-@go:    lda #$0000
-        sta f:pw_got
-        lda f:pw_bmap
-        inc a
-        sta f:pw_k
-@scan:  lda f:pw_k
-        cmp f:pw_tot
-        bcs @full
-        jsr pw_mask             ; X: its byte; A: its bit (set: free)
-        M8
-        and f:PD_BUF_L,x
-        M16
-        and #$00FF
-        beq @next
-        lda f:pw_got            ; free: one
-        asl a
-        tax
-        lda f:pw_k
-        sta f:pw_new,x
-        lda f:pw_got
-        inc a
-        sta f:pw_got
-        cmp f:pw_n
-        beq @mark
-@next:  lda f:pw_k
-        inc a
-        sta f:pw_k
-        bra @scan
-@full:  lda #$0048              ; (PD_BUF as read: nothing written)
-        sec
-        rts
-@parm:  lda #$0053
-        sec
-        rts
-@mark:  lda #$0000              ; each one used (its bit clear)
-        sta f:pw_i
-@m:     lda f:pw_i
-        asl a
-        tax
-        lda f:pw_new,x
-        jsr pw_mask
-        M8
-        eor #$FF
-        and f:PD_BUF_L,x
-        sta f:PD_BUF_L,x
-        M16
-        lda f:pw_i
-        inc a
-        sta f:pw_i
-        cmp f:pw_n
-        bne @m
-        lda f:pw_bmap           ; and the bitmap written
-        jmp pd_wblk
-
-; pw_free: the A blocks in pw_new (1 to PW_NMAX) marked free in unit
-; pd_unit's bitmap, and the bitmap written. Each must be past the bitmap
-; and inside the volume, all checked before any is touched: $5A,
-; nothing written. A block free already stays free. Carry and A as
-; pw_alloc's.
-; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pw_free:
-        cmp #PW_FREEMAX+1
-        bcs @parm
-        cmp #$0000
-        beq @parm
-        sta f:pw_n
-        jsr pw_bitmap
-        bcc @chk
-        rts
-@chk:   lda #$0000
-        sta f:pw_i
-@c:     lda f:pw_i
-        asl a
-        tax
-        lda f:pw_new,x
-        cmp f:pw_tot            ; inside the volume,
-        bcs @bad
-        cmp f:pw_bmap           ; and past the bitmap
-        beq @bad
-        bcc @bad
-        lda f:pw_i
-        inc a
-        sta f:pw_i
-        cmp f:pw_n
-        bne @c
-        lda #$0000              ; then each one's bit set
-        sta f:pw_i
-@f:     lda f:pw_i
-        asl a
-        tax
-        lda f:pw_new,x
-        jsr pw_mask
-        M8
-        ora f:PD_BUF_L,x
-        sta f:PD_BUF_L,x
-        M16
-        lda f:pw_i
-        inc a
-        sta f:pw_i
-        cmp f:pw_n
-        bne @f
-        lda f:pw_bmap
-        jmp pd_wblk
-@bad:   lda #$005A              ; (PD_BUF as read: nothing written)
-        sec
-        rts
-@parm:  lda #$0053
-        sec
-        rts
-
-; The volume's bitmap in PD_BUF, after pw_vol's header, checked by
-; pw_sane. Carry clear; carry set, A = the error.
-; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pw_bitmap:
-        jsr pw_vol
-        bcc @rd
-        rts
-@rd:    lda f:pw_bmap
-        jsr pd_blk
-        bcc @ok
-        lda f:pd_ferr
-        rts
-@ok:    jmp pw_sane
-
-; The volume header (block 2 of unit pd_unit) into pw_tot and pw_bmap.
-; Carry set, A = $5A when it can't be the volume's: its storage type not
-; $F, a total other than the drive's (280 blocks on unit 0, 1,600 on 1
-; and 2: one bitmap block either way), or a bitmap block before 3 or
-; past the total; or pd_blk's error.
-; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pw_vol:
-        lda #2
-        jsr pd_blk
-        bcc @rd
-        lda f:pd_ferr
-        rts
-@rd:    lda f:PD_BUF_L+4        ; storage type $F: a volume directory header
-        and #$00F0
-        cmp #$00F0
-        bne @bad
-        lda f:PD_BUF_L+4+$25    ; the total: the drive's
-        sta f:pw_tot
-        ldx #280
-        lda f:pd_unit
-        and #$00FF
-        beq @u0
-        ldx #SN_BLOCKS
-@u0:    txa
-        cmp f:pw_tot
-        bne @bad
-        lda f:PD_BUF_L+4+$23    ; the bitmap: from block 3, inside it
-        sta f:pw_bmap
-        cmp #3
-        bcc @bad
-        cmp f:pw_tot
-        bcs @bad
-        clc
-        rts
-@bad:   lda #$005A
-        sec
-        rts
-
-; The bitmap in PD_BUF can be this volume's: every block to the bitmap's
-; own (the boot blocks, the volume directory, the bitmap) marked used.
-; Carry clear; carry set, A = $5A.
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-pw_sane:
-        lda #$0000
-        sta f:pw_k
-@l:     lda f:pw_k
-        jsr pw_mask
-        M8
-        and f:PD_BUF_L,x
-        M16
-        and #$00FF
-        bne @bad
-        lda f:pw_k
-        cmp f:pw_bmap
-        beq @ok
-        inc a
-        sta f:pw_k
-        bra @l
-@ok:    clc
-        rts
-@bad:   lda #$005A
-        sec
-        rts
-
-; Block A's bit in a one-block bitmap: X = its byte (A / 8), A = its
-; mask (bit 7 the first block of the byte).
-; Entry A16 I16; exit A16 I16. Y clobbered.
-pw_mask:
-        pha
-        lsr a
-        lsr a
-        lsr a
-        tax
-        pla
-        and #$0007
-        tay
-        lda pw_bits & $FFFF,y   ; (DBR = $FF)
-        and #$00FF
-        rts
 
 
 ; ---- the write handle (U7b, U7c) -------------------------------------------
@@ -467,52 +252,6 @@ pw_create:
         clc
         rts
 
-; pw_need blocks free on the handle's volume (a 'w' open's first
-; allocation, U12, audit A5: save() counts first), pw_need consumed. 0:
-; not counted. Carry clear; carry set, A = $48 (nothing written), or
-; pw_bitmap's error.
-; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pw_room:
-        lda f:pw_need
-        bne @count
-        clc
-        rts
-@count: sta f:pw_n              ; (pw_bitmap keeps pw_n)
-        lda #$0000
-        sta f:pw_need
-        jsr pw_bitmap
-        bcc @go
-        rts
-@go:    lda #$0000
-        sta f:pw_got
-        lda f:pw_bmap
-        inc a
-        sta f:pw_k
-@l:     lda f:pw_k
-        cmp f:pw_tot
-        bcs @end
-        jsr pw_mask
-        M8
-        and f:PD_BUF_L,x
-        M16
-        and #$00FF
-        beq @n
-        lda f:pw_got
-        inc a
-        sta f:pw_got
-@n:     lda f:pw_k
-        inc a
-        sta f:pw_k
-        bra @l
-@end:   lda f:pw_got
-        cmp f:pw_n
-        bcs @ok
-        lda #$0048
-        sec
-        rts
-@ok:    clc
-        rts
-
 ; The created file's entry (U8c, #55: at its first commit, so the file
 ; appears whole or not at all): a slot in its folder (which grows here
 ; if it must), the folder's file_count up, then the entry in PD_BUF at
@@ -552,7 +291,7 @@ pw_mkfile:
         cmp f:pd_dkey
         beq @one
         lda f:pd_dkey           ; (the header's block first)
-        jsr pd_wblk
+        jsr pd_wblkf
         bcc @k6
         rts
 @k6:    lda f:pw_heb
@@ -1060,7 +799,8 @@ pw_dirhd:
 ; block it came from (the key block's 0), each next one inside the
 ; volume and of the directory's kind (pw_nextok). Carry set, A = $49 when
 ; there is none, $27 for a chain past PD_DIRMAX or one that breaks a
-; rule (nothing written), pw_vol's $5A, or pd_blk's error.
+; rule (nothing written), pw_vol's $5A (and pw_nobm's: a folder keyed at
+; a boot or bitmap block, U2b), or pd_blk's error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_slot:
         jsr pw_wonly            ; (#107: outside a writer's session, $27)
@@ -1069,8 +809,11 @@ pw_slot:
 @w:     jsr pw_vol              ; (the total and the bitmap, for the rules)
         bcc @v
         rts
-@v:     lda f:pd_dkey
-        sta f:pw_heb
+@v:     lda f:pd_dkey           ; (U2b: a folder keyed at a boot or bitmap
+        jsr pw_nobm             ; block: refused before anything is taken)
+        bcc @v2
+        rts
+@v2:    sta f:pw_heb
         lda #PD_DIRMAX
         sta f:pw_t
         lda #$0000              ; (the block it came from: none)
@@ -1126,13 +869,13 @@ pw_slot:
 ; A writer's session (pd_wchk, which its natives set after pd_begin):
 ; pd_entry's chain rule is on. Else carry set, A = $27: a writer entry
 ; that forgot the flag fails closed, never walks a chain tolerantly
-; (reviewer #107). A hard disk's volume: A = $2B (bridge.s sc_ro).
+; (reviewer #107). Hard disks are written as floppies (hd-writer).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 pw_wonly:
         lda f:pd_wchk
         beq @no
-        jmp sc_ro               ; a hard disk's volume: $2B, Errno 30, before
-                                ; anything is read (scsi U8, lead #49)
+        clc
+        rts
 @no:    lda #$0027
         sec
         rts
@@ -1150,10 +893,9 @@ pw_nextok:
         lda f:pd_dkey
         cmp #2
         beq @vol
-        lda f:pw_s1             ; a folder's: past the bitmap
-        cmp f:pw_bmap
-        beq @bad
-        bcc @bad
+        lda f:pw_s1             ; a folder's: past the bitmap's last
+        jsr pw_inside           ; block (hd-writer, reviewer #2.1)
+        bcs @bad
         bra @ok
 @vol:   lda f:pw_s1             ; the volume's: 3 up to the bitmap
         cmp #3
@@ -1462,15 +1204,13 @@ pw_giveback:
         asl a
         tax
         lda f:pw_tk,x
-        cmp f:pw_tot
+        jsr pw_inside           ; (past the bitmap's last block)
         bcs @x
-        cmp f:pw_bmap
-        beq @x
-        bcc @x
-        jsr pw_mask             ; and marked used now (#107.1: these are
-        M8                      ; this handle's, as pw_ident's own rule;
-        and f:PD_BUF_L,x        ; one free already: another disk, free
-        M16                     ; none)
+        jsr pw_bit              ; and marked used now (#107.1: these are
+        bcs @x                  ; this handle's, as pw_ident's own rule;
+        M8                      ; one free already: another disk, free
+        and f:PD_BUF_L,x        ; none)
+        M16
         and #$00FF
         bne @x
         lda f:pw_i
@@ -1478,26 +1218,11 @@ pw_giveback:
         sta f:pw_i
         cmp f:pw_tkn
         bne @c
-        lda #$0000
-        sta f:pw_i
-@f:     lda f:pw_i
-        asl a
-        tax
-        lda f:pw_tk,x
-        jsr pw_mask
-        M8
-        ora f:PD_BUF_L,x
-        sta f:PD_BUF_L,x
-        M16
-        lda f:pw_i
-        inc a
-        sta f:pw_i
-        cmp f:pw_tkn
-        bne @f
-        lda #$0000
+        sta f:pw_n              ; then each one's bit set, bitmap block
+        lda #$0000              ; by bitmap block (pw_apply)
         sta f:pw_tkn
-        lda f:pw_bmap
-        jmp pd_wblk
+        lda #$0003              ; (set; pw_tk's)
+        jmp pw_apply
 @x:     rts
 
 ;  At >>> (repl.s ts_repl, U8, #26): the writer a hard stop left (KILL,
@@ -1769,8 +1494,8 @@ pw_ident0:                      ; (pw_ident: track.s, the drive's own reads)
         rts
 @bm:    lda f:pw_last
         beq @pool
-        jsr pw_used
-        bcs @sw
+        jsr pw_used             ; ($2E free, or a read's error)
+        bcs @r
 @pool:  lda f:pw_pi
         sta f:pw_i
 @pl:    lda f:pw_i
@@ -1780,36 +1505,19 @@ pw_ident0:                      ; (pw_ident: track.s, the drive's own reads)
         tax
         lda f:pw_pool,x
         jsr pw_used
-        bcs @sw
+        bcs @r
         lda f:pw_i
         inc a
         sta f:pw_i
         bra @pl
 @ok:    clc
-        rts
+@r:     rts
 @sw8:   M16
 @sw:    lda #$002E
         sec
         rts
 @io:    lda f:pd_ferr
         sec
-        rts
-
-; Block A marked used in the bitmap in PD_BUF? Carry clear; carry set
-; when free (or past the volume).
-; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
-pw_used:
-        cmp f:pw_tot
-        bcs @no
-        jsr pw_mask
-        M8
-        and f:PD_BUF_L,x
-        M16
-        and #$00FF
-        bne @no
-        clc
-        rts
-@no:    sec
         rts
 
 ; pw_vid := the volume header's name (16 bytes: storage type and length,
@@ -2133,7 +1841,7 @@ pw_commit:
         lda f:pw_stmp+2
         sta f:PD_BUF_L+$23,x
         lda f:pw_heb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         jsr pw_svent            ; (the entry as now on the disk)
         lda #$0000              ; (what was taken is the file's now)
@@ -2252,7 +1960,7 @@ pw_putdat:
         dex
         bpl @c
         lda f:pw_hblk
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda #$0000
         sta f:pw_dd
@@ -2297,7 +2005,7 @@ pw_putix:
         dex
         bpl @c
         lda f:pw_ixb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda #$0000
         sta f:pw_ixd
@@ -2333,7 +2041,7 @@ pw_putmst:
         dex
         bpl @c
         lda f:pw_hkey
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda #$0000
         sta f:pw_mstd
@@ -3233,7 +2941,7 @@ pw_grow:
         lda f:pw_heb
         sta f:PD_BUF_L
         lda f:pw_new
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda f:pw_heb            ; linked
         jsr pd_blk
@@ -3241,7 +2949,7 @@ pw_grow:
         lda f:pw_new
         sta f:PD_BUF_L+2
         lda f:pw_heb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda f:pw_pb             ; the parent's eof and blocks used
         jsr pd_blk
@@ -3261,7 +2969,7 @@ pw_grow:
         inc a
         sta f:PD_BUF_L+$13,x
         lda f:pw_pb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda f:pw_new
         sta f:pw_heb

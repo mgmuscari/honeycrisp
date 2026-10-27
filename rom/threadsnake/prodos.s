@@ -79,6 +79,11 @@ VT_SEEN  = 5                ; reset (a length, 15 characters; 0: free), so
 vt_sovf  = vt_seen + 16*VT_SEEN ; then this set: some went unrecorded
 vt_t1    = vt_sovf + 2      ; vt_saw's scratch
 vt_t2    = vt_sovf + 4
+sc_sz    = vt_t2 + 2        ; hd-writer (reviewer #2.4): each hard-disk unit's
+                            ; partition size in blocks (SC_UNITS words; 0:
+                            ; none), from the card's STATUS once a reset
+                            ; (sc_unit): its blocks' bound
+        .assert (sc_sz & $FFFF) + 2*SC_UNITS <= (pd_aux & $FFFF), "the partition sizes in bank 0"
 VT_BAD   = $FE              ; an entry's length: a disk that can't be read
                             ; (online, so a root, but no name to match)
 pd_index = $030400          ; a sapling's index block (512)
@@ -97,7 +102,7 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
         LONG pd_done_l, pd_done
         LONG pd_begin_l, pd_begin
         LONG pd_blk_l, pd_blk
-        LONG pd_wblk_l, pd_wblk
+        LONG pd_wblk_l, pd_wblkf
         LONG pd_wprot_l, pd_wprot
         LONG vt_need_l, vt_need
         LONG vt_reset_l, vt_reset
@@ -739,11 +744,18 @@ pd_blk:
 ; the disk, $28 no disk, $27 I/O (its sector not found, the write cut
 ; short, or the read-back not what was written).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pd_wblk:
-        jsr sc_ro               ; a hard disk: read-only (scsi U8, #49)
-        bcc @w
+; pd_wblkf, the entry every writer calls (hd-writer U2b, reviewer #21):
+; in a writer's session, a boot or bitmap block is $5A, nothing written
+; (pw_fence). Only the bitmap layer (pw_bmflush) calls pd_wblk itself,
+; past the fence, so no flag exists for a stop to leave set; a lint pins
+; that (rom.rs only_the_bitmap_layer_calls_pd_wblk_past_the_fence).
+pd_wblkf:
+        jsr pw_fence
+        bcc pd_wblk
+        sta f:pd_ferr
         rts
-@w:     pha                     ; (1,s: the block)
+pd_wblk:
+        pha                     ; (1,s: the block)
         jsr tc_forget           ; (the track buffer's copy: gone first)
         M8
         lda #$FF                ; (PD_BUF is no longer a block read)
@@ -758,7 +770,15 @@ pd_wblk:
         lda f:pd_unit
         and #$00FF
         beq @w0
-        brl @w35
+        cmp #SC_FIRST
+        bcc @L35
+        lda 1,s                 ; a hard disk: the card's WRITE BLOCK
+        jsr sc_wrblk            ; (hd-writer), then read back as the
+        cmp #$0000              ; floppies are
+        bne @Lhe
+        brl @back
+@Lhe:   brl @err
+@L35:   brl @w35
 @w0:    jsr sn_close            ; (a 3.5" session: ended)
 @w0l:   lda 1,s
         jsl BR_WRBLK
@@ -883,8 +903,9 @@ pd_wblk:
 ; disk) or a read's error. Nothing is written, nothing seeks.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pd_wprot:
-        jsr sc_ro               ; a hard disk: read-only (scsi U8, #49)
-        bcc @fl
+        jsr sc_wprot            ; a hard disk's: the card's STATUS
+        bcc @fl                 ; (hd-writer)
+        cmp #$0001
         rts
 @fl:    lda f:pd_unit
         and #$00FF

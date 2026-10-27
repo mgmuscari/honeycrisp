@@ -518,6 +518,13 @@ impl System {
                 cards.extend(crate::prodos::cards(&img));
             }
         }
+        // The hard disks' ProDOS partitions too (Maddy, 2026-10-26: the
+        // agent had to stumble on /HD1).
+        if let Some(card) = self.slots.iter_mut().flatten().find_map(|c| c.as_any_mut()?.downcast_mut::<crate::slot::scsi::ScsiCard>()) {
+            let (l, c) = card.catalog();
+            lines.extend(l);
+            cards.extend(c);
+        }
         if lines.is_empty() { return "no disk in any drive".into(); }
         for (path, text) in cards {
             lines.push(format!("{CARD_MARK}{path}"));
