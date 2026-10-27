@@ -631,3 +631,44 @@ fn u2_every_power_cut_across_two_bitmap_blocks_is_safe() {
     let after = part(&mut r, 0);
     assert!(sound(&after).iter().all(|&k| k < 4088), "no leak at the end");
 }
+
+// ---- U3: the write path, end to end
+
+/// U3: a file Threadsnake writes on a hard disk survives the .hda's save
+/// and reload (a fresh machine reads it), and the card's PDMA never moved
+/// a byte with DRQ low (stale_dacks, #40.1).
+#[test]
+fn u3_a_threadsnake_file_survives_saving_and_reloading_the_hda() {
+    let v = hd_from(8192, 4085);
+    let hd2 = build(&[file("b.txt", "b\n")], "HDTWO", 2048).unwrap();
+    let Some(mut r) = repl(vec![(0, honeycrisp::scsi::apm::from_volumes(&[v, hd2.clone()]).unwrap())]) else { return };
+    prime(&mut r);
+    assert_eq!(say(&mut r, "save('hello', 'print(\"hello from the hard disk\")\\n')"), "");
+    assert_eq!(say(&mut r, "f = open('/HDTWO/note.txt', 'w'); n = f.write('n' * 3000); f.close()"), "");
+    assert_eq!(r.m.scsi_mut().unwrap().stale_dacks(), 0, "#40.1");
+    let saved = r.m.scsi_mut().unwrap().save(0).unwrap().unwrap();
+    let Some(mut r) = repl(vec![(0, saved.clone())]) else { return };
+    assert_eq!(say(&mut r, "import hello"), "hello from the hard disk\n");
+    assert_eq!(say(&mut r, "print(len(open('/HDTWO/note.txt').read()))"), "3000\n");
+    let parts: Vec<_> = honeycrisp::scsi::apm::partitions(&saved).into_iter().filter(|p| honeycrisp::scsi::apm::rom_takes_as_prodos(&p.kind)).collect();
+    for p in &parts {
+        let vol = &saved[p.start as usize * 512..(p.start + p.size) as usize * 512];
+        let rep = check(vol);
+        assert!(rep.ok(), "{}: {:?}", p.name, rep.errors);
+    }
+}
+
+/// U3: a locked image refuses a Threadsnake write: an OSError, the image
+/// byte for byte as it was (this card reports the lock only through its
+/// WRITE BLOCK's $27: mailbox #10).
+#[test]
+fn u3_a_locked_hard_disk_refuses_a_threadsnake_write() {
+    let v = vol(4096);
+    let Some(mut r) = repl(vec![(0, locked_2mg(&v))]) else { return };
+    prime(&mut r);
+    let out = say(&mut r, "f = open('/new.txt', 'w'); f.write('x'); f.close()");
+    assert!(out.starts_with("OSError"), "{out}");
+    assert!(!r.m.scsi_mut().unwrap().dirty(0));
+    assert_eq!(r.m.scsi_mut().unwrap().save(0).unwrap().unwrap(), locked_2mg(&v));
+    assert_eq!(say(&mut r, "print(open('/a.txt').read(), end='')"), "a\n", "still read");
+}

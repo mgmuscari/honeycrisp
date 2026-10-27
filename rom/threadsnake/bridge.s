@@ -1667,25 +1667,6 @@ sc_blk:
         sec
         rts
 
-; Carry set, A = $2B (pd_ferr too) when pd_unit is a hard disk: read-only
-; to Threadsnake in v1 (lead #49: the writer knows one-block bitmaps, a
-; partition has up to sixteen). Else carry clear, A kept.
-; Entry A16 I16; exit A16 I16.
-sc_ro:
-        pha
-        lda f:pd_unit
-        and #$00FF
-        cmp #SC_FIRST
-        bcs @ro
-        pla
-        clc
-        rts
-@ro:    pla
-        lda #$002B
-        sta f:pd_ferr
-        sec
-        rts
-
 ; Unit A's '/NAME' not in sys.path (its name changed, or went).
 vt_unsync:
         tax

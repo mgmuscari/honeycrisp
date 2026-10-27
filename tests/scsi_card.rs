@@ -811,3 +811,126 @@ fn the_agents_catalog_lists_the_hard_disks_partitions() {
     assert!(cat.contains("hard disk ID 0: /HD2: (empty)"), "{cat}");
     assert!(!cat.contains("no disk in any drive"), "{cat}");
 }
+
+// ---- hd-writer U3: Apple's systems and what Threadsnake wrote
+
+/// An 8,192-block BIG, two bitmap blocks, without a name map, its free
+/// space from block 4,085
+/// (the blocks before marked used: leaks to check(), nothing to ProDOS),
+/// so what Threadsnake writes there straddles bitmap blocks 1 and 2.
+fn big() -> Vec<u8> {
+    let mut v = honeycrisp::prodos::build(&[], "BIG", 8192).unwrap();
+    // No name map, as any ProDOS tool makes a volume: Threadsnake reads
+    // and writes it by the default spelling, so it sees what ProDOS 8
+    // writes there (where a map is, the map alone decides).
+    let (o, _) = entries(&v, 2).into_iter().find(|e| e.1 == "PYNAMES").unwrap();
+    let key = u16at(&v, o + 0x11);
+    v[o] = 0;
+    let fc = 2 * 512 + 4 + 0x21;
+    let n = u16at(&v, fc) - 1;
+    v[fc] = n as u8;
+    v[fc + 1] = (n >> 8) as u8;
+    let map = u16at(&v, 2 * 512 + 4 + 0x23);
+    v[map * 512 + key / 8] |= 0x80 >> (key % 8);
+    for k in 0..4085 {
+        v[(map + k / 4096) * 512 + (k % 4096) / 8] &= !(0x80 >> (k % 8));
+    }
+    v
+}
+
+/// Palimpsest's Threadsnake with the card holding `hda`: `lines` run at
+/// its prompt (each silent), then the card's saved image.
+fn threadsnake_writes(hda: Vec<u8>, lines: &[&str]) -> Option<Vec<u8>> {
+    let rom = read(&[CARD_ROM])?.remove(0);
+    let mut r = honeycrisp::threadsnake::Repl::boot().unwrap();
+    r.m.fit_scsi(DEFAULT_SLOT, rom, vec![(0, hda)]).unwrap();
+    for l in lines {
+        assert_eq!(r.exec(l, 20000).unwrap().text, "", "{l}");
+    }
+    assert_eq!(r.m.scsi_mut().unwrap().stale_dacks(), 0, "#40.1");
+    Some(r.m.scsi_mut().unwrap().save(0).unwrap().unwrap())
+}
+
+/// Partition `name` of the .hda `img`.
+fn volume_of<'a>(img: &'a [u8], name: &str) -> &'a [u8] {
+    let p = honeycrisp::scsi::apm::partitions(img).into_iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{name}"));
+    &img[p.start as usize * 512..(p.start + p.size) as usize * 512]
+}
+
+/// The blocks of the sapling `name` (its Python name) in `vol`'s root:
+/// its index, then data.
+fn sapling_blocks(vol: &[u8], name: &str) -> Vec<usize> {
+    let e = honeycrisp::prodos::Volume::new(vol).lookup(name).unwrap();
+    assert_eq!(e.storage, 2, "{name}: a sapling");
+    let mut b = vec![e.key];
+    b.extend((0..256).map(|i| vol[e.key * 512 + i] as usize | (vol[e.key * 512 + 256 + i] as usize) << 8).filter(|&k| k != 0));
+    b
+}
+
+/// hd-writer Verification 4: ProDOS 8 (booted by ROM 01 from the hard
+/// disk's first partition) catalogs and loads a file Threadsnake wrote
+/// across BIG's two bitmap blocks; a text file ProDOS 8 writes there is
+/// then appended from Threadsnake; check() clean throughout.
+#[test]
+fn prodos8_reads_and_writes_beside_threadsnake_across_two_bitmap_blocks() {
+    let Some(sys) = read(&[SYSTEM]) else { return };
+    let hda = honeycrisp::scsi::apm::from_volumes(&[p8_disk(&sys[0]), big()]).unwrap();
+    let Some(img) = threadsnake_writes(hda, &["f = open('/BIG/hello.txt', 'w'); n = f.write('HELLO ' * 1000); f.close()"]) else { return };
+    let b = sapling_blocks(volume_of(&img, "BIG"), "hello.txt");
+    assert!(b.iter().any(|&k| k < 4096) && b.iter().any(|&k| k >= 4096), "both bitmap blocks: {b:?}");
+    assert!(honeycrisp::prodos::check(volume_of(&img, "BIG")).ok());
+
+    let Some(mut m) = machine("roms/rom01.bin", vec![img]) else { return };
+    boot_p8(&mut m);
+    let cat = basic(&mut m, "CAT /BIG");
+    assert!(cat.contains("HELLO.TXT") && !cat.contains("ERR"), "{cat}");
+    let out = basic(&mut m, "BLOAD /BIG/HELLO.TXT,TTXT,A$4000");
+    assert!(!out.contains("ERR"), "{out}");
+    assert!(m.sys.mem.fast[0x4000..0x4000 + 6000] == b"HELLO ".repeat(1000)[..], "ProDOS 8 loads Threadsnake's bytes");
+    type_keys(&mut m, "NEW\r10 D$ = CHR$(4)\r20 PRINT D$\"OPEN /BIG/FROMP8\"\r30 PRINT D$\"WRITE /BIG/FROMP8\"\r");
+    type_keys(&mut m, "40 PRINT \"WRITTEN BY PRODOS 8\"\r50 PRINT D$\"CLOSE /BIG/FROMP8\"\r");
+    let out = basic(&mut m, "RUN");
+    assert!(!out.contains("ERR"), "{out}");
+    let p8 = card(&mut m).save(0).unwrap().unwrap();
+    assert!(honeycrisp::prodos::check(volume_of(&p8, "BIG")).ok());
+    let fromp8 = |vol: &[u8]| {
+        let v = honeycrisp::prodos::Volume::new(vol);
+        v.read(&v.lookup("FROMP8").expect("FROMP8"))
+    };
+    let mine = fromp8(volume_of(&p8, "BIG"));
+    assert!(mine.starts_with(b"WRITTEN BY PRODOS 8"), "{mine:?}");
+
+    let Some(img) = threadsnake_writes(p8.clone(), &["f = open('/BIG/FROMP8', 'a'); n = f.write('AND THREADSNAKE\\n'); f.close()"]) else { return };
+    let vol = volume_of(&img, "BIG");
+    let rep = honeycrisp::prodos::check(vol);
+    assert!(rep.ok() && rep.leaks.iter().all(|&k| k < 4085), "{:?} {:?}", rep.errors, rep.leaks);
+    assert_eq!(fromp8(vol), [&mine[..], b"AND THREADSNAKE\r"].concat(), "appended");
+}
+
+/// hd-writer Verification 4: GS/OS 6.0.4 (Apple's drivers, booted from
+/// the hard disk's first partition) mounts BIG after Threadsnake wrote
+/// across its two bitmap blocks: its icon in the Finder's column, below
+/// System.Disk's, and no dialog (screenshot target/scsi_hdwriter_big.png).
+#[test]
+fn gsos_mounts_a_volume_threadsnake_wrote_across_two_bitmap_blocks() {
+    let Some(sys) = system_with_scsi_drivers() else { return };
+    let hda = honeycrisp::scsi::apm::from_volumes(&[sys.clone(), big()]).unwrap();
+    let Some(img) = threadsnake_writes(hda, &["f = open('/BIG/hello.txt', 'w'); n = f.write('HELLO ' * 1000); f.close()"]) else { return };
+    let b = sapling_blocks(volume_of(&img, "BIG"), "hello.txt");
+    assert!(b.iter().any(|&k| k < 4096) && b.iter().any(|&k| k >= 4096), "{b:?}");
+    let Some(mut with) = machine("roms/rom01.bin", vec![img]) else { return };
+    assert!(reach_finder(&mut with, 12000).is_some(), "{}", text_screen(&with));
+    let Some(mut without) = machine("roms/rom01.bin", vec![honeycrisp::scsi::apm::from_volumes(&[sys]).unwrap()]) else { return };
+    assert!(reach_finder(&mut without, 12000).is_some());
+    for _ in 0..600 {
+        with.run_frame();
+        without.run_frame();
+    }
+    write_png("target/scsi_hdwriter_big.png", &with);
+    // (System.Disk's icon, the first, may differ by its selection
+    // highlight; BIG's is the one below it, and no dialog is up.)
+    let g = icon_groups(&with, &without);
+    assert!(g.iter().all(|&(_, h)| h <= 40), "no dialog: {g:?}");
+    assert!(g.iter().any(|&(y, h)| y > 60 && (10..=40).contains(&h)), "BIG's icon below System.Disk's: {g:?}");
+    assert_eq!(card(&mut with).stale_dacks(), 0);
+}
