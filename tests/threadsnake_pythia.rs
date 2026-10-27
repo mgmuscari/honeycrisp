@@ -2394,6 +2394,39 @@ fn an_agent_looks_around_and_saves_a_program_it_wrote() {
     assert_eq!(v.read(&v.lookup("mine.py").unwrap()), b"def twice(n):\r    return n * 2\r");
 }
 
+/// hd-writer U4: with only a hard disk attached (the card in slot 7, no
+/// floppy), the agent saves a program it wrote to /HD1, the root, and
+/// imports it; the partition holds it, check() clean.
+#[test]
+fn an_agent_saves_and_imports_a_program_on_the_hard_disk() {
+    use honeycrisp::prodos::{build, check, Node, Volume};
+    let Ok(card_rom) = std::fs::read("roms/341-0437-A.bin") else {
+        honeycrisp::machine::gate_missing("roms/341-0437-A.bin");
+        return;
+    };
+    let hd1 = build(&[Node::File("a.txt".into(), b"a\n".to_vec())], "HD1", 8192).unwrap();
+    let mut r = Repl::boot().unwrap();
+    r.m.fit_scsi(7, card_rom, vec![(0, honeycrisp::scsi::apm::from_volumes(&[hd1]).unwrap())]).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [exec("import os\nprint(os.listdir('/'))"), exec("src = 'def twice(n):\\n    return n * 2\\n'\nsave('mine', src)"),
+        exec("import mine\nprint(mine.twice(21))")].into_iter().map(Event::Propose).collect(), answer: b"".to_vec(), seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
+    r.type_line("pythia().serve()");
+    run_until(&mut r, 20000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let er = |seq: u16| ExecResult::decode(&res.iter().find(|x| x.0 == seq).unwrap().2).unwrap();
+    let out = |seq: u16| { let e = er(seq); assert_eq!(e.error, b"", "{seq}: {e:?}"); String::from_utf8(e.output).unwrap() };
+    assert_eq!(out(1), "['a.txt']\n", "/HD1 is the root");
+    assert_eq!(out(2), "");
+    assert_eq!(out(3), "42\n");
+    let img = r.m.scsi_mut().unwrap().save(0).unwrap().unwrap();
+    let p = honeycrisp::scsi::apm::partitions(&img).into_iter().find(|p| p.name == "HD1").unwrap();
+    let vol = &img[p.start as usize * 512..(p.start + p.size) as usize * 512];
+    assert!(check(vol).ok());
+    let v = Volume::new(vol);
+    assert_eq!(v.read(&v.lookup("mine.py").unwrap()), b"def twice(n):\r    return n * 2\r");
+}
+
 /// Maddy, 2026-10-18: a session that ended in super hi-res left her
 /// looking at graphics, not the prompt or how to run what the agent made.
 /// Whatever mode the agent left, its hand-back is on the text screen: the

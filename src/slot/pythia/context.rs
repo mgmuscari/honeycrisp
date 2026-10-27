@@ -109,4 +109,12 @@ mod tests {
         assert!(!PALIMPSEST.contains("no disk writes"), "{PALIMPSEST}");
         assert!(PALIMPSEST.contains("no ProDOS 8; Threadsnake reads and writes ProDOS disks itself (open, save)"), "{PALIMPSEST}");
     }
+
+    #[test]
+    fn the_reference_says_a_hard_disk_is_the_root_without_a_floppy() {
+        // hd-writer U4: with no floppy the first hard-disk volume is '/',
+        // and it's written like a floppy (no read-only caveat).
+        assert!(PALIMPSEST.contains("else the hard disk's (/HD1); no disk: OSError [Errno 19]."), "{PALIMPSEST}");
+        assert!(!PALIMPSEST.to_lowercase().contains("read-only"), "{PALIMPSEST}");
+    }
 }

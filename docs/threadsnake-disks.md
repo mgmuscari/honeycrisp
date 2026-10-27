@@ -167,7 +167,7 @@ byte written is ordinary ProDOS that ProDOS 8 and GS/OS read.
   it.
 - **A full disk** is `OSError: [Errno 28] No space left on device`, and
   stays as it was: the blocks a write took before it ran out are given
-  back at its close (one bitmap write, after the identity check and
+  back at its close (one write per bitmap block, after the identity check and
   only when every one of them is still marked used; on another disk
   nothing is written). `save()` counts first: a program that
   can't fit, with two blocks to spare for a folder's and PYNAMES's
@@ -186,13 +186,21 @@ the first one is the root. Blocks are read through the card's own
 firmware (its SmartPort entry), so a disk that ProDOS 8 or GS/OS reads,
 Threadsnake reads.
 
-**Hard disks are read-only to Threadsnake.** `import`, `open()` for
-reading and `os.listdir` work; `open(path, 'w')` or `'a'` on a hard
-disk is `OSError: [Errno 30] Read-only file system`, and nothing on the
-disk is read or written for it. The reason: the writer above keeps a
-volume's bitmap in one block, which covers 4,096 blocks (2 MB); a hard
-disk partition is up to 65,535 blocks with sixteen. Write to a hard disk
-from ProDOS 8 or GS/OS meanwhile.
+**Hard disks are written as floppies are** (hd-writer): `open(path,
+'w')` and `'a'`, and `save()`, with the same crash order and the same
+refusals. A partition's bitmap is up to sixteen blocks (65,535 blocks of
+volume); an allocation or a free that spans two of them writes each
+bitmap block it touches once, in ascending order, so a cut between the
+two leaks blocks and never frees one. Every block goes through the
+card's own WRITE BLOCK and is read back. A block at or past the volume's
+total (or the partition's size, whichever is less) is refused before the
+card is called: the card itself doesn't keep a block inside its
+partition. A locked image (a .2mg with its lock bit) refuses every
+write, and nothing is written. This card's status never says a disk is
+locked, so the refusal comes from its WRITE BLOCK, as an I/O error
+(`OSError: [Errno 5]`), at the first write: an `open(path, 'w')` fails
+at once, an `'a'` at its close. A volume bigger than 65,535 blocks isn't ProDOS's,
+so a partition past that holds at most a 65,535-block volume.
 
 ## A damaged disk
 
@@ -201,12 +209,12 @@ runs past 64 (a loop), a key block of 0 or past the volume, or a small
 file's length past its one block, reads as a damaged disk. A write is
 stricter (T7b U12): a directory chain whose links break (a block whose
 prev link isn't the block before it, a next block outside the volume,
-on the bitmap, or a directory block of the other kind) refuses the
-write, and nothing is written. (The bitmap here is one block, which
-covers 4,096 blocks: every drive Threadsnake writes, 280 and 1,600
-blocks, has exactly one. A volume over 2 MB has more, and these checks,
-and the give-back below, would need the whole range; reviewer #107.)
-Reading stays tolerant of broken links,
+in any of the bitmap's blocks, or a directory block of the other kind)
+refuses the write, and nothing is written. (A floppy's bitmap is one
+block; a hard disk's up to sixteen, and these checks and the give-back
+below cover all of them: hd-writer.) And however a pointer on the disk
+leads there, a write never lands on a boot block or a bitmap block other
+than as the bitmap's own update: it's refused the same way. Reading stays tolerant of broken links,
 so files can still be got off a damaged disk. Each refusal is `OSError:
 [Errno 5] Input/output error`, as an unreadable sector does. The drive's
 motor is off after every read, however it ends. Ctrl-C (and Pythia's

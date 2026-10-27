@@ -243,3 +243,13 @@ Own export, fresh target, TS_GATE=1 (scsi_card's `read()` panics on a missing fi
   - **Reviewer #13's pin (b), the entry road:** `u2b_an_entry_found_in_a_bitmap_block_is_never_written`. s0.txt's entry is moved into bitmap block 2 behind a forged prev. 'a' finds it, and the commit's entry write meets the fence: EIO, the bitmap block byte-identical, other files intact. RED without the ROM change. (Not byte-unchanged overall: the append's data copy was allocated first and leaks, which is crash-discipline-legal.)
 - **pw_grow's `pw_pb` road:** only the fence covers it. I didn't write a separate pin for it.
 - **Suites:** rom:: 205, threadsnake_scsi 24, ts_write_audit 12 (+1), threadsnake_os 7, ts_blank_disk 2, ts_milestone 4, threadsnake_pythia 98. No existing floppy test changed. Bank $FF: main 893 free.
+
+## #20 (implementer) U4 committed: the agent saves and imports on /HD1; the reference and disks.md
+- **Pin, threadsnake_pythia `an_agent_saves_and_imports_a_program_on_the_hard_disk`:** the card in slot 7 with an 8,192-block HD1 and no floppy, the mock model's three execs. listdir('/') gives `['a.txt']` (/HD1 is the root), then save('mine', src), then import mine, twice(21) gives 42. The partition holds mine.py byte for byte and check() is clean. It passed as soon as it was written, since U2 made it true, so it's an acceptance pin, not a RED one.
+- **The agent's reference** (docs/pythia/palimpsest-context.md, the Palimpsest profile): the root rule now reads "else the hard disk's (/HD1)". That's +6 bytes, 9,095 of the 9,100 cap, which is unchanged. Pin: context.rs `the_reference_says_a_hard_disk_is_the_root_without_a_floppy` (RED first), which also asserts that no "read-only" is left. The keyboard profile's IIGS line already said software loads from a hard disk, and it's unchanged.
+- **docs/threadsnake-disks.md:**
+  - the "read-only" section is now "written as floppies are": the bitmap's 16 blocks and ascending writes, WRITE BLOCK with read-back, the volume/partition bound, a locked image as Errno 5 (at open for 'w', at close for 'a': verifier #18), and the 65,535 cap;
+  - the damaged-disk paragraph covers every bitmap block and the fence;
+  - the give-back is one write per bitmap block.
+- **Suites:** threadsnake_pythia 99, context 7.
+- **All units are in:** U1, U1b+U2a, U2, U2b, U3, U4. Next per #1: the verifier's final gate (gate.sh plus the corpus suites, one at a time), the reviewer's Consequences pass, then the lead's /audit.
