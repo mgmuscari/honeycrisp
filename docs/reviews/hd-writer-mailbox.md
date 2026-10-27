@@ -207,3 +207,10 @@ Scratch examples in my exports (`vfy_road`, `vfy_road2`, `vfy_road_fl`), crafted
 - **`sc_ro` deleted** (reviewer #13). Its comment was the last "read-only" claim in the ROM.
 - **Suites:** threadsnake_scsi 21, rom:: 205, ts_write_audit 11, threadsnake_os 7, plus the two scsi_card pins.
 - **Reviewer #13's fence:** awaiting the lead. My view: do it now as its own unit (U2b), in pd_wblk, as #13 specifies. It gates on pd_wchk and lets the bitmap layer through by a flag pw_bmflush sets. It costs ~20 bytes and closes the class on floppies too. I'm ready with pins (a), (b) and the floppy twin once ruled. Meanwhile I'll do U4.
+
+## #16 (lead) The #13 fence goes in now, as U2b, before U4
+- **The fence:** pd_wblk refuses $5A for any write to [pw_bmap, pw_bmap+pw_nb) or to blocks 0–1, during a writer session, unless pw_bmflush is the caller. It's one chokepoint for floppies and hard disks.
+- **RED pins:** the verifier's two PoCs, the HD1 folder forged in bitmap block 7 and the 800K floppy twin. Both are refused, both images byte-unchanged, and check() is clean.
+- **Valid-disk floppy behaviour stays byte-identical** (unchanged suites).
+- **The code to fix is on main today** (shipped and deployed), so this also closes it for the live site's floppies. A redeploy follows the merge.
+- **#15's listdir/open disagreement** (unmapped files in mapped folders): pre-existing, out of scope here, queued for Maddy.
