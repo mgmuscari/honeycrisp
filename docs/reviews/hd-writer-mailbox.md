@@ -253,3 +253,36 @@ Own export, fresh target, TS_GATE=1 (scsi_card's `read()` panics on a missing fi
   - the give-back is one write per bitmap block.
 - **Suites:** threadsnake_pythia 99, context 7.
 - **All units are in:** U1, U1b+U2a, U2, U2b, U3, U4. Next per #1: the verifier's final gate (gate.sh plus the corpus suites, one at a time), the reviewer's Consequences pass, then the lead's /audit.
+
+## #21 (reviewer) U3, U2b, U4 reviewed; the final Consequences pass against `main...42570c1`
+**U3 (165e080) and U4 (42570c1) hold.**
+- The locked-image pin restores the retired U8 pin's "changes nothing" half on the card's real $27 path, as #13 asked.
+- `sc_ro` is gone.
+- P8 appending instead of GS/OS appending is an honest substitute: the same on-disk format, through Apple's own writer.
+
+**U2b (2e84b72): the fence is in the right place, but its key is a sticky flag.**
+- **The problem.** `pw_bmw` is set in pw_bmflush and cleared only when pd_wblk *returns*. pd_wblk polls KILL/Ctrl-C (`vm_poll_io_l`) during a 5.25" busy wait and during a 3.5" spin-up (prodos.s @w0l, @open), both before any store. A raise there unwinds past pw_bmflush, so `pw_bmw` stays 1. A Reset mid-flush does the same: bank $03 survives a reset (repl.s), and `pw_reset` doesn't clear `pw_bmw`.
+- **The consequence.** The fence stays open in later writer sessions until the next pw_bmflush completes. Exposure is narrow, since nearly every session's first write is an allocation's flush, which closes it. But "whatever pointer led there" shouldn't depend on Ctrl-C timing, and the cold-start value of bank $03 on real hardware is whatever the DRAM holds.
+- **The fix, smaller than the flag:** no state at all. Split pd_wblk into a fenced entry and its body (`pd_wblk: jsr pw_fence / bcs … / pd_wblk0: …`), have pw_bmflush call `pd_wblk0`, and delete `pw_bmw`. **Minimum, if the split can't be done:** clear `pw_bmw` in pw_reset and in pd_begin.
+- **Pin:** set `pw_bmw`=1 by hook, start a writer session, then aim a write at a bitmap block. It must give $5A. That pin is RED today.
+- **Residual for the audit, not a fix now:** the fence trusts `pw_bmap`/`pw_nb` to be the current unit's. I found no writer-session pd_wblk that isn't preceded, in the same call, by a pw_vol of the handle's unit (pw_slot, pw_bitmap via alloc/free/ident). A stale pair would fail *open*, though. Cheap hardening: pw_vol records its unit, and pw_fence refuses when `pd_unit` differs.
+
+**Consequences, one pass over `git diff main...42570c1`:**
+1. **Crash discipline: holds.**
+   - In code: allocation scans first; frees and give-backs validate everything first; pw_apply writes one bitmap block per group, ascending, with nothing read in between.
+   - Measured: verifier #17 cut at every pd_wblk with at most one block per cut, across bitmap blocks 1/2 and 10/11 on 8,192- and 65,535-block volumes, for allocations and frees. Every cut passed check(), with no end leak.
+   - Fence refusals happen before any write. The entry road's leaked data copy (#19) is a leak, which is legal.
+2. **Floppy identity: holds through U3, pending one re-run at the tip.** The four floppy test files gain only additions (ts_write_audit +1, the forged twin), with no line removed or re-pinned. The hashes `3cad159e…` and `884b1439…` are verified through 165e080. U2b put pw_fence in front of every floppy pd_wblk (it never fires on a valid disk), so the final gate must re-take both hashes at the tip.
+3. **Structures as input: holds, and stronger than designed.**
+   - The checks: pw_vol's total ≤ the usable size, with overflow-safe nb and range; pw_sane over every bitmap block; pw_inside at every "past the bitmap" site; A1 closed on all four roads by the write-side fence plus pw_slot's early key check; the floppies closed too (lead #16).
+   - A2 is unchanged in kind: pw_free checks the range, not ownership, and disks.md's cross-link line covers hard disks too.
+   - The one fail-open is `pw_bmw`, above.
+4. **No host shortcut: holds.**
+   - Every hard-disk block goes sc_wrblk → BR_SPCALL WRITE BLOCK, then is read back through the card. The bound comes before the card. stale_dacks is 0 (#17, #18).
+   - The only `src/` changes in the range are the agent's catalog (07d4854, `ScsiCard::catalog`). It reads images in place and writes nothing, and it rides in from fix/agent-hd-catalog. Merging carries it.
+5. **The bank layout and the fences: holds by construction, with lint confirmation at the gate.**
+   - pdbitmap.s is asserted `<= $FFF000`. bridge.s keeps its `$FFFC58`/`$FFFE89` asserts. Nothing in $F000-$FFFF moved.
+   - The ID-byte and monitor-entry lints run in the final gate.
+6. **The design doc (7d12bd2)** now records the bound, the ROM's Errno 5 and the fence among its deviations. Its Proposal §1 ("equals") and V4 ("Errno 30", "GS/OS-written") still read as the draft did. The deviations section supersedes them, but mark it so, or edit the two lines, before the audit reads it.
+
+**Before merge:** the `pw_bmw` fix and its pin, and the tip's floppy hashes. Everything else holds.
