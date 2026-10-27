@@ -26,6 +26,7 @@ pw_k     = pw_base + 6      ; a block being looked at
 pw_got   = pw_base + 8      ; pw_alloc: blocks found so far
 pw_i     = pw_base + 10     ; a loop's index
 pw_nb    = pw_base + 12     ; pw_vol: the bitmap's blocks (1-16, hd-writer)
+pw_j     = pw_base + 14     ; pw_apply: the bitmap block it's on (0 up)
 pw_new   = pw_base + $10    ; the blocks (PW_FREEMAX words)
 ; U7d: pw_openpy's (by Python name), in the stashed range too:
 pw_pmode = pw_base + $40    ; 1 'w', 2 'a'
@@ -67,6 +68,12 @@ pw_need  = pw_base + $9E    ; U12: the blocks the next 'w' open needs free
 pd_wchk  = pw_base + $A0    ; #104: a writer's session (1): prodos.s pd_entry
                             ; checks the chain's prev links; plain reads
                             ; (0, pd_begin) keep T7a's tolerance
+; hd-writer: the bitmap layer's (pdbitmap.s), one operation's own
+pw_bmb   = pw_base + $A2    ; the bitmap block last loaded ($FFFF: none),
+pw_bmd   = pw_base + $A4    ; its bits changed and not yet written (1)
+pw_bmn   = pw_base + $A6    ; pw_bmload: the one wanted
+pw_bk    = pw_base + $A8    ; pw_bit: the block
+pw_op    = pw_base + $AA    ; pw_apply: bit 0 set (free), bit 1 pw_tk's list
 pw_pyl   = $033500          ; and its Python name: the length,
 pw_pyn   = $033502          ; and up to 255 characters (in the gap after
                             ; TS_STATE_END, outside pw_crpy's stash)
@@ -133,7 +140,7 @@ pw_tk    = $033682          ; they stay leaked), and which (PW_TKMAX words,
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_bmb && pw_op + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -858,13 +865,13 @@ pw_slot:
 ; A writer's session (pd_wchk, which its natives set after pd_begin):
 ; pd_entry's chain rule is on. Else carry set, A = $27: a writer entry
 ; that forgot the flag fails closed, never walks a chain tolerantly
-; (reviewer #107). A hard disk's volume: A = $2B (bridge.s sc_ro).
+; (reviewer #107). Hard disks are written as floppies (hd-writer).
 ; Entry A16 I16; exit A16 I16. A clobbered.
 pw_wonly:
         lda f:pd_wchk
         beq @no
-        jmp sc_ro               ; a hard disk's volume: $2B, Errno 30, before
-                                ; anything is read (scsi U8, lead #49)
+        clc
+        rts
 @no:    lda #$0027
         sec
         rts
@@ -882,10 +889,9 @@ pw_nextok:
         lda f:pd_dkey
         cmp #2
         beq @vol
-        lda f:pw_s1             ; a folder's: past the bitmap
-        cmp f:pw_bmap
-        beq @bad
-        bcc @bad
+        lda f:pw_s1             ; a folder's: past the bitmap's last
+        jsr pw_inside           ; block (hd-writer, reviewer #2.1)
+        bcs @bad
         bra @ok
 @vol:   lda f:pw_s1             ; the volume's: 3 up to the bitmap
         cmp #3
@@ -1194,15 +1200,13 @@ pw_giveback:
         asl a
         tax
         lda f:pw_tk,x
-        cmp f:pw_tot
+        jsr pw_inside           ; (past the bitmap's last block)
         bcs @x
-        cmp f:pw_bmap
-        beq @x
-        bcc @x
-        jsr pw_mask             ; and marked used now (#107.1: these are
-        M8                      ; this handle's, as pw_ident's own rule;
-        and f:PD_BUF_L,x        ; one free already: another disk, free
-        M16                     ; none)
+        jsr pw_bit              ; and marked used now (#107.1: these are
+        bcs @x                  ; this handle's, as pw_ident's own rule;
+        M8                      ; one free already: another disk, free
+        and f:PD_BUF_L,x        ; none)
+        M16
         and #$00FF
         bne @x
         lda f:pw_i
@@ -1210,26 +1214,11 @@ pw_giveback:
         sta f:pw_i
         cmp f:pw_tkn
         bne @c
-        lda #$0000
-        sta f:pw_i
-@f:     lda f:pw_i
-        asl a
-        tax
-        lda f:pw_tk,x
-        jsr pw_mask
-        M8
-        ora f:PD_BUF_L,x
-        sta f:PD_BUF_L,x
-        M16
-        lda f:pw_i
-        inc a
-        sta f:pw_i
-        cmp f:pw_tkn
-        bne @f
-        lda #$0000
+        sta f:pw_n              ; then each one's bit set, bitmap block
+        lda #$0000              ; by bitmap block (pw_apply)
         sta f:pw_tkn
-        lda f:pw_bmap
-        jmp pd_wblk
+        lda #$0003              ; (set; pw_tk's)
+        jmp pw_apply
 @x:     rts
 
 ;  At >>> (repl.s ts_repl, U8, #26): the writer a hard stop left (KILL,
@@ -1501,8 +1490,8 @@ pw_ident0:                      ; (pw_ident: track.s, the drive's own reads)
         rts
 @bm:    lda f:pw_last
         beq @pool
-        jsr pw_used
-        bcs @sw
+        jsr pw_used             ; ($2E free, or a read's error)
+        bcs @r
 @pool:  lda f:pw_pi
         sta f:pw_i
 @pl:    lda f:pw_i
@@ -1512,13 +1501,13 @@ pw_ident0:                      ; (pw_ident: track.s, the drive's own reads)
         tax
         lda f:pw_pool,x
         jsr pw_used
-        bcs @sw
+        bcs @r
         lda f:pw_i
         inc a
         sta f:pw_i
         bra @pl
 @ok:    clc
-        rts
+@r:     rts
 @sw8:   M16
 @sw:    lda #$002E
         sec

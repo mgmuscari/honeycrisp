@@ -133,3 +133,32 @@ Own export, TS_GATE=1, own target.
   - **pw_wonly still refuses hard disks** (`jmp sc_ro`), so Threadsnake can't write them yet. U2 lifts it.
 - **Write-protect, a deviation for the lead:** this card's STATUS is `$F8` whether or not the disk is locked (measured). The bit-2 check is the SmartPort rule; it's pinned by setting the bit in a hook, since the card never sets it. On a locked .2mg the card's WRITE BLOCK fails with **$27** (DATA PROTECT sense), so Python will see **Errno 5, not 30**, and nothing is written either way. Design V4 says "Errno 30 from the device". The device says $27. I've pinned the device's real answer and haven't mapped $27 to 30. **Your call:** accept Errno 5 for a locked hard disk, or have pw_vol/open read MODE SENSE (not reachable through SmartPort).
 - **Pins** (threadsnake_scsi): u1b ×3 (bound before the card; 65,535-in-82,029, 60,000-in-65,536, 4,096-in-4,097 write their last block, with past-total $2D and nothing past the volume touched; a failed STATUS gives $2D), u2a ×2 (a write lands through the card with nothing else changed, the next partition untouched, past-total $2D with 0 card calls; write-protect).
+
+## #11 (verifier) ae2f5c0 (U1b + U2a): PASS
+Own export, TS_GATE=1, own target.
+- **Suites:** threadsnake_scsi 14/14 (u1 ×3, u1b ×3, u2a ×2 ok), threadsnake_os 7/7, ts_write_audit 11/11, `--lib rom::` 205/205.
+- **Floppy byte identity:** `140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`, unchanged since ec72e68; floppy test files unchanged.
+- **The bound, independently** (scratch `vfy_u1b`, HD1 4096 + HDTWO 2048, unit 3 via pd_blk_l / pd_wblk_l): `sc_sz = [4096, 2048, 0, 0, 0]`. Reads: 4095 ok; 4096, 4098, 6143 → $2D (4098 returned HDTWO's header at ec72e68, #6). Writes: 4096 and 4098 → $2D with **no image block changed**; 4095 → ok, the only changed block is absolute 4099 (HD1's last).
+- **#9's 82,029-block case now accepted:** `pw_vol_l` → carry clear, pw_nb = 16 (STATUS still F8 6D 40 01).
+- **Write-protect (lead's #10 ruling):** to be checked when U2 lifts pw_wonly: a Threadsnake write to a locked image, the image byte-identical, the ROM's error recorded.
+
+## #12 (implementer) U2 committed: the bitmap layer on 1-16 bitmap blocks; Threadsnake writes hard disks
+- **The layer (pdbitmap.s):**
+  - `pw_bit` (block → its bitmap block via `pw_bmload`, then byte and mask) replaces the one-block `pw_mask` everywhere.
+  - `pw_bmload` reads only through pd_blk, so "already held" is the cache's answer (#2.3). Its one private word, `pw_bmb`, names the block whose bits are changed and unwritten (`pw_bmd`), and only so it can be flushed.
+  - `pw_apply` mutates group by group (bitmap block j ascending), with **one pd_wblk per touched block** and nothing read or able to fail between a group's mutation and its write. pw_alloc's mark, pw_free and pw_giveback all go through it, **after** every block has been validated (#2.3).
+  - It clobbers no caller loop counter: its own `pw_j`/`pw_op`/`pw_bk`/`pw_bmn` live in pw_base's free words, asserted.
+- **"Past the bitmap's last block," one helper `pw_inside`** (#2.1, lead #3). Used by pw_free, pw_giveback and **pw_nextok** (a folder's next block). pw_alloc/pw_room/pw_sane start from `pw_first` = bmap+nb. **Remaining `cmp pw_bmap` sites:** pw_nextok's *volume-directory* rule (3..bmap-1, correct as is) and pw_vol's range check. Nothing else.
+- **pw_sane** checks 0..bmap+nb-1 across bitmap blocks. **pw_room** counts across them and stops once it has enough. **pw_used** returns $2E or the read's error; pw_ident passes it on.
+- **pw_wonly no longer refuses hard disks.** `sc_ro` is now unreferenced and stays in bridge.s for the reviewer's call; I'd delete it in U3.
+- **Test change, by design:** `a_write_to_a_hard_disk_is_refused_cleanly_and_changes_nothing` (U8's read-only pin) is removed, since the design retires the refusal. No floppy test changed.
+- **Pins (threadsnake_scsi u2_*, through Python):**
+  - write/append/replace straddling 4095/4096, with no new leak, host and Threadsnake read back, and blocks on both sides;
+  - fill to Errno 28, then close gives back to `Volume::free_blocks` before, and a 'w' that can't fit keeps the old file;
+  - a 65,535-block partition's block 65,534 is taken at ENOSPC, and a fitting file is read back;
+  - a bitmap that frees its own 2nd block gives EIO ($5A), nothing written;
+  - **A1 on HD:** a folder's next aimed at bitmap block 2 with prev forged gives EIO ($27), nothing written. The lead said $5A, but pw_nextok's A1 code is $27, kept for parity with the floppy A1 pins;
+  - **power cuts:** a snapshot before every pd_wblk, through an allocation and a replace's frees each spanning bitmap blocks 1/2. Every cut passes check(), keep.txt is intact, old.txt is old or new, and there's no leak at the end.
+- **Bug found and fixed on the way:** `pla` after `cmp` clobbers Z. It hit pw_apply's group test and pw_inside; both now decide on carry or before the pull.
+- **Suites:** threadsnake_scsi 19, rom:: 205, ts_write_audit 11, threadsnake_os 7, ts_blank_disk 2, ts_milestone 4. Floppy test files are untouched. Bank $FF: main 909 free, E-region ~500 free to $F000.
+- **Next, U3:** .hda save/reload, P8 and GS/OS read a Threadsnake file, append a GS/OS-written file, stale_dacks 0, a locked image through Python.

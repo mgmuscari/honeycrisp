@@ -3,7 +3,7 @@
 //! SmartPort entry, every partition a unit). Palimpsest, the built-in ROM;
 //! the card's ROM from `roms/341-0437-A.bin` (skips without it).
 
-use honeycrisp::prodos::{build, Node};
+use honeycrisp::prodos::{build, check, Node, Volume};
 use honeycrisp::threadsnake::Repl;
 
 const CARD_ROM: &str = "roms/341-0437-A.bin";
@@ -92,22 +92,6 @@ fn the_cards_footprint_is_restored_around_every_call() {
     assert_eq!(out.unwrap().text, "['second.py'] 3\n");
     assert!(calls > 0, "the card was called");
     assert!(wrong.is_empty(), "{} of {calls} calls left the footprint changed: {:02X?}", wrong.len(), wrong.first());
-}
-
-/// Lead #49: hard disks are read-only to Threadsnake in v1 (the writer
-/// knows one-block bitmaps; a partition's has up to 16). A write is
-/// OSError Errno 30, never "damaged" ($5A), and the image is unchanged.
-#[test]
-fn a_write_to_a_hard_disk_is_refused_cleanly_and_changes_nothing() {
-    let img = hda();
-    let Some(mut r) = repl(vec![(0, img.clone())]) else { return };
-    let out = say(&mut r, "f = open('/new.txt', 'w')");
-    assert!(out.starts_with("OSError: [Errno 30] Read-only file system"), "{out}");
-    let out = say(&mut r, "f = open('/HD2/second.py', 'a')");
-    assert!(out.starts_with("OSError: [Errno 30] Read-only file system"), "{out}");
-    let card = r.m.scsi_mut().unwrap();
-    assert!(!card.dirty(0), "nothing written");
-    assert_eq!(card.save(0).unwrap().unwrap(), img, "the image as it was");
 }
 
 /// Reviewer #54 residual, lead #55: the SCSI helpers sit in the gaps
@@ -417,4 +401,233 @@ fn u1b_a_failed_status_refuses_the_unit() {
     assert_eq!(wcall(&mut r, &s, 3, "pw_vol_l", 0), (0x2D, true), "block 2 itself out of reach");
     assert_eq!(hd_wblk(&mut r, &s, 3, 100, &data(1)), ((0x2D, true), 0));
     assert!(!r.m.scsi_mut().unwrap().dirty(0));
+}
+
+// ---- U2: the bitmap layer on multi-block bitmaps, through Threadsnake
+
+const EIO: &str = "OSError: [Errno 5] Input/output error";
+const NOSPC: &str = "OSError: [Errno 28] No space left on device\n";
+
+fn w16(img: &[u8], blk: usize, off: usize) -> usize {
+    img[blk * 512 + off] as usize | (img[blk * 512 + off + 1] as usize) << 8
+}
+
+/// Block k used in `img`'s bitmap (any number of bitmap blocks).
+fn used(img: &[u8], k: usize) -> bool {
+    let map = w16(img, 2, 4 + 0x23);
+    img[(map + k / 4096) * 512 + (k % 4096) / 8] & (0x80 >> (k % 8)) == 0
+}
+
+fn set_used(img: &mut [u8], k: usize, on: bool) {
+    let map = w16(img, 2, 4 + 0x23);
+    let at = (map + k / 4096) * 512 + (k % 4096) / 8;
+    if on { img[at] &= !(0x80 >> (k % 8)) } else { img[at] |= 0x80 >> (k % 8) }
+}
+
+/// A `blocks`-block HD1 whose free space starts at `first` (blocks
+/// before it marked used: leaks to check(), never errors), with keep.txt.
+fn hd_from(blocks: usize, first: usize) -> Vec<u8> {
+    let mut v = build(&[file("keep.txt", "kept\n")], "HD1", blocks).unwrap();
+    for k in 0..first {
+        set_used(&mut v, k, true);
+    }
+    v
+}
+
+fn hd_repl(v: &[u8]) -> Option<Repl> {
+    let mut r = repl(vec![(0, honeycrisp::scsi::apm::from_volumes(&[v.to_vec()]).unwrap())])?;
+    prime(&mut r);
+    Some(r)
+}
+
+/// check() passes and nothing the volume had is lost; returns the leaks.
+fn sound(img: &[u8]) -> Vec<usize> {
+    let rep = check(img);
+    assert!(rep.ok(), "{:?}", rep.errors);
+    let v = Volume::new(img);
+    assert_eq!(v.read(&v.lookup("keep.txt").unwrap()), b"kept\n", "keep.txt intact");
+    rep.leaks
+}
+
+fn blocks_of(img: &[u8], name: &str) -> Vec<usize> {
+    let v = Volume::new(img);
+    let e = v.lookup(name).unwrap();
+    let mut out = vec![e.key];
+    if e.storage == 2 {
+        out.extend((0..256).map(|i| img[e.key * 512 + i] as usize | (img[e.key * 512 + 256 + i] as usize) << 8).filter(|&b| b != 0));
+    }
+    out
+}
+
+/// U2: a file written, appended and replaced across the 4,095/4,096
+/// bitmap boundary: check() clean (no leaks), the bytes read back by the
+/// host, and its blocks on both sides of the boundary.
+#[test]
+fn u2_a_file_straddles_the_bitmap_boundary() {
+    let v = hd_from(4600, 4090);
+    let Some(mut r) = hd_repl(&v) else { return };
+    let want = |n: usize, c: char| c.to_string().repeat(n);
+    assert_eq!(say(&mut r, "f = open('/big.txt', 'w'); n = f.write('a' * 9000); f.close()"), "");
+    let img = part(&mut r, 0);
+    let leaks = sound(&img);
+    assert!(leaks.iter().all(|&k| k < 4090), "no new leak: {leaks:?}");
+    let vv = Volume::new(&img);
+    assert_eq!(vv.read(&vv.lookup("big.txt").unwrap()), want(9000, 'a').into_bytes());
+    let b = blocks_of(&img, "big.txt");
+    assert!(b.iter().any(|&k| k < 4096) && b.iter().any(|&k| k >= 4096), "both sides: {b:?}");
+    assert_eq!(say(&mut r, "f = open('/big.txt', 'a'); n = f.write('b' * 5000); f.close()"), "");
+    let img = part(&mut r, 0);
+    assert!(sound(&img).iter().all(|&k| k < 4090));
+    let vv = Volume::new(&img);
+    assert_eq!(vv.read(&vv.lookup("big.txt").unwrap()), (want(9000, 'a') + &want(5000, 'b')).into_bytes());
+    assert_eq!(say(&mut r, "f = open('/big.txt', 'w'); n = f.write('c' * 12000); f.close()"), "");
+    let img = part(&mut r, 0);
+    assert!(sound(&img).iter().all(|&k| k < 4090), "the old file's blocks given back");
+    let vv = Volume::new(&img);
+    assert_eq!(vv.read(&vv.lookup("big.txt").unwrap()), want(12000, 'c').into_bytes());
+    assert_eq!(say(&mut r, "print(open('/big.txt').read() == 'c' * 12000)"), "True\n", "Threadsnake reads it back");
+}
+
+/// U2: a partition filled to full: Errno 28; the close gives the blocks
+/// back, the free count as before (Volume::free_blocks); the bitmap
+/// straddled. And a 'w' that can't fit leaves the old file.
+#[test]
+fn u2_a_partition_fills_to_full_and_gives_back() {
+    let v = hd_from(4110, 4080);
+    let free0 = Volume::new(&v).free_blocks();
+    assert_eq!(free0, 30);
+    let Some(mut r) = hd_repl(&v) else { return };
+    assert_eq!(say(&mut r, "f = open('/fill.txt', 'w')"), "");
+    assert_eq!(say(&mut r, "f.write('y' * 40000)"), NOSPC);
+    let full = part(&mut r, 0);
+    assert_eq!(Volume::new(&full).free_blocks(), 0, "full");
+    assert!(check(&full).ok());
+    assert_eq!(say(&mut r, "f.close()"), NOSPC, "the close says why");
+    let after = part(&mut r, 0);
+    assert_eq!(Volume::new(&after).free_blocks(), free0, "given back");
+    sound(&after);
+    assert!(Volume::new(&after).lookup("fill.txt").is_none());
+    // A file that fits, then a 'w' over it that doesn't: the old one stays.
+    assert_eq!(say(&mut r, "f = open('/f.txt', 'w'); n = f.write('z' * 6000); f.close()"), "");
+    let mid = part(&mut r, 0);
+    let free1 = Volume::new(&mid).free_blocks();
+    assert_eq!(say(&mut r, "f = open('/f.txt', 'w')"), "");
+    assert_eq!(say(&mut r, "f.write('q' * 40000)"), NOSPC);
+    assert_eq!(say(&mut r, "f.close()"), NOSPC);
+    let end = part(&mut r, 0);
+    assert_eq!(Volume::new(&end).free_blocks(), free1);
+    sound(&end);
+    let ve = Volume::new(&end);
+    assert_eq!(ve.read(&ve.lookup("f.txt").unwrap()), vec![b'z'; 6000], "the old file kept");
+}
+
+/// U2: a 65,535-block partition's last block, in its 16th bitmap block,
+/// is allocated: a write runs to Errno 28 with every block taken, check()
+/// clean; the close gives them back.
+#[test]
+fn u2_the_last_block_of_a_65535_block_partition_is_allocated() {
+    let v = hd_from(65535, 65500);
+    let free0 = Volume::new(&v).free_blocks();
+    assert_eq!(free0, 35);
+    assert!(!used(&v, 65534));
+    let Some(mut r) = hd_repl(&v) else { return };
+    assert_eq!(say(&mut r, "f = open('/end.txt', 'w')"), "");
+    assert_eq!(say(&mut r, "f.write('e' * 30000)"), NOSPC);
+    let full = part(&mut r, 0);
+    assert!(used(&full, 65534), "the last block taken");
+    assert_eq!(Volume::new(&full).free_blocks(), 0);
+    assert!(check(&full).ok());
+    assert_eq!(say(&mut r, "f.close()"), NOSPC);
+    let after = part(&mut r, 0);
+    assert_eq!(Volume::new(&after).free_blocks(), free0, "given back");
+    sound(&after);
+    // A file that fits, read back by both sides.
+    assert_eq!(say(&mut r, "f = open('/end.txt', 'w'); n = f.write('e' * 7000); f.close()"), "");
+    let img = part(&mut r, 0);
+    sound(&img);
+    let ve = Volume::new(&img);
+    assert_eq!(ve.read(&ve.lookup("end.txt").unwrap()), vec![b'e'; 7000]);
+    assert!(blocks_of(&img, "end.txt").iter().all(|&k| k >= 65500));
+    assert_eq!(say(&mut r, "print(len(open('/end.txt').read()))"), "7000\n");
+}
+
+/// U2: a host-built volume whose bitmap doesn't mark its own second
+/// bitmap block used is refused (EIO: $5A), nothing written.
+#[test]
+fn u2_a_bitmap_that_frees_its_own_block_is_refused() {
+    let mut v = build(&[file("keep.txt", "kept\n")], "HD1", 8192).unwrap();
+    let map = w16(&v, 2, 4 + 0x23);
+    set_used(&mut v, map + 1, false);
+    let Some(mut r) = hd_repl(&v) else { return };
+    assert!(say(&mut r, "f = open('/new.txt', 'w'); f.write('x'); f.close()").starts_with(EIO));
+    assert!(!r.m.scsi_mut().unwrap().dirty(0), "nothing written");
+}
+
+/// Reviewer #2.1, lead #3: A1 on a hard disk. A folder's next pointer
+/// aimed at the second bitmap block, its prev bytes forged to pass the
+/// prev-link check: refused, nothing written.
+#[test]
+fn u2_a_folder_chain_into_a_later_bitmap_block_is_refused() {
+    let sub: Vec<Node> = (0..11).map(|i| file(&format!("s{i}.txt"), "s\n")).collect();
+    let mut v = build(&[Node::Dir("sub".into(), sub)], "HD1", 8192).unwrap();
+    let map = w16(&v, 2, 4 + 0x23);
+    let key = Volume::new(&v).lookup("sub").unwrap().key;
+    assert_eq!(w16(&v, key, 2), 0, "sub's key block is its only block (11 files, PYNAMES, the header)");
+    v[key * 512 + 2] = (map + 1) as u8;
+    v[key * 512 + 3] = ((map + 1) >> 8) as u8;
+    v[(map + 1) * 512] = key as u8; // its prev: forged
+    v[(map + 1) * 512 + 1] = (key >> 8) as u8;
+    let Some(mut r) = hd_repl(&v) else { return };
+    assert!(say(&mut r, "f = open('/sub/new.txt', 'w'); f.write('x'); f.close()").starts_with(EIO));
+    assert!(!r.m.scsi_mut().unwrap().dirty(0), "nothing written");
+}
+
+/// Snapshots of partition 0 before every pd_wblk while `line` runs.
+fn cuts_during(r: &mut Repl, line: &str) -> Vec<Vec<u8>> {
+    let wblk = syms()["pd_wblk"];
+    r.type_line(line);
+    let tx0 = r.m.sys.scc.b.tx.len();
+    let mut cuts = Vec::new();
+    for i in 0..2_000_000_000u64 {
+        if ((r.m.cpu.pbr as u32) << 16 | r.m.cpu.pc as u32) == wblk {
+            cuts.push(part(r, 0));
+        }
+        r.m.cpu.step(&mut r.m.sys);
+        if i % 4096 == 0 && r.m.sys.scc.b.tx.len() > tx0 && r.m.sys.scc.b.tx.ends_with(b">>> ") {
+            break;
+        }
+    }
+    cuts
+}
+
+/// U2, crash safety (the a5 harness on a hard disk): an allocation and a
+/// close whose frees each span two bitmap blocks; a power cut before any
+/// block write leaves a disk check() passes, keep.txt and the old file
+/// intact.
+#[test]
+fn u2_every_power_cut_across_two_bitmap_blocks_is_safe() {
+    let v = hd_from(4600, 4088);
+    let Some(mut r) = hd_repl(&v) else { return };
+    // An allocation across the boundary (a pool refill of up to 16).
+    let cuts = cuts_during(&mut r, "f = open('/old.txt', 'w'); n = f.write('o' * 9000); f.close()");
+    assert!(cuts.len() > 4, "{}", cuts.len());
+    for (k, c) in cuts.iter().enumerate() {
+        assert!(check(c).ok(), "alloc cut {k}: {:?}", check(c).errors);
+        sound(c);
+    }
+    let before = part(&mut r, 0);
+    let b = blocks_of(&before, "old.txt");
+    assert!(b.iter().any(|&k| k < 4096) && b.iter().any(|&k| k >= 4096), "old.txt straddles: {b:?}");
+    // A replace: the close frees old.txt's blocks, on both sides.
+    let cuts = cuts_during(&mut r, "f = open('/old.txt', 'w'); n = f.write('n' * 300); f.close()");
+    assert!(cuts.len() > 2);
+    for (k, c) in cuts.iter().enumerate() {
+        assert!(check(c).ok(), "free cut {k}: {:?}", check(c).errors);
+        sound(c);
+        let vc = Volume::new(c);
+        let got = vc.read(&vc.lookup("old.txt").unwrap());
+        assert!(got == vec![b'o'; 9000] || got == vec![b'n'; 300], "cut {k}: old.txt old or new");
+    }
+    let after = part(&mut r, 0);
+    assert!(sound(&after).iter().all(|&k| k < 4088), "no leak at the end");
 }

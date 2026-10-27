@@ -12,12 +12,16 @@
 pw_bits: .byte $80, $40, $20, $10, $08, $04, $02, $01
 
 ; pw_alloc: A blocks (1 to PW_NMAX) of unit pd_unit's volume, marked
-; used in its bitmap and the bitmap written (pd_wblk: read back), their
-; numbers in pw_new: the first free ones after the bitmap, as ProDOS
-; takes them. Carry clear, A = 0. Carry set, A = $53 (a count past
-; 1 to PW_NMAX), $48 (fewer free: nothing written), $5A (a header or
-; bitmap that can't be: pw_vol, pw_sane; nothing written), or pd_blk's
-; and pd_wblk's errors.
+; used in its bitmap, their numbers in pw_new: the first free ones after
+; the bitmap's last block, as ProDOS takes them (ascending, bitmap block
+; by bitmap block). Each bitmap block touched is written (pd_wblk: read
+; back) in ascending order before the return: a cut between two leaks
+; the ones marked, never frees anything (hd-writer U2); so does a failed
+; write after the first (those marked leak, unlisted: reviewer #2.5).
+; Carry clear,
+; A = 0. Carry set, A = $53 (a count past 1 to PW_NMAX), $48 (fewer
+; free: nothing written), $5A (a header or bitmap that can't be:
+; pw_vol, pw_sane; nothing written), or pd_blk's and pd_wblk's errors.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_alloc:
         cmp #PW_NMAX+1
@@ -25,18 +29,17 @@ pw_alloc:
         cmp #$0000
         beq @parm
         sta f:pw_n
-        jsr pw_bitmap           ; the header, then the bitmap, in PD_BUF
+        jsr pw_bitmap           ; the header, then the bitmap checked
         bcc @go
         rts
 @go:    lda #$0000
         sta f:pw_got
-        lda f:pw_bmap
-        inc a
-        sta f:pw_k
+        jsr pw_first
 @scan:  lda f:pw_k
         cmp f:pw_tot
         bcs @full
-        jsr pw_mask             ; X: its byte; A: its bit (set: free)
+        jsr pw_bit              ; X: its byte; A: its bit (set: free)
+        bcs @x
         M8
         and f:PD_BUF_L,x
         M16
@@ -56,36 +59,20 @@ pw_alloc:
         inc a
         sta f:pw_k
         bra @scan
-@full:  lda #$0048              ; (PD_BUF as read: nothing written)
+@full:  lda #$0048              ; (nothing written)
         sec
-        rts
+@x:     rts
 @parm:  lda #$0053
         sec
         rts
 @mark:  lda #$0000              ; each one used (its bit clear)
-        sta f:pw_i
-@m:     lda f:pw_i
-        asl a
-        tax
-        lda f:pw_new,x
-        jsr pw_mask
-        M8
-        eor #$FF
-        and f:PD_BUF_L,x
-        sta f:PD_BUF_L,x
-        M16
-        lda f:pw_i
-        inc a
-        sta f:pw_i
-        cmp f:pw_n
-        bne @m
-        lda f:pw_bmap           ; and the bitmap written
-        jmp pd_wblk
+        jmp pw_apply
 
-; pw_free: the A blocks in pw_new (1 to PW_NMAX) marked free in unit
-; pd_unit's bitmap, and the bitmap written. Each must be past the bitmap
-; and inside the volume, all checked before any is touched: $5A,
-; nothing written. A block free already stays free. Carry and A as
+; pw_free: the A blocks in pw_new (1 to PW_FREEMAX) marked free in unit
+; pd_unit's bitmap. Each must be past the bitmap's last block and inside
+; the volume, all checked before any is touched: $5A, nothing written.
+; Then bitmap block by bitmap block, ascending, each touched written
+; once (pw_apply). A block free already stays free. Carry and A as
 ; pw_alloc's.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_free:
@@ -103,54 +90,129 @@ pw_free:
         asl a
         tax
         lda f:pw_new,x
-        cmp f:pw_tot            ; inside the volume,
-        bcs @bad
-        cmp f:pw_bmap           ; and past the bitmap
-        beq @bad
-        bcc @bad
+        jsr pw_inside
+        bcs @x
         lda f:pw_i
         inc a
         sta f:pw_i
         cmp f:pw_n
         bne @c
-        lda #$0000              ; then each one's bit set
+        lda #$0001              ; then each one's bit set (pw_new's)
+        jmp pw_apply
+@parm:  lda #$0053
+        sec
+@x:     rts
+
+; Block A a data block of the volume pw_vol read: inside it, past the
+; bitmap's last block. Carry clear; carry set, A = $5A.
+; Entry A16 I16; exit A16 I16.
+pw_inside:
+        cmp f:pw_tot
+        bcs @bad
+        pha
+        lda f:pw_bmap
+        clc
+        adc f:pw_nb
+        dec a                   ; (the bitmap's last block: below A)
+        cmp 1,s
+        pla                     ; (carry kept)
+        bcc @ok
+@bad:   lda #$005A
+        sec
+        rts
+@ok:    clc
+        rts
+
+; pw_k := the volume's first data block (pw_bmap + pw_nb).
+; Entry A16 I16; exit A16 I16.
+pw_first:
+        lda f:pw_bmap
+        clc
+        adc f:pw_nb
+        sta f:pw_k
+        rts
+
+; The pw_n blocks in pw_new (A bit 1 clear) or pw_tk (set), checked
+; already, marked used (A bit 0 clear) or free (set), one bitmap block at a time,
+; ascending: each one touched is written (pd_wblk) before the next is
+; read, so a cut between two writes leaves whole bitmap blocks, old or
+; new. Carry clear, A = 0; carry set, A = pd_blk's or pd_wblk's error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_apply:
+        sta f:pw_op
+        lda #$0000
+        sta f:pw_j
+@blk:   lda #$0000
         sta f:pw_i
-@f:     lda f:pw_i
+@l:     lda f:pw_i
         asl a
         tax
-        lda f:pw_new,x
-        jsr pw_mask
+        lda f:pw_op
+        and #$0002
+        beq @new
+        lda f:pw_tk,x
+        bra @got
+@new:   lda f:pw_new,x
+@got:   pha
+        xba                     ; its bitmap block: this one?
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        and #$000F
+        eor f:pw_j
+        beq @this
+        pla
+        bra @n
+@this:  pla
+        jsr pw_bit
+        bcs @x
+        sta f:pw_s1             ; (its mask)
+        lda #$0001
+        sta f:pw_bmd
+        lda f:pw_op
+        and #$0001
+        bne @set
         M8
+        lda f:pw_s1
+        eor #$FF
+        and f:PD_BUF_L,x
+        bra @put
+@set:   M8
+        lda f:pw_s1
         ora f:PD_BUF_L,x
-        sta f:PD_BUF_L,x
+@put:   sta f:PD_BUF_L,x
         M16
-        lda f:pw_i
+@n:     lda f:pw_i
         inc a
         sta f:pw_i
         cmp f:pw_n
-        bne @f
-        lda f:pw_bmap
-        jmp pd_wblk
-@bad:   lda #$005A              ; (PD_BUF as read: nothing written)
-        sec
-        rts
-@parm:  lda #$0053
-        sec
-        rts
+        bne @l
+        jsr pw_bmflush          ; (this bitmap block written, if touched)
+        bcs @x
+        lda f:pw_j
+        inc a
+        sta f:pw_j
+        cmp f:pw_nb
+        beq @end
+        brl @blk
+@end:   lda #$0000
+        clc
+@x:     rts
 
-; The volume's bitmap in PD_BUF, after pw_vol's header, checked by
-; pw_sane. Carry clear; carry set, A = the error.
+; The volume's bitmap checked (pw_sane), after pw_vol's header: its
+; first block in PD_BUF, none changed yet. Carry clear; carry set, A =
+; the error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_bitmap:
         jsr pw_vol
         bcc @rd
         rts
-@rd:    lda f:pw_bmap
-        jsr pd_blk
-        bcc @ok
-        lda f:pd_ferr
-        rts
-@ok:    jmp pw_sane
+@rd:    lda #$0000
+        sta f:pw_bmd
+        lda #$FFFF              ; (none held)
+        sta f:pw_bmb
+        jmp pw_sane
 
 ; The volume header (block 2 of unit pd_unit) into pw_tot, pw_bmap and
 ; pw_nb. Carry set, A = $5A when it can't be the volume's: its storage
@@ -391,37 +453,56 @@ sc_wrblk:
         and #$00FF
         rts
 
-; The bitmap in PD_BUF can be this volume's: every block to the bitmap's
-; own (the boot blocks, the volume directory, the bitmap) marked used.
-; Carry clear; carry set, A = $5A.
+; The bitmap can be this volume's: every block to its bitmap's last
+; (the boot blocks, the volume directory, the bitmap's own blocks)
+; marked used, across the bitmap blocks. Carry clear; carry set, A = $5A
+; or a read's error.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 pw_sane:
-        lda #$0000
-        sta f:pw_k
+        jsr pw_first
 @l:     lda f:pw_k
-        jsr pw_mask
+        beq @ok
+        dec a
+        sta f:pw_k
+        jsr pw_bit
+        bcs @x
         M8
         and f:PD_BUF_L,x
         M16
         and #$00FF
-        bne @bad
-        lda f:pw_k
-        cmp f:pw_bmap
-        beq @ok
-        inc a
-        sta f:pw_k
-        bra @l
+        beq @l
+        lda #$005A
+        sec
+@x:     rts
 @ok:    clc
         rts
-@bad:   lda #$005A
-        sec
-        rts
 
-; Block A's bit in a one-block bitmap: X = its byte (A / 8), A = its
-; mask (bit 7 the first block of the byte).
+; Block A's bit: its bitmap block (pw_bmap + A / 4096) in PD_BUF
+; (pw_bmload), X = its byte there, A = its mask. Carry set, A = a read's
+; or a write's error.
+; Entry A16 I16; exit A16 I16. Y clobbered.
+pw_bit:
+        sta f:pw_bk
+        xba
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        and #$000F
+        clc
+        adc f:pw_bmap
+        jsr pw_bmload
+        bcs @x
+        lda f:pw_bk
+        jmp pw_mask
+@x:     rts
+
+; Block A's bit in its bitmap block: X = its byte ((A & 4095) / 8), A =
+; its mask (bit 7 the first block of the byte).
 ; Entry A16 I16; exit A16 I16. Y clobbered.
 pw_mask:
         pha
+        and #$0FFF
         lsr a
         lsr a
         lsr a
@@ -431,12 +512,45 @@ pw_mask:
         tay
         lda pw_bits & $FFFF,y   ; (DBR = $FF)
         and #$00FF
+        clc
+        rts
+
+; Bitmap block A (a block number) into PD_BUF: the one held, changed and
+; unwritten (pw_bmd), written first when it's another (pw_bmflush);
+; read through pd_blk, so not again when PD_BUF holds it. Carry clear;
+; carry set, A = the error.
+; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
+pw_bmload:
+        sta f:pw_bmn
+        cmp f:pw_bmb
+        beq @rd
+        jsr pw_bmflush
+        bcs @x
+        lda f:pw_bmn
+        sta f:pw_bmb
+@rd:    lda f:pw_bmn
+        jsr pd_blk
+        bcc @x
+        lda f:pd_ferr
+@x:     rts
+
+; The bitmap block held (pw_bmb), if changed (pw_bmd), written. Carry
+; clear, A = 0; carry set, A = pd_wblk's error.
+; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
+pw_bmflush:
+        lda f:pw_bmd
+        beq @ok
+        lda #$0000
+        sta f:pw_bmd
+        lda f:pw_bmb
+        jmp pd_wblk
+@ok:    clc
         rts
 
 ; pw_need blocks free on the handle's volume (a 'w' open's first
 ; allocation, U12, audit A5: save() counts first), pw_need consumed. 0:
-; not counted. Carry clear; carry set, A = $48 (nothing written), or
-; pw_bitmap's error.
+; not counted. Counted across the bitmap blocks, up to pw_need. Carry
+; clear; carry set, A = $48 (nothing written), or pw_bitmap's error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_room:
         lda f:pw_need
@@ -451,13 +565,15 @@ pw_room:
         rts
 @go:    lda #$0000
         sta f:pw_got
-        lda f:pw_bmap
-        inc a
-        sta f:pw_k
-@l:     lda f:pw_k
+        jsr pw_first
+@l:     lda f:pw_got
+        cmp f:pw_n
+        bcs @ok
+        lda f:pw_k
         cmp f:pw_tot
-        bcs @end
-        jsr pw_mask
+        bcs @no
+        jsr pw_bit
+        bcs @x
         M8
         and f:PD_BUF_L,x
         M16
@@ -470,30 +586,30 @@ pw_room:
         inc a
         sta f:pw_k
         bra @l
-@end:   lda f:pw_got
-        cmp f:pw_n
-        bcs @ok
-        lda #$0048
+@no:    lda #$0048
         sec
-        rts
+@x:     rts
 @ok:    clc
         rts
 
-; Block A marked used in the bitmap in PD_BUF? Carry clear; carry set
-; when free (or past the volume).
+; Block A marked used in the volume's bitmap? Carry clear; carry set,
+; A = $2E when free (or past the volume: another disk, pw_ident's rule),
+; or a read's error.
 ; Entry A16 I16; exit A16 I16. A, X, Y clobbered.
 pw_used:
         cmp f:pw_tot
         bcs @no
-        jsr pw_mask
+        jsr pw_bit
+        bcs @x
         M8
         and f:PD_BUF_L,x
         M16
         and #$00FF
         bne @no
         clc
-        rts
-@no:    sec
+@x:     rts
+@no:    lda #$002E
+        sec
         rts
 
         .assert * <= $FFF000, "pdbitmap.s runs into the bridge"
