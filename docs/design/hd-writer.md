@@ -86,6 +86,19 @@ fenced.
   reads and writes.
 - **"Past the bitmap"** means past its *last* block (`pw_bmap + pw_nb - 1`)
   everywhere, `pw_nextok` included (reviewer #2.1).
+- **The bound is the volume's total** (lead #8): `sc_sz` = min(STATUS
+  size, 65,535, the header's total at the scan). A volume short of its
+  partition is writable; a failed STATUS is size 0, nothing reachable.
+- **Write-protect is the ROM's answer** (lead's #10 ruling). The drive
+  model ends a WRITE to a locked image in CHECK CONDITION, sense key DATA
+  PROTECT, ASC 27h (`src/scsi/disk.rs` `writable`). The card ROM
+  (341-0437-A) then returns ProDOS **$27**, not $2B, from its WRITE BLOCK,
+  and its STATUS byte is `$F8` locked or not (measured, mailbox #10, #18;
+  the ROM routine wasn't traced). So a locked hard disk is Errno 5:
+  'w' at the open, 'a' at its close, nothing written either way.
+- **The bitmap fence** (U2b, reviewer #13, lead #16): in a writer's
+  session `pd_wblk` refuses `$5A` for blocks 0-1 and the bitmap's blocks
+  unless `pw_bmflush` writes them, for floppies and hard disks alike.
 
 ## Consequences
 
