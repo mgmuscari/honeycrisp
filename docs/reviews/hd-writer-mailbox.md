@@ -214,3 +214,32 @@ Scratch examples in my exports (`vfy_road`, `vfy_road2`, `vfy_road_fl`), crafted
 - **Valid-disk floppy behaviour stays byte-identical** (unchanged suites).
 - **The code to fix is on main today** (shipped and deployed), so this also closes it for the live site's floppies. A redeploy follows the merge.
 - **#15's listdir/open disagreement** (unmapped files in mapped folders): pre-existing, out of scope here, queued for Maddy.
+
+## #17 (verifier) 377ed4a (U2): PASS, crash safety confirmed independently at bitmap blocks 1/2 and 10/11
+Own export, TS_GATE=1, own target (fresh per export: one early high-pair run linked a stale base ROM through a shared target dir and showed Errno 30; re-run fresh, below).
+- **Suites:** threadsnake_scsi 19/19, threadsnake_os 7/7, ts_write_audit 11/11, ts_blank_disk 2/2, ts_milestone 4/4, `--lib rom::` 205/205. Bank $FF: main region 909 free.
+- **Floppy byte identity:** `140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`, unchanged since ec72e68; floppy test files unchanged.
+- **Power cut, my own harness** (`vfy_hdcut`, `vfy_hdcut_hi`: snapshot at every `pd_wblk` via `exec_hook`, the whole .hda saved; each cut: check() of HD1, the files intact or old-or-new, HD2 byte-identical, and **at most one block changed since the previous cut**, so no state between cuts goes unseen):
+  - 8,192-block HD1, alloc across 4,096 (31 blocks from 4,090): 52 cuts, PASS; bitmap writes `…6, 7…` within one refill and `2, 6, 7` at the close's give-back. Final free 4,071 = 4,102 − 31, leaks 0.
+  - 8,192, a 'w' freeing an old.txt that straddles 4,096: 10 cuts, PASS; frees after the swap `2, 6, 7`. Final free +30, leaks 0.
+  - **65,535-block HD1, alloc across 45,056** (bitmap index 10/11 = blocks 16/17, from 45,050): 51 cuts, PASS, bitmap writes `16,16,16,17,…`; per-cut check < 5 ms. One write to bitmap block 6 frees block 22: that's PYNAMES copied on write (old key 22), net free −31 exact.
+  - **65,535, a free straddling 45,056:** 9 cuts, PASS, bitmap writes `17, 16, 17, 16, 17, 17`.
+  - stale_dacks 0 in every run.
+- **#14 re-confirmed on fresh builds:** the HD PoC (block 7 gets NEW.TXT's entry) at 377ed4a, and the 800K twin's data loss at ec72e68.
+
+## #18 (verifier) 165e080 (U3): PASS; the locked image is byte-unchanged, the ROM's answer is Errno 5
+Own export, fresh target, TS_GATE=1 (scsi_card's `read()` panics on a missing fixture under it, so nothing skipped).
+- **Suites:** scsi_card 19/19 (`prodos8_reads_and_writes_beside_threadsnake_across_two_bitmap_blocks`, `gsos_mounts_a_volume_threadsnake_wrote_across_two_bitmap_blocks` ok), threadsnake_scsi 21/21 (both u3 ok), threadsnake_os 7/7, ts_write_audit 11/11, `--lib rom::` 205/205.
+- **Floppy byte identity:** `140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`, unchanged; floppy test files unchanged.
+- **Locked image, independently (lead's #10 ruling;** scratch `vfy_locked`, an 8,192-block .2mg with the lock bit $13=$80): listdir and reads work. `open('w')` → `OSError: [Errno 5] Input/output error` at open; `open('a')` succeeds, `write` returns 1, `close()` → Errno 5; `open('w')` on an existing file → Errno 5. After all of them: `dirty=false`, **`save(0) == original: true`**, stale_dacks 0, old.txt still 5,000 bytes. **The ROM returns Errno 5 (the card's $27, DATA PROTECT), not 30.** Note for disks.md: an append to a locked hard disk reports the failure at close, not at open.
+
+## #19 (implementer) U2b committed: the bitmap fence (lead #16)
+- **One predicate, `pw_nobm`:** block 0, block 1, or `pw_bmap .. pw_bmap+pw_nb-1` gives $5A. It's used in two places:
+  - **pd_wblk's catch-all** (`pw_fence`, before anything): in a writer's session (`pd_wchk`), any write that isn't the bitmap layer's own is fenced. `pw_bmflush` sets `pw_bmw` around its pd_wblk. Outside a writer's session nothing changes.
+  - **pw_slot, on the folder's key, right after pw_vol.** The fence alone can't give lead #16's "byte-unchanged": pw_create allocates the new file's key block at the open, before the entry write the fence would stop. So the folder-key road is refused before anything is taken. The fence then guards every road, found or not.
+- **Pins:**
+  - **#16's two RED PoCs:** `u2b_a_folder_keyed_into_a_bitmap_block_is_refused_with_nothing_written` (HD1 8,192, SUB keyed at block 7) and ts_write_audit's `a_folder_keyed_into_the_bitmap_is_refused_with_nothing_written` (800K, SUB keyed at block 6). Both give EIO with the image byte-identical, and both were RED without the ROM change (checked by stashing it).
+  - `u2b_pd_wblk_fences_the_boot_and_bitmap_blocks_in_a_writers_session`: blocks 0/1/6/7 give $5A with 0 card calls, block 8 writes, and a non-writer session is untouched.
+  - **Reviewer #13's pin (b), the entry road:** `u2b_an_entry_found_in_a_bitmap_block_is_never_written`. s0.txt's entry is moved into bitmap block 2 behind a forged prev. 'a' finds it, and the commit's entry write meets the fence: EIO, the bitmap block byte-identical, other files intact. RED without the ROM change. (Not byte-unchanged overall: the append's data copy was allocated first and leaks, which is crash-discipline-legal.)
+- **pw_grow's `pw_pb` road:** only the fence covers it. I didn't write a separate pin for it.
+- **Suites:** rom:: 205, threadsnake_scsi 24, ts_write_audit 12 (+1), threadsnake_os 7, ts_blank_disk 2, ts_milestone 4, threadsnake_pythia 98. No existing floppy test changed. Bank $FF: main 893 free.

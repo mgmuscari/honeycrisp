@@ -542,9 +542,61 @@ pw_bmflush:
         beq @ok
         lda #$0000
         sta f:pw_bmd
+        lda #$0001              ; (the bitmap layer's own: past the fence)
+        sta f:pw_bmw
         lda f:pw_bmb
-        jmp pd_wblk
+        jsr pd_wblk
+        php
+        pha
+        lda #$0000
+        sta f:pw_bmw
+        pla
+        plp
+        rts
 @ok:    clc
+        rts
+
+; ---- the bitmap fence (hd-writer U2b: reviewer #13, lead #16) ---------
+; Only the bitmap layer writes a bitmap block, and nothing in a writer's
+; session writes a boot block, however a pointer off the disk led there.
+
+; pd_wblk's: in a writer's session (pd_wchk), a write not the bitmap
+; layer's (pw_bmw) to block A must pass pw_nobm. Carry clear, A kept;
+; carry set, A = $5A.
+; Entry A16 I16; exit A16 I16.
+pw_fence:
+        pha
+        lda f:pw_bmw
+        bne @ok
+        lda f:pd_wchk
+        beq @ok
+        pla
+        jmp pw_nobm
+@ok:    pla
+        clc
+        rts
+
+; Block A neither a boot block (0, 1) nor one of the bitmap's (pw_bmap ..
+; pw_bmap + pw_nb - 1, pw_vol's): carry clear, A kept. Else carry set,
+; A = $5A.
+; Entry A16 I16; exit A16 I16.
+pw_nobm:
+        cmp #2
+        bcc @bad
+        cmp f:pw_bmap
+        bcc @ok
+        pha
+        lda f:pw_bmap
+        clc
+        adc f:pw_nb
+        dec a                   ; (the bitmap's last block)
+        cmp 1,s                 ; (>= A: one of them)
+        pla
+        bcs @bad
+@ok:    clc
+        rts
+@bad:   lda #$005A
+        sec
         rts
 
 ; pw_need blocks free on the handle's volume (a 'w' open's first

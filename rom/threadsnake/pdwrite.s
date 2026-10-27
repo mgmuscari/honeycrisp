@@ -74,6 +74,7 @@ pw_bmd   = pw_base + $A4    ; its bits changed and not yet written (1)
 pw_bmn   = pw_base + $A6    ; pw_bmload: the one wanted
 pw_bk    = pw_base + $A8    ; pw_bit: the block
 pw_op    = pw_base + $AA    ; pw_apply: bit 0 set (free), bit 1 pw_tk's list
+pw_bmw   = pw_base + $AC    ; pw_bmflush's write under way (U2b: the fence)
 pw_pyl   = $033500          ; and its Python name: the length,
 pw_pyn   = $033502          ; and up to 255 characters (in the gap after
                             ; TS_STATE_END, outside pw_crpy's stash)
@@ -140,7 +141,7 @@ pw_tk    = $033682          ; they stay leaked), and which (PW_TKMAX words,
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_bmb && pw_op + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_bmb && pw_bmw + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -799,7 +800,8 @@ pw_dirhd:
 ; block it came from (the key block's 0), each next one inside the
 ; volume and of the directory's kind (pw_nextok). Carry set, A = $49 when
 ; there is none, $27 for a chain past PD_DIRMAX or one that breaks a
-; rule (nothing written), pw_vol's $5A, or pd_blk's error.
+; rule (nothing written), pw_vol's $5A (and pw_nobm's: a folder keyed at
+; a boot or bitmap block, U2b), or pd_blk's error.
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pw_slot:
         jsr pw_wonly            ; (#107: outside a writer's session, $27)
@@ -808,8 +810,11 @@ pw_slot:
 @w:     jsr pw_vol              ; (the total and the bitmap, for the rules)
         bcc @v
         rts
-@v:     lda f:pd_dkey
-        sta f:pw_heb
+@v:     lda f:pd_dkey           ; (U2b: a folder keyed at a boot or bitmap
+        jsr pw_nobm             ; block: refused before anything is taken)
+        bcc @v2
+        rts
+@v2:    sta f:pw_heb
         lda #PD_DIRMAX
         sta f:pw_t
         lda #$0000              ; (the block it came from: none)

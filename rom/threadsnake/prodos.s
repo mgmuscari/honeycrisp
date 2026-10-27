@@ -745,7 +745,11 @@ pd_blk:
 ; short, or the read-back not what was written).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
 pd_wblk:
-        pha                     ; (1,s: the block)
+        jsr pw_fence            ; (hd-writer U2b: in a writer's session,
+        bcc @f                  ; a boot or bitmap block only from the
+        sta f:pd_ferr           ; bitmap layer: $5A, nothing written)
+        rts
+@f:     pha                     ; (1,s: the block)
         jsr tc_forget           ; (the track buffer's copy: gone first)
         M8
         lda #$FF                ; (PD_BUF is no longer a block read)

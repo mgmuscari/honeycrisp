@@ -672,3 +672,103 @@ fn u3_a_locked_hard_disk_refuses_a_threadsnake_write() {
     assert_eq!(r.m.scsi_mut().unwrap().save(0).unwrap().unwrap(), locked_2mg(&v));
     assert_eq!(say(&mut r, "print(open('/a.txt').read(), end='')"), "a\n", "still read");
 }
+
+// ---- U2b: the bitmap fence (reviewer #13, verifier #14, lead #16)
+
+/// Verifier #14's forgery: the root's SUB entry keyed at block `to`, whose
+/// bytes become a folder's key block (prev/next 0, $E3 "SUB", 27 0D, slot
+/// 1 free).
+fn forge_sub_into(v: &mut [u8], to: usize) {
+    let e = (1..13).map(|s| 2 * 512 + 4 + 39 * s).find(|&e| v[e] >> 4 == 0xD && &v[e + 1..e + 4] == b"SUB").expect("SUB");
+    v[e + 0x11] = to as u8;
+    v[e + 0x12] = (to >> 8) as u8;
+    let b = to * 512;
+    v[b..b + 4].fill(0);
+    v[b + 4] = 0xE3;
+    v[b + 5..b + 8].copy_from_slice(b"SUB");
+    v[b + 0x23] = 0x27;
+    v[b + 0x24] = 0x0D;
+    v[b + 0x2B] = 0;
+}
+
+/// Lead #16 pin (a): a folder keyed at the second bitmap block (a forged
+/// header there): a create in it is refused (EIO), the image byte for
+/// byte as it was; nothing else was ever at risk.
+#[test]
+fn u2b_a_folder_keyed_into_a_bitmap_block_is_refused_with_nothing_written() {
+    let mut v = build(&[file("keep.txt", "kept\n"), Node::Dir("sub".into(), vec![file("s.txt", "s\n")])], "HD1", 8192).unwrap();
+    forge_sub_into(&mut v, 7);
+    let hda = honeycrisp::scsi::apm::from_volumes(&[v]).unwrap();
+    let Some(mut r) = repl(vec![(0, hda.clone())]) else { return };
+    prime(&mut r);
+    let out = say(&mut r, "f = open('/sub/new.txt', 'w'); n = f.write('x' * 2000); f.close()");
+    assert!(out.starts_with(EIO), "{out}");
+    assert!(!r.m.scsi_mut().unwrap().dirty(0), "nothing written");
+    assert!(r.m.scsi_mut().unwrap().save(0).unwrap().unwrap() == hda);
+}
+
+/// Lead #16, the fence itself: in a writer's session, pd_wblk writes no
+/// boot block and no bitmap block but the bitmap layer's own (pw_bmflush):
+/// $5A, the card not called. Outside a writer's session it's untouched.
+#[test]
+fn u2b_pd_wblk_fences_the_boot_and_bitmap_blocks_in_a_writers_session() {
+    let s = syms();
+    let v = vol(8192);
+    let Some(mut r) = repl(vec![(0, honeycrisp::scsi::apm::from_volumes(&[v]).unwrap())]) else { return };
+    prime(&mut r);
+    assert!(!wcall(&mut r, &s, 3, "pw_vol_l", 0).1);
+    let fenced = |r: &mut Repl, block: u16| {
+        use honeycrisp::cpu::Bus;
+        r.call(s["pd_begin_l"], 0, 20_000_000).unwrap();
+        poke16(r, s["pd_wchk"], 1);
+        poke16(r, s["pd_unit"], 3);
+        for (i, b) in data(9).iter().enumerate() {
+            Bus::write(&mut r.m.sys, s["PD_BUF_L"] + i as u32, *b);
+        }
+        let mut calls = 0;
+        let c = r.call_hook(s["pd_wblk_l"], block, 400_000_000, s["sc_enter"] & 0xFFFF, |_| calls += 1).unwrap();
+        r.call(s["pd_done_l"], 0, 20_000_000).unwrap();
+        ((c.a, c.p & 1 != 0), calls)
+    };
+    for b in [0u16, 1, 6, 7] {
+        assert_eq!(fenced(&mut r, b), ((0x5A, true), 0), "block {b}");
+    }
+    assert!(!r.m.scsi_mut().unwrap().dirty(0), "nothing written");
+    assert_eq!(fenced(&mut r, 8).0, (0, false), "a data block");
+    assert_eq!(hd_wblk(&mut r, &s, 3, 7, &data(4)).0, (0, false), "outside a writer's session: untouched");
+}
+
+/// Reviewer #13 pin (b), the entry road: sub's chain runs on into the
+/// second bitmap block (its prev forged), where s0.txt's entry has been
+/// moved. 'a' on s0.txt finds it there (the read walk checks prev links
+/// only), and the commit's entry write meets pd_wblk's fence: EIO, the
+/// bitmap block byte for byte as it was, the other files intact.
+#[test]
+fn u2b_an_entry_found_in_a_bitmap_block_is_never_written() {
+    let sub: Vec<Node> = (0..11).map(|i| file(&format!("s{i}.txt"), "s\n")).collect();
+    let mut v = build(&[file("keep.txt", "kept\n"), Node::Dir("sub".into(), sub)], "HD1", 8192).unwrap();
+    let map = w16(&v, 2, 4 + 0x23);
+    let key = Volume::new(&v).lookup("sub").unwrap().key;
+    assert_eq!(w16(&v, key, 2), 0, "sub's key block is full and its only block");
+    let e = (1..13).map(|s| key * 512 + 4 + 39 * s).find(|&e| v[e] >> 4 != 0 && &v[e + 1..e + 1 + (v[e] & 15) as usize] == b"S0.TXT").unwrap();
+    let ent: Vec<u8> = v[e..e + 39].to_vec();
+    v[e] = 0; // (moved: its slot free)
+    let bm2 = map + 1;
+    v[key * 512 + 2] = bm2 as u8;
+    v[key * 512 + 3] = (bm2 >> 8) as u8;
+    let b = bm2 * 512;
+    v[b] = key as u8; // its prev: forged
+    v[b + 1] = (key >> 8) as u8;
+    v[b + 2..b + 4].fill(0);
+    v[b + 4..b + 43].copy_from_slice(&ent);
+    let before = v.clone();
+    let Some(mut r) = hd_repl(&v) else { return };
+    assert_eq!(say(&mut r, "print(open('/sub/s0.txt').read(), end='')"), "s\n", "found there");
+    let out = say(&mut r, "f = open('/sub/s0.txt', 'a'); n = f.write('more'); f.close()");
+    assert!(out.starts_with(EIO), "{out}");
+    let after = part(&mut r, 0);
+    assert!(after[b..b + 512] == before[b..b + 512], "the bitmap block as it was");
+    let va = Volume::new(&after);
+    assert_eq!(va.read(&va.lookup("keep.txt").unwrap()), b"kept\n");
+    assert_eq!(va.read(&va.lookup("sub/s1.txt").unwrap()), b"s\n");
+}

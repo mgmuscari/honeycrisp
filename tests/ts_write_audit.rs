@@ -317,3 +317,30 @@ fn a3_a_5_25_swapped_mid_write_says_the_disk_changed() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+// ---- hd-writer U2b: the bitmap fence (reviewer #13, verifier #14, lead #16)
+
+/// The floppy twin of verifier #14's PoC: the root's SUB keyed at the
+/// bitmap (block 6), a folder's header forged there. Before the fence a
+/// create in it wrote its entry into the bitmap and later writes cost
+/// files; now it's refused (EIO) with the image byte for byte as it was.
+#[test]
+fn a_folder_keyed_into_the_bitmap_is_refused_with_nothing_written() {
+    let mut nodes = files(4, 3000);
+    nodes.push(Node::Dir("sub".into(), vec![Node::File("s.txt".into(), b"s\n".to_vec())]));
+    let mut img = build(&nodes, "THREE", BLOCKS_800K).unwrap();
+    let bm = word(&img, 2, 4 + 0x23);
+    let e = (1..13).map(|s| 2 * 512 + 4 + 39 * s).find(|&e| img[e] >> 4 == 0xD && &img[e + 1..e + 4] == b"SUB").expect("SUB");
+    set_word(&mut img, e / 512, e % 512 + 0x11, bm);
+    let b = bm * 512;
+    img[b..b + 4].fill(0);
+    img[b + 4] = 0xE3;
+    img[b + 5..b + 8].copy_from_slice(b"SUB");
+    img[b + 0x23] = 0x27;
+    img[b + 0x24] = 0x0D;
+    img[b + 0x2B] = 0;
+    let mut r = boot(&img);
+    let out = say(&mut r, "f = open('/THREE/sub/new.txt', 'w'); n = f.write('x' * 2000); f.close()");
+    assert!(out.starts_with(EIO), "{out}");
+    assert!(img_of(&mut r, true) == img, "nothing written");
+}
