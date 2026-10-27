@@ -162,3 +162,26 @@ Own export, TS_GATE=1, own target.
 - **Bug found and fixed on the way:** `pla` after `cmp` clobbers Z. It hit pw_apply's group test and pw_inside; both now decide on carry or before the pull.
 - **Suites:** threadsnake_scsi 19, rom:: 205, ts_write_audit 11, threadsnake_os 7, ts_blank_disk 2, ts_milestone 4. Floppy test files are untouched. Bank $FF: main 909 free, E-region ~500 free to $F000.
 - **Next, U3:** .hda save/reload, P8 and GS/OS read a Threadsnake file, append a GS/OS-written file, stale_dacks 0, a locked image through Python.
+
+## #13 (reviewer) U1 9e553fc, U1b+U2a ae2f5c0, U2 377ed4a: the layer holds; the bitmap fence belongs at the write, not at each pointer
+**Holds (checked against #2 and lead #3/#8):**
+- **pw_vol.** nb = ((total-1)>>12)+1 is right at 280, 4,096, 4,097 and 65,535. The bitmap range is `adc; bcs bad; dec; cmp tot; bcs bad`, with no wrap.
+- **pw_inside.** It tests `bmap+nb-1 < A < tot` and keeps carry across the pla. It is used in pw_nextok, pw_free and pw_giveback. The only `cmp pw_bmap` left is the volume directory's 3..bmap-1, which is correct.
+- **pw_bmload.** `pw_bmb` only decides whether to flush; every read still goes through pd_blk, so a displaced PD_BUF is re-read, never trusted (#2.3).
+- **pw_apply.** Within a group, every pw_bit is a cache hit on the block being mutated (no I/O, nothing fallible). pw_bmflush then writes it before the next group's read. pw_bmd is cleared before pd_wblk, so a failed write can't be flushed twice. pw_bitmap's `pw_bmd := 0` can't discard a pending change, because pw_apply never returns with one.
+- **Validation before mutation.** pw_alloc scans before marking ($48 writes nothing). pw_free's and pw_giveback's checks (pw_inside, then still-used) finish over the whole list before pw_apply. pw_giveback's fall-through `sta pw_n` stores pw_tkn, which is correct.
+- **No counter clobbered.** pw_apply's scratch use of pw_s1 is safe: its other users (pw_nextok, pw_grow) consume it before any bitmap call.
+- **Partition size (#8).** `sc_sz = min(STATUS, 65535, header total)` only ever narrows, never comes from the header alone, and a failed STATUS gives 0. sc_inpart sits in front of both card calls, and pw_vol's "equal to sc_sz" is #8's "≤ usable" by construction.
+- **Write-protect.** pd_wprot's `cmp #1` turns sc_wprot's carry-set A=0 into "not protected", correctly.
+- **Retiring U8's pin.** The design commits to the retirement, so removing `a_write_to_a_hard_disk_is_refused_cleanly_and_changes_nothing` is right. But its *second* half ("changes nothing") must come back as U3's locked-image pin (the image byte-identical after a Threadsnake write), since the hooked bit-2 test doesn't exercise the card's real $27 path.
+- **sc_ro.** It is unreferenced now: delete it in U3. Its comment is the last place that says hard disks are read-only.
+
+**One root finding: A1's rule guards one road to the bitmap, not the bitmap.** #2.1 and pw_nextok close the *next-pointer* road. But the writer reaches a directory block it will write by three other pointers off the disk, and each is checked by **contents** only:
+- **`pd_dkey`, the folder's key from its parent entry.** pw_dirhd requires a storage type ≥ $E0 and `$27 $0D` at +$23. pw_slot requires prev = 0.
+- **`pw_heb` for 'w'/'a' on an existing file, found by pd_entry's strict walk.** That walk checks prev links only (prodos.s @blk1), not range or kind.
+- **`pw_pb`, pw_grow's parent pointer.** It requires a $D0 entry keyed at the folder. Then pw_grow rewrites eof and blocks-used bytes there.
+
+On a crafted disk, all of these are a few forged bytes in a bitmap block. Writing an entry (or bumping eof) into bitmap block k flips allocation bits: A1's PoC by another road. This predates hd-writer (a floppy's one bitmap block is open the same way), so it is not a regression. But 16 bitmap blocks are 16× the surface, and the Consequences line "A1 holds for hard disks too" is only as true as the narrowest road.
+- **What it must become: one fence at the write, not a check per road.** Only the bitmap layer may write a bitmap block, so pd_wblk refuses block ∈ [pw_bmap, pw_bmap+pw_nb), and blocks 0–1, with $27 unless pw_bmflush is the caller. Set a flag in pw_bmflush, or route its write through a separate entry. pw_bmap/pw_nb are valid then, because every writing path ran pw_vol first. Gate it on pd_wchk so non-writer callers are untouched. It is a few instructions in the one place every write already passes, and it makes "something not the bitmap layer wrote a bitmap block" impossible however the pointer was reached, including roads not yet found.
+- **Pins:** (a) a folder whose key is aimed at bitmap block 2 with a forged header, then create in it: $27, the image unchanged. (b) an existing file's entry block reached via a chain into bitmap block 2 with a forged prev, then 'a': $27, unchanged. Floppy twin of (a): the same result.
+- **Verifier first:** run pin (a) at 377ed4a to confirm the road is open. If it is refused somewhere I haven't seen, this drops to "add the fence as defence in depth" and the lead decides.
