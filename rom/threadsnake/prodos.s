@@ -102,7 +102,7 @@ PD_BUF_L = $006C00          ; (bridge.s PD_BUF, long)
         LONG pd_done_l, pd_done
         LONG pd_begin_l, pd_begin
         LONG pd_blk_l, pd_blk
-        LONG pd_wblk_l, pd_wblk
+        LONG pd_wblk_l, pd_wblkf
         LONG pd_wprot_l, pd_wprot
         LONG vt_need_l, vt_need
         LONG vt_reset_l, vt_reset
@@ -744,12 +744,18 @@ pd_blk:
 ; the disk, $28 no disk, $27 I/O (its sector not found, the write cut
 ; short, or the read-back not what was written).
 ; Entry A16 I16; exit A16 I16. Everything but the VM registers clobbered.
-pd_wblk:
-        jsr pw_fence            ; (hd-writer U2b: in a writer's session,
-        bcc @f                  ; a boot or bitmap block only from the
-        sta f:pd_ferr           ; bitmap layer: $5A, nothing written)
+; pd_wblkf, the entry every writer calls (hd-writer U2b, reviewer #21):
+; in a writer's session, a boot or bitmap block is $5A, nothing written
+; (pw_fence). Only the bitmap layer (pw_bmflush) calls pd_wblk itself,
+; past the fence, so no flag exists for a stop to leave set; a lint pins
+; that (rom.rs only_the_bitmap_layer_calls_pd_wblk_past_the_fence).
+pd_wblkf:
+        jsr pw_fence
+        bcc pd_wblk
+        sta f:pd_ferr
         rts
-@f:     pha                     ; (1,s: the block)
+pd_wblk:
+        pha                     ; (1,s: the block)
         jsr tc_forget           ; (the track buffer's copy: gone first)
         M8
         lda #$FF                ; (PD_BUF is no longer a block read)

@@ -772,3 +772,25 @@ fn u2b_an_entry_found_in_a_bitmap_block_is_never_written() {
     assert_eq!(va.read(&va.lookup("keep.txt").unwrap()), b"kept\n");
     assert_eq!(va.read(&va.lookup("sub/s1.txt").unwrap()), b"s\n");
 }
+
+/// Reviewer #21: the fence keeps no state that a stop can leave behind.
+/// A KILL, Ctrl-C or reset inside the bitmap layer's own write once left
+/// its flag (pw_bmw, pw_base + $AC; bank $03 survives a reset) set, the
+/// fence open. With that word set, a writer's write to a bitmap block is
+/// still $5A, the card not called.
+#[test]
+fn u2b_the_fence_holds_whatever_a_stop_left_in_the_writers_state() {
+    let s = syms();
+    let Some(mut r) = repl(vec![(0, honeycrisp::scsi::apm::from_volumes(&[vol(8192)]).unwrap())]) else { return };
+    prime(&mut r);
+    assert!(!wcall(&mut r, &s, 3, "pw_vol_l", 0).1);
+    r.call(s["pd_begin_l"], 0, 20_000_000).unwrap();
+    poke16(&mut r, s["pd_wchk"], 1);
+    poke16(&mut r, s["pd_unit"], 3);
+    poke16(&mut r, s["pw_base"] + 0xAC, 1); // (the old flag's word)
+    let mut calls = 0;
+    let c = r.call_hook(s["pd_wblk_l"], 7, 400_000_000, s["sc_enter"] & 0xFFFF, |_| calls += 1).unwrap();
+    r.call(s["pd_done_l"], 0, 20_000_000).unwrap();
+    assert_eq!(((c.a, c.p & 1 != 0), calls), ((0x5A, true), 0));
+    assert!(!r.m.scsi_mut().unwrap().dirty(0));
+}

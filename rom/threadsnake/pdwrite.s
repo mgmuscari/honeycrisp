@@ -74,7 +74,6 @@ pw_bmd   = pw_base + $A4    ; its bits changed and not yet written (1)
 pw_bmn   = pw_base + $A6    ; pw_bmload: the one wanted
 pw_bk    = pw_base + $A8    ; pw_bit: the block
 pw_op    = pw_base + $AA    ; pw_apply: bit 0 set (free), bit 1 pw_tk's list
-pw_bmw   = pw_base + $AC    ; pw_bmflush's write under way (U2b: the fence)
 pw_pyl   = $033500          ; and its Python name: the length,
 pw_pyn   = $033502          ; and up to 255 characters (in the gap after
                             ; TS_STATE_END, outside pw_crpy's stash)
@@ -141,7 +140,7 @@ pw_tk    = $033682          ; they stay leaked), and which (PW_TKMAX words,
 pw_dat   = $033A00          ; the data block the file's end is in (512)
 pw_ix    = $033C00          ; the index block being filled (512)
 pw_mst   = $033E00          ; a tree's master block (512)
-        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_bmb && pw_bmw + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
+        .assert TS_STATE_END <= pw_pyl && pw_pyn + 256 <= pw_tkn && pw_tk + (PW_TKMAX+PW_NMAX)*2 <= pw_base && pw_new + PW_FREEMAX*2 <= pw_pmode && pd_wchk + 2 <= pw_bmb && pw_op + 2 <= pw_ctyp && pw_new + PW_NMAX*2 <= pw_ctyp && pw_pool + PW_NMAX*2 <= pw_ist && pw_fl + PW_FMAX*2 <= pw_ixj && pw_tent + 39 <= pw_vid && pw_vid + 20 <= pw_dat && pw_mst + 512 <= nm_heads, "pdwrite.s's state in bank $03"
 
         LONG pw_alloc_l, pw_alloc
         LONG pw_free_l, pw_free
@@ -292,7 +291,7 @@ pw_mkfile:
         cmp f:pd_dkey
         beq @one
         lda f:pd_dkey           ; (the header's block first)
-        jsr pd_wblk
+        jsr pd_wblkf
         bcc @k6
         rts
 @k6:    lda f:pw_heb
@@ -1842,7 +1841,7 @@ pw_commit:
         lda f:pw_stmp+2
         sta f:PD_BUF_L+$23,x
         lda f:pw_heb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         jsr pw_svent            ; (the entry as now on the disk)
         lda #$0000              ; (what was taken is the file's now)
@@ -1961,7 +1960,7 @@ pw_putdat:
         dex
         bpl @c
         lda f:pw_hblk
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda #$0000
         sta f:pw_dd
@@ -2006,7 +2005,7 @@ pw_putix:
         dex
         bpl @c
         lda f:pw_ixb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda #$0000
         sta f:pw_ixd
@@ -2042,7 +2041,7 @@ pw_putmst:
         dex
         bpl @c
         lda f:pw_hkey
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda #$0000
         sta f:pw_mstd
@@ -2942,7 +2941,7 @@ pw_grow:
         lda f:pw_heb
         sta f:PD_BUF_L
         lda f:pw_new
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda f:pw_heb            ; linked
         jsr pd_blk
@@ -2950,7 +2949,7 @@ pw_grow:
         lda f:pw_new
         sta f:PD_BUF_L+2
         lda f:pw_heb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda f:pw_pb             ; the parent's eof and blocks used
         jsr pd_blk
@@ -2970,7 +2969,7 @@ pw_grow:
         inc a
         sta f:PD_BUF_L+$13,x
         lda f:pw_pb
-        jsr pd_wblk
+        jsr pd_wblkf
         bcs @x
         lda f:pw_new
         sta f:pw_heb

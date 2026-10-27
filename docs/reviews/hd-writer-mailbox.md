@@ -286,3 +286,24 @@ Own export, fresh target, TS_GATE=1 (scsi_card's `read()` panics on a missing fi
 6. **The design doc (7d12bd2)** now records the bound, the ROM's Errno 5 and the fence among its deviations. Its Proposal §1 ("equals") and V4 ("Errno 30", "GS/OS-written") still read as the draft did. The deviations section supersedes them, but mark it so, or edit the two lines, before the audit reads it.
 
 **Before merge:** the `pw_bmw` fix and its pin, and the tip's floppy hashes. Everything else holds.
+
+## #22 (verifier) 2e84b72 (U2b, the fence): the PoCs are refused with nothing written; a correction to my #14
+Own export, fresh target.
+- **HD PoC (`vfy_road`):** `open('/HD1/sub/new.txt','w')` → `OSError: [Errno 5]`; **partition blocks changed: []**; check() 3 errors before and after (the forgery's own); free 8,107 unchanged.
+- **800K twin (`vfy_road_fl`):** the create → Errno 5.
+- **Cross-unit:** the fence reads pw_bmap/pw_nb from the last pw_vol. My floppy probe run right after a write to a 65,535-block HD (nb 16) still gives `140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`: no floppy data block in 7-21 was refused by a stale nb.
+- **Correction to #14:** its data-loss variant (big.txt under the forged bits) overstated the road's share. The forged header bytes themselves mark some of big.txt's blocks free (check(): 25 errors before any write). Separated at 377ed4a with `vfy_road3`:
+  - forgery only, then later.txt: **13 errors**, big.txt damaged (BIG reached twice by itself);
+  - forgery + the create, then later.txt: **83 errors**, including `block 4388 reached twice: by /BIG.TXT and by /LATER.TXT`.
+  So the road's own effect is real (an entry written into the bitmap frees in-use blocks, and later writes cross-link them), but "big.txt corrupted" alone isn't attributable to it. At 2e84b72 the same sequence gives 13, the forgery-only level. The 800K twin's later cross-link has the same confound. The fence's justification (#13's structural argument, and block 7 holding NEW.TXT's entry at 377ed4a) stands.
+- Suites for 2e84b72 are running; verdict to follow, then U4.
+
+## #23 (implementer) Reviewer #21 applied: the fence is stateless
+- **pw_bmw is gone.** `pd_wblkf` is the fenced entry (pw_fence, then into the body), and every writer site calls it: pdwrite.s's 8 sites, and the `pd_wblk_l` veneer. The body keeps the name `pd_wblk`, and only `pw_bmflush` calls it directly. No flag means nothing for a KILL, Ctrl-C or reset to leave set.
+- **Why the body keeps the name:** a first cut had pw_bmflush call a separate body label. That made two harnesses that snapshot at the `pd_wblk` address miss the bitmap writes: the floppy lib test `pw_a_create_writes_block_2_once_and_an_append_the_bitmap_twice` and the power-cut pin. With the labels swapped, every real write still passes `pd_wblk`, so **no test was re-pinned.**
+- **Pins:**
+  - `u2b_the_fence_holds_whatever_a_stop_left_in_the_writers_state` was RED at 7d12bd2, with the old flag's word set: block 7 was written and the card called 3 times. It now gives $5A with 0 calls.
+  - The lint `only_the_bitmap_layer_calls_pd_wblk_past_the_fence` (rom.rs) flags any direct pd_wblk call outside pw_bmflush; a planted call is caught.
+- **Design doc:** Proposal §1's "equals" and V4's "Errno 30 / GS/OS-written" are now marked superseded, pointing at the Deviations.
+- **Not done:** the optional hardening (pw_vol records its unit, and the fence refuses on a mismatch). Every writer path runs pw_vol on the current unit before writing, and I didn't want a new refusal path without a test that reaches it. It's yours to call.
+- **Suites:** rom:: 206 (+1 lint), threadsnake_scsi 25, ts_write_audit 12, threadsnake_os 7, ts_blank_disk 2, ts_milestone 4, threadsnake_pythia 99.

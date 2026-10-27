@@ -542,17 +542,8 @@ pw_bmflush:
         beq @ok
         lda #$0000
         sta f:pw_bmd
-        lda #$0001              ; (the bitmap layer's own: past the fence)
-        sta f:pw_bmw
-        lda f:pw_bmb
-        jsr pd_wblk
-        php
-        pha
-        lda #$0000
-        sta f:pw_bmw
-        pla
-        plp
-        rts
+        lda f:pw_bmb            ; (the bitmap layer's own: pd_wblk, past
+        jmp pd_wblk             ; the fence, pd_wblkf)
 @ok:    clc
         rts
 
@@ -560,14 +551,12 @@ pw_bmflush:
 ; Only the bitmap layer writes a bitmap block, and nothing in a writer's
 ; session writes a boot block, however a pointer off the disk led there.
 
-; pd_wblk's: in a writer's session (pd_wchk), a write not the bitmap
-; layer's (pw_bmw) to block A must pass pw_nobm. Carry clear, A kept;
-; carry set, A = $5A.
+; pd_wblk's: in a writer's session (pd_wchk), block A must pass pw_nobm
+; (pd_wblkf's; the bitmap layer calls pd_wblk, past this). Carry clear, A
+; kept; carry set, A = $5A.
 ; Entry A16 I16; exit A16 I16.
 pw_fence:
         pha
-        lda f:pw_bmw
-        bne @ok
         lda f:pd_wchk
         beq @ok
         pla

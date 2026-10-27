@@ -30,7 +30,9 @@ directory code keep their logic; they call the bitmap layer as now.
 
 1. **`pw_vol`** accepts a hard-disk unit (`SC_FIRST`..`VT_UNITS`-1,
    `defs.s`) whose header total equals that unit's partition size, as
-   U8's unit table records it. Floppy units keep their exact totals.
+   U8's unit table records it. *(Superseded: "equals" became "at most
+   min(size, 65,535)", from STATUS at the scan; see Deviations, lead #8.)*
+   Floppy units keep their exact totals.
    It computes **`pw_nb`** = ⌈total / 4096⌉ (1..16), and requires
    `pw_bmap ≥ 3` and `pw_bmap + pw_nb ≤ total`. Otherwise $5A, nothing
    written.
@@ -97,8 +99,10 @@ fenced.
   the ROM routine wasn't traced). So a locked hard disk is Errno 5:
   'w' at the open, 'a' at its close, nothing written either way.
 - **The bitmap fence** (U2b, reviewer #13, lead #16): in a writer's
-  session `pd_wblk` refuses `$5A` for blocks 0-1 and the bitmap's blocks
-  unless `pw_bmflush` writes them, for floppies and hard disks alike.
+  session `pd_wblk` refuses `$5A` for blocks 0-1 and the bitmap's blocks,
+  for floppies and hard disks alike. Writers call the fenced entry
+  `pd_wblkf`; only `pw_bmflush` calls `pd_wblk` itself, past the fence, so
+  no flag exists for a stop to leave set (reviewer #21; a lint pins it).
 
 ## Consequences
 
@@ -152,8 +156,10 @@ fenced.
      .hda;
    - ProDOS 8 and GS/OS then read it (the existing GS/OS-from-HD fixture
      lists it);
-   - a GS/OS-written file is appended from Threadsnake;
+   - a GS/OS-written file is appended from Threadsnake; *(superseded:
+     a ProDOS 8-written file, and GS/OS mounts the volume; mailbox #15)*
    - write-protect refuses: Errno 30 from the device, not from `sc_ro`;
+     *(superseded: this card's answer is $27, Errno 5; see Deviations)*
    - `stale_dacks` stays 0.
 5. **U4, the agent:** Pythia, with a hard disk attached, saves and
    imports a program on `/HD1`, using the mock model in the existing
