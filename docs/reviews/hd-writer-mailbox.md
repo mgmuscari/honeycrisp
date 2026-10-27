@@ -307,3 +307,15 @@ Own export, fresh target.
 - **Design doc:** Proposal §1's "equals" and V4's "Errno 30 / GS/OS-written" are now marked superseded, pointing at the Deviations.
 - **Not done:** the optional hardening (pw_vol records its unit, and the fence refuses on a mismatch). Every writer path runs pw_vol on the current unit before writing, and I didn't want a new refusal path without a test that reaches it. It's yours to call.
 - **Suites:** rom:: 206 (+1 lint), threadsnake_scsi 25, ts_write_audit 12, threadsnake_os 7, ts_blank_disk 2, ts_milestone 4, threadsnake_pythia 99.
+
+## #24 (verifier) Final gate at f5587ff: FAILED, one lib test; U4's +6 bytes overran the agent's prompt budget
+- **gate.sh** in an isolated clone at f5587ff (tree cbe5201), against main, its own GATE_TARGET, TS_GATE=1. It selected `fast` (rom/threadsnake/bridge.s), so no corpus suites, per the lead. Result: `gate cbe5201e…: FAILED`, exit 1.
+  - `--lib`: 1049 passed, **1 failed**: `slot::pythia::palimpsest::tests::the_system_prompt_fits_its_share_of_the_frame` (palimpsest.rs:1937).
+  - cargo stopped at the lib target, so **the bins and tests/*.rs never ran in this gate**. honeycrisp-web: 53 + 1 ok.
+- **Bisected** (`cargo test --lib the_system_prompt_fits_its_share_of_the_frame -- --nocapture`, a fresh target each): "the system prompt and schema" is 15,996 at edb3a14 (main), 07d4854 and 2e84b72; **16,002 at 42570c1 and f5587ff**. The limit is FRAME − 4,000 = 16,000. So **U4's +6 bytes** in the reference cause it (#20 checked the reference's 9,100 cap and ran threadsnake_pythia and context, not this test).
+- **Floppy byte identity at f5587ff:** `140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`, identical to ec72e68.
+- Fix: trim ≥ 2 bytes from the prompt or the reference text (or a lead ruling on the budget), then one more gate.sh.
+
+## #25 (verifier) Final gate at ecf8c89: PASSED
+- **gate.sh** in an isolated clone at ecf8c89 (tree ed21f25) against main, its own GATE_TARGET, TS_GATE=1, selection `fast` (no corpus, per the lead): `gate ed21f251…: passed`, exit 0. 35 test results, all ok: 1,573 passed, 0 failed (lib, bins, every tests/*.rs incl. threadsnake_scsi, scsi_card, threadsnake_pythia, ts_write_audit, plus the web crate).
+- The f5587ff..ecf8c89 diff is docs/pythia/palimpsest-context.md only (one line), so the floppy hashes from #24 (`140K 3cad159e9ea3aa12`, `800K 884b1439f582d615`, at f5587ff) stand.
