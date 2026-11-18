@@ -216,6 +216,24 @@ try {
     check("the typed example changed the screen", after !== before, `${before} → ${after}`);
     await shot("manual-typeit.png");
   }
+  // ---- 7. A phone: the window fits; no card pushes the page sideways ----------
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await cdp("Page.navigate", { url: `${origin}/#manual/threadsnake` });
+  await until("the page", LOADED);
+  await until("the manual on a phone", `() => { const s = (${SHOWN})(); return s?.title ? s : null; }`);
+  const wide = [];
+  for (const e of HOME) {
+    await page$(`async (id) => { location.hash = "#manual/" + id; }`, e.id);
+    await sleep(150);
+    for (let i = 0; i < STACKS[e.id].cards.length; i++) {
+      const r = await page$(`async () => { const w = document.getElementById("win-manual").getBoundingClientRect(), c = document.getElementById("manual-card");
+        return { left: w.left, right: w.right, over: c.scrollWidth - c.clientWidth, vw: innerWidth }; }`);
+      if (r.left < 0 || r.right > r.vw || r.over > 1) wide.push(`${e.id} ${i + 1}: ${JSON.stringify(r)}`);
+      await nav("next");
+    }
+  }
+  check("on a phone every card fits the screen's width", wide.length === 0, wide.slice(0, 5).join("; "));
+  await shot("manual-phone.png");
   check("no page errors", errors.length === 0, errors.slice(0, 5).join(" | "));
 } catch (e) {
   console.log(`FAIL ${e.message}`);
