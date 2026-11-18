@@ -241,7 +241,10 @@ function rich(s) {
 }
 
 function codeBlock(b) {
-  const pre = ui.el("pre", { class: `code ${b.lang}` }, ui.el("code", {}, b.code));
+  // A row per line, so a long one wraps under itself (indented) instead of
+  // scrolling the box sideways; copying still gives one line per row.
+  const rows = b.code.split("\n").map((l) => ui.el("span", { class: "ln" }, l || "\u200b"));
+  const pre = ui.el("pre", { class: `code ${b.lang}` }, ui.el("code", {}, rows));
   if (b.lang !== "python") return pre;
   const said = ui.el("span", { class: "said", role: "status" });
   const type = ui.button("Type It", () => {

@@ -402,12 +402,15 @@ body.mobile #win-library { width: auto; height: auto; }
 .mcard li { margin-bottom: var(--u); }
 .mcard code, .mcard pre { font: 13px/1.35 ui-monospace, Menlo, Monaco, "Courier New", monospace; }
 .mcard :not(pre) > code { padding: 0 2px; border: 1px dotted #000; }
-.mcard pre { margin: 0 0 calc(3 * var(--u)); padding: calc(3 * var(--u)) calc(4 * var(--u)); border: var(--u) solid #000; overflow-x: auto; white-space: pre; }
+.mcard pre { margin: 0 0 calc(3 * var(--u)); padding: calc(3 * var(--u)) calc(4 * var(--u)); border: var(--u) solid #000; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* A wrapped line continues 2 columns in: off the 4-space grid, so it reads as a continuation, not a nested line. */
+.mcard pre .ln { display: block; padding-left: 2ch; text-indent: -2ch; }
 .mcard pre.python { box-shadow: var(--u) var(--u) 0 #000; }
 .mcard pre.text { background: #000; color: #fff; }
 .mcard .codewrap { margin-bottom: calc(4 * var(--u)); }
-/* The card's line height mustn't reach its buttons: at --u 1.5 it is taller than a button. */
-.mcard .btn { line-height: 0; }
+/* A card's buttons are the page's buttons: the card's 15px/1.45 type
+   mustn't reach them (at --u 1.5 its line box is taller than a button). */
+.mcard .btn { font: 14px monospace; line-height: normal; }
 .mcard .typeit { display: flex; align-items: center; gap: calc(4 * var(--u)); margin-top: calc(2 * var(--u)); }
 .mcard .typeit .said { font-size: 13px; }
 .mcard aside { margin: 0 0 calc(4 * var(--u)); padding: calc(3 * var(--u)) calc(5 * var(--u)); border: var(--u) solid #000; border-left-width: calc(4 * var(--u)); }

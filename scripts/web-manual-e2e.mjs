@@ -140,6 +140,10 @@ try {
         const h = (await shown()).hash;
         if (h !== `#manual/${e.id}/${want.id}`) bad.push(`${e.id} card ${i + 1}: address ${h}`);
       }
+      // Code wraps, never scrolls sideways: Safari with always-on scroll
+      // bars laid the Type It button over a sideways-scrolling code box.
+      const sideways = await page$(`async () => [...document.querySelectorAll("#manual-card pre")].filter((p) => p.scrollWidth > p.clientWidth + 1).length`);
+      if (sideways) bad.push(`${e.id} card ${i + 1}: ${sideways} code box(es) scroll sideways`);
       // Each in-manual link: its target exists (the page's own resolve).
       const links = await page$(`async () => [...document.querySelectorAll("#manual-card a.go")].map((a) => a.getAttribute("href"))`);
       for (const h of links) {
