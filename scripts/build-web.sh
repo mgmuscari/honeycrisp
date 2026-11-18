@@ -48,6 +48,7 @@ stamp dist/web/main.js "s|\"\./harddisk.js\"|\"./harddisk.js?v=$V\"|g" "harddisk
 stamp dist/web/main.js "s|\"\./modem.js\"|\"./modem.js?v=$V\"|g" "modem.js"
 stamp dist/web/main.js "s|\"\./manual.js\"|\"./manual.js?v=$V\"|g" "manual.js"
 stamp dist/web/harddisk.js "s|\"\./blank.js\"|\"./blank.js?v=$V\"|g" "harddisk.js's blank.js"
+stamp dist/web/manual.js "s|\"\./ui.js\"|\"./ui.js?v=$V\"|g" "manual.js's ui.js"
 stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
 stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
 # Every relative module import must carry the stamp: a cached old module
