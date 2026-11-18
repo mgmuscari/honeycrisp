@@ -509,7 +509,7 @@ Next: [3200 colours](#show3200)
 
 - `pixels`: 32,000 bytes, 200 lines of 320-mode pixels.
 - `palettes`: 6,400 bytes, 16 `$0RGB` colours for each line, 2 bytes each (low byte first: green and blue, then red).
-- `frames`: how long to show it; 0 means until a key, which it takes. Ctrl-C raises KeyboardInterrupt.
+- `frames`: how long to show it; 0 means until a key. A key ends it early either way, and it takes that key. Ctrl-C raises KeyboardInterrupt.
 
 ```python
 import iigs
@@ -519,9 +519,10 @@ for y in range(200):
     pal[y * 32 + 3] = 15 - y * 16 // 200
 
 px = bytearray([0x11]) * 32000
-iigs.show3200(px, pal, 180)
-iigs.text()
+iigs.show3200(px, pal, 180); iigs.text()
 ```
+
+The last line does both at once: typed on separate lines, the next line's first key would end the picture, and be taken.
 
 Next: [3200 colours: the rules](#show3200-rules)
 

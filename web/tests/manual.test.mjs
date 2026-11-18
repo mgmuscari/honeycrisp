@@ -175,6 +175,26 @@ for (const [id, s] of Object.entries(STACKS)) {
     }
   });
 
+  // Type It types ahead: the whole block goes in while its first lines run.
+  // A call that ends on a key, or takes the keyboard, would eat the next
+  // line's first key (show3200 ate `iigs.text()`'s i: Maddy, 2026-11-18),
+  // so it must be the block's last line, or in a def called last.
+  test(`${id}: nothing in a Type It block reads keys before more is typed`, () => {
+    const KEYS = /show3200\(|\.run\(|getpass\(|events\(True\)|\binput\(/;
+    for (const c of s.cards) {
+      for (const b of c.blocks.filter((b) => b.type === "code" && b.lang === "python")) {
+        const L = b.code.split("\n").filter((l) => l.trim());
+        L.forEach((l, i) => {
+          if (!KEYS.test(l) || i === L.length - 1) return;
+          // Inside a def: it runs when called, not as it's typed.
+          const def = L.slice(0, i).reverse().find((x) => !/^\s/.test(x));
+          if (/^\s/.test(l) && def && /^(async\s+)?def /.test(def)) return;
+          assert.fail(`${c.id}: "${l.trim()}" reads keys, then ${L.length - 1 - i} more line(s) are typed into it`);
+        });
+      }
+    }
+  });
+
   test(`${id}: every card fits on a card (or nearly)`, () => {
     for (const c of s.cards) assert.ok(lines(c) <= 40, `${c.id}: ${lines(c)} lines`);
   });
