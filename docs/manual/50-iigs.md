@@ -513,16 +513,18 @@ Next: [3200 colours](#show3200)
 
 ```python
 import iigs
-pal = bytearray(6400)
+px = bytearray(i * 17 for i in range(16) for _ in range(10)) * 200
+pal = bytearray(x for i in range(16) for x in (0, i)) * 200
+rows = [bytearray(g << 4 | i % 16 for i in range(32)) for g in range(16)]
 for y in range(200):
-    pal[y * 32 + 2] = y * 16 // 200
-    pal[y * 32 + 3] = 15 - y * 16 // 200
+    pal[y * 32:y * 32 + 32:2] = rows[y * 16 // 200][y % 16:y % 16 + 16]
 
-px = bytearray([0x11]) * 32000
-iigs.show3200(px, pal, 180); iigs.text()
+iigs.show3200(px, pal, 600); iigs.text()
 ```
 
-The last line does both at once: typed on separate lines, the next line's first key would end the picture, and be taken.
+Sixteen bands across the screen, each in its own colour on every line: red rises left to right, green top to bottom, and blue steps on every line. That's 3,200 different colours at once. Building the palettes takes about 4 seconds; the picture stays 10 seconds, or until a key.
+
+The last line does both calls at once: typed on separate lines, the next line's first key would end the picture, and be taken.
 
 Next: [3200 colours: the rules](#show3200-rules)
 
