@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "honeycrisp"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cpal",
  "eframe",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "honeycrisp-web"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "honeycrisp",
  "serde_json",
