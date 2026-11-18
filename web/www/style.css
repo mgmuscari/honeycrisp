@@ -406,6 +406,8 @@ body.mobile #win-library { width: auto; height: auto; }
 .mcard pre.python { box-shadow: var(--u) var(--u) 0 #000; }
 .mcard pre.text { background: #000; color: #fff; }
 .mcard .codewrap { margin-bottom: calc(4 * var(--u)); }
+/* The card's line height mustn't reach its buttons: at --u 1.5 it is taller than a button. */
+.mcard .btn { line-height: 0; }
 .mcard .typeit { display: flex; align-items: center; gap: calc(4 * var(--u)); margin-top: calc(2 * var(--u)); }
 .mcard .typeit .said { font-size: 13px; }
 .mcard aside { margin: 0 0 calc(4 * var(--u)); padding: calc(3 * var(--u)) calc(5 * var(--u)); border: var(--u) solid #000; border-left-width: calc(4 * var(--u)); }

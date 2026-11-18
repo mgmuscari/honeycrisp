@@ -216,6 +216,20 @@ try {
     check("the typed example changed the screen", after !== before, `${before} → ${after}`);
     await shot("manual-typeit.png");
   }
+  // ---- 6b. Type It's label stays inside its button, at both pixel sizes ------
+  // (the card's line height once made it taller than the button at --u 1.5).
+  const spill = [];
+  for (const [w, h] of [[1440, 900], [880, 560]]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: false });
+    await page$(`async () => { location.hash = "#manual/threadsnake/help"; }`);
+    await sleep(400);
+    const r = await page$(`async () => { const b = document.querySelector("#manual-card .typeit .btn"); if (!b) return null;
+      const o = b.getBoundingClientRect(), i = b.querySelector(".t").getBoundingClientRect();
+      return { o: [o.top, o.bottom, o.left, o.right], i: [i.top, i.bottom, i.left, i.right] }; }`);
+    if (!r || r.i[0] < r.o[0] || r.i[1] > r.o[1] || r.i[2] < r.o[2] || r.i[3] > r.o[3]) spill.push(`${w}x${h}: ${JSON.stringify(r)}`);
+  }
+  check("Type It's label fits inside its button", spill.length === 0, spill.join("; "));
+
   // ---- 7. A phone: the window fits; no card pushes the page sideways ----------
   await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await cdp("Page.navigate", { url: `${origin}/#manual/threadsnake` });
