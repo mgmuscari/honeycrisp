@@ -56,7 +56,7 @@ let card = false;
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get leds() { return ledsShown; }, get ledsSeen() { return ledsSeen; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get leds() { return ledsShown; }, get ledsSeen() { return ledsSeen; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; }, get typing() { return typed.q.length; }, get shr() { return emu ? emu.shr() : null; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -1876,11 +1876,16 @@ if (S.remember) store.loadFiles().then((f) => { if (!emu) { Object.assign(files,
 
 /** The address bar follows the card shown (#manual/stack/card), so a card
  * can be linked to; the page opens there. */
+let hashTimer = 0;
 function setHash(h) {
   if (h === null) return;
-  history.replaceState(null, "", h || location.pathname + location.search);
+  // Settled, not per card: Chrome ignores a burst of replaceState calls.
+  clearTimeout(hashTimer);
+  hashTimer = setTimeout(() => history.replaceState(null, "", h || location.pathname + location.search), h ? 250 : 0);
 }
 function openManual(where = "") {
   return manual.open({ type: typeText, onMove: setHash }, where);
 }
-if (location.hash.startsWith("#manual")) openManual(location.hash.replace(/^#manual\/?/, ""));
+const manualHash = () => { if (location.hash.startsWith("#manual")) openManual(location.hash.replace(/^#manual\/?/, "")); };
+addEventListener("hashchange", manualHash);
+manualHash();

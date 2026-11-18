@@ -388,7 +388,7 @@ body.mobile #win-library { width: auto; height: auto; }
 /* The manual: a HyperCard stack. Chrome in the pixel font; a card's text
    is real text, so it selects, finds and reads aloud. Black on white,
    card ruled off from the navigation bar below it, as HyperCard's was. */
-#win-manual { display: flex; flex-direction: column; width: min(calc(300 * var(--u)), calc(100vw - 16px)); height: min(calc(250 * var(--u)), calc(100vh - 60px)); }
+#win-manual { display: flex; flex-direction: column; width: min(calc(330 * var(--u)), calc(100vw - 16px)); height: min(calc(250 * var(--u)), calc(100vh - 60px)); }
 #win-manual > * { flex: none; }
 #win-manual > .mcard {
   flex: 1 1 0; min-height: 0; overflow: auto; outline: none;
@@ -430,7 +430,7 @@ body.mobile #win-library { width: auto; height: auto; }
 .mbar .btn.arrow { width: calc(20 * var(--u)); }
 .mbar .btn:disabled { opacity: .35; }
 .mbar .where { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-align: center; }
-.mbar input { width: calc(60 * var(--u)); height: calc(13 * var(--u)); font: 13px monospace; border: var(--u) solid #000; border-radius: 0; padding: 0 calc(3 * var(--u)); background: #fff; user-select: text; }
+.mbar input { width: calc(52 * var(--u)); height: calc(13 * var(--u)); font: 13px monospace; border: var(--u) solid #000; border-radius: 0; padding: 0 calc(3 * var(--u)); background: #fff; user-select: text; }
 body.mobile #win-manual { width: auto; height: calc(100dvh - 40px); }
 body.mobile .mbar { flex-wrap: wrap; padding-right: calc(4 * var(--u)); }
 body.mobile .mbar input { font-size: 16px; flex: 1 1 calc(60 * var(--u)); }

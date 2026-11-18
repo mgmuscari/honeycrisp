@@ -218,10 +218,13 @@ async function load() {
     if (!r.ok) throw new Error(`manual/${f}: ${r.status}`);
     return r.text();
   };
-  const index = parseIndex(await get("index.md"));
+  const all = parseIndex(await get("index.md"));
   const stacks = {};
-  await Promise.all(index.map(async (e) => { stacks[e.id] = parseStack(await get(e.file), e.id); }));
-  return { index, stacks, nav: new Navigator(stacks) };
+  // A stack that won't load is left off the Home card, not the whole manual.
+  await Promise.all(all.map(async (e) => {
+    try { stacks[e.id] = parseStack(await get(e.file), e.id); } catch (err) { console.warn(err.message); }
+  }));
+  return { index: all.filter((e) => stacks[e.id]), stacks, nav: new Navigator(stacks) };
 }
 
 function rich(s) {
