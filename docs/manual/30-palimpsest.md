@@ -19,7 +19,7 @@ Palimpsest is the ROM Honeycrisp runs when you haven't chosen one of Apple's. It
 - [Command list](#commands)
 - [Looking at memory](#examine) · [Dumping a range](#dump)
 - [Changing memory](#deposit) · [Running code](#call)
-- [A first program](#first-program)
+- [A first machine-code program](#first-program)
 - [Info and clock](#info) · [Tone and demo](#demos)
 
 ### Disks and the machine
@@ -226,11 +226,11 @@ The code runs in 6502 emulation mode. When it returns, the monitor prints a new 
 
 > Note: the built-in help writes this as `ADDR G`, with a space. Don't type the space: `300 G` first shows the row at `300`, then calls the address *after* that row (`$308`).
 
-Next: [A first program](#first-program)
+Next: [A first machine-code program](#first-program)
 
 ---
 
-## A first program {#first-program}
+## A first machine-code program {#first-program}
 
 This prints the letter A through COUT, then returns:
 

@@ -228,7 +228,7 @@ Next: [KILL](#kill)
 
 On **Palimpsest**, KILL also **resets the machine**. The agent's code had full control and could ignore any gentler stop, so this is the one that can't be ignored. Every variable is lost, yours included, and Threadsnake starts fresh.
 
-To stop the agent's running code and keep your variables, press **Ctrl-C** instead: its code stops with `KeyboardInterrupt`, and the session goes on.
+To stop the agent's running code without a reset, press **Ctrl-C** instead: its code stops and the session ends at `>>>`. No `except` in its code catches it. Your variables and everything the agent defined stay.
 
 After a KILL the card stays dead:
 - on the desktop, until you press Reset (F12);
@@ -247,7 +247,7 @@ The session's answer is the agent's last hand-back message.
 | To | Use | Resets? |
 |---|---|---|
 | use the machine for a while | Take Over (F4) | no |
-| stop its code, keep going | Ctrl-C | no |
+| stop its code and the session, keep the variables | Ctrl-C | no |
 | finish | End (F3) | no |
 | stop it now, no questions | KILL (F5) | Palimpsest: yes |
 

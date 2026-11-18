@@ -33,6 +33,8 @@ Click **Power On** in the machine's window (or Machine > Power On). Sound starts
 
 With no ROM chosen, Honeycrisp boots **Palimpsest**, its own ROM, to Threadsnake's `>>>` prompt. See [Palimpsest](30-palimpsest) and [Threadsnake](40-threadsnake).
 
+New here? A first ten minutes: [try `6 * 7` at >>>](40-threadsnake#start), then [draw on super hi-res](50-iigs#drawing), then [get the deck library](60-deck#get-deck) and open a window.
+
 What is in the machine (ROM, memory, accelerator, disks, board, hard disks) is listed above the button while it is off.
 
 To turn it off: Machine > Power Off, the **Power Off** button, or the window's close box. If a disk or hard disk was written to, you are asked whether to save it first; Cancel keeps the machine running.

@@ -22,6 +22,10 @@ It follows CPython 3.13 closely: the same syntax, the same error lines, the same
 ### Differences and limits
 - [What's different](#differences), [speed](#speed)
 
+### Next steps
+- [Drawing on super hi-res](50-iigs#drawing), [the mouse](50-iigs#mouse)
+- [Your first deck window](60-deck#first-window)
+
 ---
 
 ## Getting to >>> {#start}
@@ -38,7 +42,7 @@ monitor() GOES TO THE * MONITOR
 >>>
 ```
 
-Threadsnake needs 384 KB of RAM. On a smaller machine it prints `THREADSNAKE NEEDS 384K` and leaves you at the `*` monitor.
+Threadsnake needs 512 KB of RAM. On a smaller machine it prints `THREADSNAKE NEEDS 512K` and leaves you at the `*` monitor.
 
 `monitor()` takes you to [Palimpsest's monitor](30-palimpsest). Its `Y` command brings you back to `>>>` with your variables as you left them.
 
@@ -143,7 +147,7 @@ With a ProDOS disk in the drive, `save('hello')` writes the buffer to the disk a
 
 > Note: `run()` clears every global, `prog` included. Keep a program's source in a file on disk if you want it back.
 
-Next: [stopping a program](#ctrl-c)
+Next: draw something with [the iigs module](50-iigs#drawing), or carry on with the language: [stopping a program](#ctrl-c)
 
 ---
 

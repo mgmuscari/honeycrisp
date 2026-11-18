@@ -25,7 +25,7 @@ deck draws a desktop of windows on super hi-res (320 or 640) and calls your func
 deck isn't in the ROM. It comes on its own disk, volume **DECK**.
 
 - **On the web:** File ▸ Disk Library…, then Insert on **deck**.
-- **In the desktop app's launcher:** tick "Deck library in drive 2".
+- **In the desktop app's launcher:** tick "Library disk in drive 2 (import deck; import socket, ssl)".
 
 Then, at `>>>`:
 
