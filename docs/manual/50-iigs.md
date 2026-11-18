@@ -497,7 +497,7 @@ for t in range(120):
 iigs.text()
 ```
 
-For speed, write a whole palette with one [poke](#peek-poke) of 32 bytes at `0xE19E00 + 32 * n` (each entry low byte first). examples/sprites.py animates a star field this way.
+For speed, write a whole palette with one [poke](#peek-poke) of 32 bytes at `0xE19E00 + 32 * n` (each entry low byte first). `import sprites`, on the Examples disk in the [Disk Library](10-desktop#library), animates a star field this way.
 
 Next: [3200 colours](#show3200)
 
@@ -537,7 +537,7 @@ Next: [3200 colours: the rules](#show3200-rules)
 - When it returns, the picture stays on the screen, but only lines 184-199 keep their right colours.
 - While [events](#events) are being captured, `frames=0` waits forever: the capture has the key. Stop the capture first, or give it frames.
 
-examples/show3200.py builds a rainbow of nearly 3200 colours (the palettes take about 12 seconds to build in Python).
+`import show3200`, on the Examples disk in the [Disk Library](10-desktop#library), shows diagonal rainbows of nearly 3200 colours (its palettes take a while to build in Python; any key ends it).
 
 Next: [Hi-res](#hires)
 
@@ -585,7 +585,7 @@ scribble()
 
 Hold the button to draw; Ctrl-C stops it. The machine draws no pointer of its own: draw one yourself, as [deck](60-deck) does. In text and hi-res, `mouse()` gives the last super hi-res position and the live button.
 
-examples/paint.py is this with lines between the points.
+`import paint`, on the Examples disk in the [Disk Library](10-desktop#library), is this with lines between the points.
 
 Next: [The keyboard](#keyboard)
 
@@ -775,7 +775,7 @@ Next: [Sound: the rules](#sound-rules)
 - Once voices have played, `print('\a')` rings Threadsnake's own bell (440 Hz for 12 frames on voice 0), so music isn't cut off by it.
 - Don't poke the sound chip ($C03C-$C03F) while voices play: their timing writes to the same registers.
 
-examples/sonata.py plays Mozart in two voices while a picture cycles and the mouse plays a third.
+`import sonata`, on the Examples disk in the [Disk Library](10-desktop#library), plays Mozart in two voices while a picture cycles and the mouse plays a third.
 
 Next: [Memory](#peek-poke)
 
@@ -1047,12 +1047,15 @@ Next: [Example programs](#examples)
 
 ## Example programs {#examples}
 
-These are in the source's `examples/` folder. Put one on a disk ([Making a disk](#make-disk)) and `import` it.
+File › Disk Library… has an **Examples** disk ([Disk Library](10-desktop#library)). Put it in a drive and `import` one by name:
 
 - **paint.py**: draw with the mouse; any key clears.
 - **sprites.py**: eight compiled-sprite balls over a palette-cycled star field, 30 updates a second.
 - **sonata.py**: Mozart's K.545 in two background voices over a cycling picture; hold the button to play a third voice.
-- **show3200.py**: a 3200-colour rainbow.
-- **minesweeper**: a game built on [deck](60-deck).
+- **show3200.py**: a 3200-colour rainbow; any key ends it.
+- **deckdemo.py**: three [deck](60-deck) windows. Needs the deck disk in the other drive.
+- **https.py**: a page over TLS. Needs [the modem](70-network#need) on and the deck disk in the other drive.
+
+The library also has **Minesweeper**, a game built on [deck](60-deck), and **Bluesky** (see [Networking](70-network#demos)).
 
 Back to [Contents](#contents)

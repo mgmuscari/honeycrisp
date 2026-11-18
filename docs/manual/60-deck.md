@@ -545,6 +545,6 @@ Minesweeper is a deck game in the Disk Library, and Help ▸ Getting Started wal
 
 Click a cell to uncover it. Press **f** (or the FLAG button) to switch to flagging, and click to place a flag. **n** or NEW starts a new game. The close box ends it.
 
-Its source, examples/minesweeper/MINES.py, is a good model: one custom widget (`Board`) that paints cells and takes clicks and keys, a Label for status, two Buttons, and `on_key` for the shortcuts.
+Its source, MINES.PY on the Minesweeper disk, is a good model (open it with `open()` or list it at `>>>`): one custom widget (`Board`) that paints cells and takes clicks and keys, a Label for status, two Buttons, and `on_key` for the shortcuts.
 
 Back to [Contents](#contents)

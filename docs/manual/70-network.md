@@ -452,17 +452,11 @@ Next: [The demos](#demos)
 
 ## The demos {#demos}
 
-Two example programs come with the source, in `examples/modem_demo`:
+Two demos are in the [Disk Library](10-desktop#library):
 
-- **`https.py`** fetches example.com over verified TLS, using `socket` and `ssl`, and shows the status, a few headers, the page's title and its size.
-- **`bsky.py`** shows Bluesky's own profile and its five latest posts, from the public API with no login, using `http`. It takes about half a minute.
+- **`https.py`**, on the **Examples** disk, fetches example.com over verified TLS, using `socket` and `ssl`, and shows the status, a few headers, the page's title and its size.
+- **`bsky.py`**, the **Bluesky** disk, shows Bluesky's own profile and its five latest posts, from the public API with no login, using `http`. It takes about half a minute.
 
-To run them, make a disk from the folder:
-
-```sh
-honeycrisp-disk examples/modem_demo net.po
-```
-
-Put `net.po` in drive 1 and the library disk in drive 2, turn the modem on, then type `import https` or `import bsky`.
+Put that disk in drive 1 and the deck disk (it also carries `socket`, `ssl`, `http` and `json`) in drive 2, turn the modem on, then type `import https` or `import bsky`.
 
 Back to [Contents](#contents)

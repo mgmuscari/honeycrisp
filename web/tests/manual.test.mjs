@@ -195,6 +195,12 @@ for (const [id, s] of Object.entries(STACKS)) {
     }
   });
 
+  // The web page can't reach the source tree: an example program is on a
+  // Disk Library disk (scripts/pack-examples.sh), never "in examples/".
+  test(`${id}: no card sends a reader to the source's examples/ folder`, () => {
+    for (const c of s.cards) assert.doesNotMatch(c.text, /examples\//, `${c.id} points at examples/`);
+  });
+
   test(`${id}: every card fits on a card (or nearly)`, () => {
     for (const c of s.cards) assert.ok(lines(c) <= 40, `${c.id}: ${lines(c)} lines`);
   });
