@@ -8,7 +8,8 @@ stack window (Help › Honeycrisp Manual); on GitHub it reads as Markdown.
 ## Files
 
 One file per **stack**, named `NN-id.md` (`10-desktop.md`). `NN` orders the
-stacks on the Home card; `id` (`desktop`) is how other stacks link to it.
+stacks on the Home card; links name a stack by its file name or its `id`
+(`10-desktop` and `desktop` both work).
 `index.md` is not a stack: it lists the stacks in order, one per line, as
 `- [Title](NN-id.md) — one-line blurb`.
 
