@@ -20,8 +20,9 @@ cat > dist/web/RELEASE.md <<EOF
 
 ## What this is
 
-A static site: \`index.html\`, eight ES-module scripts, a stylesheet, a favicon,
-and \`pkg/\` (the emulator compiled to WebAssembly plus its JS glue). No server
+A static site: \`index.html\`, its ES-module scripts, a stylesheet, a favicon,
+\`manual/\` (the user manual's Markdown, which the page fetches from its own
+origin) and \`pkg/\` (the emulator compiled to WebAssembly plus its JS glue). No server
 code, no build step on the host. A Content-Security-Policy meta tag limits
 scripts to the page's own origin, and connections to it plus the model endpoint
 a visitor names for Pythia (HTTPS, or localhost); with Pythia unused, the page
@@ -38,6 +39,7 @@ firmware, assembled inside the wasm at startup. No Apple ROM is shipped.
 2. **Serve the files as they are, at any path.** Every reference is relative;
    keep \`pkg/\` beside \`index.html\`. Replace the whole folder on update.
 3. **MIME types:** \`.js\` → \`text/javascript\` (required: ES modules),
+   \`.md\` → any text type (the manual reads it as text),
    \`.wasm\` → \`application/wasm\` (recommended: faster start, no console
    warning), \`.svg\` → \`image/svg+xml\`, \`.css\` → \`text/css\`.
 4. **No special headers.** COOP/COEP are not needed. If the host adds its own
@@ -55,6 +57,10 @@ firmware, assembled inside the wasm at startup. No Apple ROM is shipped.
   without clicking the screen first.
 - The console shows no errors; the network panel shows only the site itself.
 - Help → Where to Get ROMs and Software: the links open in new tabs.
+- Help → Honeycrisp Manual: the Home card shows eight stacks; open one and
+  turn a card with the arrows. Power on, open Threadsnake › help() and dir(),
+  click **Type It**: \`help(len)\` is typed at the prompt and answered.
+- Open \`#manual/threadsnake/start\` directly: the manual opens on that card.
 - On a phone: one column, the screen first, a key row under it. Tap
   **keyboard**, type \`print(6*7)\` and Return: \`42\`. Tap ctrl then c at
   the prompt: Threadsnake's KeyboardInterrupt. The Menu button opens the
