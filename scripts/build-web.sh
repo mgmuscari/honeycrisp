@@ -20,10 +20,13 @@ if command -v wasm-opt >/dev/null; then
     wasm-opt -O3 --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue dist/web/pkg/honeycrisp_web_bg.wasm -o dist/web/pkg/honeycrisp_web_bg.wasm
 fi
 cp -R web/www/. dist/web/
+# The manual's stacks (docs/manual/; its README is the format, not a stack).
+mkdir dist/web/manual
+for f in docs/manual/*.md; do [ "$(basename "$f")" = README.md ] || cp "$f" dist/web/manual/; done
 # Stamp every reference with a version from the files' contents, so a
 # returning visitor's cache can't pair an old main.js with a new wasm. Each
 # rewrite must happen exactly once; a renamed file fails the build.
-V=$(cat dist/web/*.js dist/web/*.css dist/web/*.html dist/web/pkg/* | shasum | cut -c1-10)
+V=$(cat dist/web/*.js dist/web/*.css dist/web/*.html dist/web/pkg/* dist/web/manual/* | shasum | cut -c1-10)
 stamp() { # file, perl substitution, what it is
     n=$(perl -0 -i -pe "\$n += ($2); END { print STDERR \$n+0 }" "$1" 2>&1 >/dev/null)
     if [ "$n" != 1 ]; then echo "version stamp: $3 matched $n times in $1, want 1" >&2; exit 1; fi
@@ -43,7 +46,9 @@ stamp dist/web/main.js "s|\"\./coach.js\"|\"./coach.js?v=$V\"|g" "coach.js"
 stamp dist/web/main.js "s|\"\./accel.js\"|\"./accel.js?v=$V\"|g" "accel.js"
 stamp dist/web/main.js "s|\"\./harddisk.js\"|\"./harddisk.js?v=$V\"|g" "harddisk.js"
 stamp dist/web/main.js "s|\"\./modem.js\"|\"./modem.js?v=$V\"|g" "modem.js"
+stamp dist/web/main.js "s|\"\./manual.js\"|\"./manual.js?v=$V\"|g" "manual.js"
 stamp dist/web/harddisk.js "s|\"\./blank.js\"|\"./blank.js?v=$V\"|g" "harddisk.js's blank.js"
+stamp dist/web/manual.js "s|\"\./ui.js\"|\"./ui.js?v=$V\"|g" "manual.js's ui.js"
 stamp dist/web/main.js "s|addModule\(\"audio.js\"\)|addModule(\"audio.js?v=$V\")|g" "audio.js"
 stamp dist/web/pkg/honeycrisp_web.js "s|'honeycrisp_web_bg.wasm'|'honeycrisp_web_bg.wasm?v=$V'|g" "the wasm"
 # Every relative module import must carry the stamp: a cached old module

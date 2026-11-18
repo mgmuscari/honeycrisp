@@ -14,6 +14,7 @@ import * as library from "./library.js";
 import * as coach from "./coach.js";
 import * as accel from "./accel.js";
 import * as hd from "./harddisk.js";
+import * as manual from "./manual.js";
 
 const $ = (id) => document.getElementById(id);
 // The activity lights shown now, and every light shown since load (showLeds).
@@ -55,7 +56,7 @@ let card = false;
 let appleRom = false;
 const stats = { frames: 0, since: 0, fps: 0, total: 0, start: 0 };
 // The verifier's window into the loop: frames run and when it started.
-window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get leds() { return ledsShown; }, get ledsSeen() { return ledsSeen; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; } };
+window.honeycrisp = { stats, get running() { return !!emu; }, get hardDisks() { return emu ? [...emu.hd_ids()] : null; }, get driveVolume() { return emu ? emu.drive_volume() : null; }, get drivePlace() { return emu ? emu.drive_place() : null; }, get leds() { return ledsShown; }, get ledsSeen() { return ledsSeen; }, get hdChanges() { return hd.changes(files, live).map((c) => c.id); }, get audio() { return audio && { state: audio.state(), queued: audio.queued() }; }, get context() { return audio?.context; }, get typing() { return typed.q.length; }, get shr() { return emu ? emu.shr() : null; } };
 
 // ---------- Files -------------------------------------------------------
 
@@ -511,6 +512,7 @@ async function powerOn() {
 
 async function powerOff() {
   keys.clear();
+  typed.clear();
   if (!emu) return;
   for (const d of [0, 1]) if (!(await offerSave(d))) return;
   for (const id of hd.IDS) if (!(await offerSaveHd(id, "Turning the machine off loses them."))) return;
@@ -1481,6 +1483,7 @@ async function action(act) {
     case "modem": return modemSettings();
     case "modem-log": return show("modemlog");
     case "tutorial": return tutorial();
+    case "manual": return openManual();
     case "coach": return coachOpen();
     case "pythia-settings": return pythiaSettings();
     case "pythia-run": return pythiaRun();
@@ -1536,6 +1539,7 @@ function keysToScreen() {
 ui.initMenus(fromControl, beforeMenu);
 ui.initWindows((win) => {
   if (win.id === "win-machine") { if (emu) powerOff(); } else if (win.id === "win-coach") coachEnd(); else win.classList.add("hidden");
+  if (win.id === "win-manual") setHash("");
 }, (win) => {
   if (win.id === "win-coach") { win.dataset.placed = "user"; return; }
   // A drag of the machine's window: kept on the desktop, and remembered.
@@ -1616,8 +1620,18 @@ function sendKey(b) {
   chord.resolve();
   paintKeys();
 }
+/** The manual's Type It: a whole example, each key waiting as long as the
+ * guest takes to read the last (a line may run for seconds), behind
+ * anything typed by hand. */
+const typed = new softkb.KeyFeeder(Infinity);
+function typeText(text) {
+  if (!emu) return false;
+  for (const ch of text) { const b = ch.charCodeAt(0); if (b === 0x0D || (b >= 0x20 && b < 0x7F)) typed.push(b, 0); }
+  keysToScreen();
+  return true;
+}
 function feedKeys() {
-  const k = keys.next(emu.key_waiting(), stats.total);
+  const k = keys.next(emu.key_waiting(), stats.total) ?? (keys.q.length ? null : typed.next(emu.key_waiting(), stats.total));
   if (k) { emu.set_modifiers(mods | k.m); emu.key(k.b); return; }
   const held = keys.latchMods(emu.key_waiting());
   // The latch's key keeps its modifiers until read; else the chord's are held.
@@ -1857,3 +1871,21 @@ ui.openWindow(machine);
 if (!phone() && !S.coachSeen) coachOpen(true);
 // Remembered files arrive when IndexedDB answers (it may not, in private modes).
 if (S.remember) store.loadFiles().then((f) => { if (!emu) { Object.assign(files, f); refresh(); } });
+
+// ---------- The manual ----------------------------------------------------
+
+/** The address bar follows the card shown (#manual/stack/card), so a card
+ * can be linked to; the page opens there. */
+let hashTimer = 0;
+function setHash(h) {
+  if (h === null) return;
+  // Settled, not per card: Chrome ignores a burst of replaceState calls.
+  clearTimeout(hashTimer);
+  hashTimer = setTimeout(() => history.replaceState(null, "", h || location.pathname + location.search), h ? 250 : 0);
+}
+function openManual(where = "") {
+  return manual.open({ type: typeText, onMove: setHash }, where);
+}
+const manualHash = () => { if (location.hash.startsWith("#manual")) openManual(location.hash.replace(/^#manual\/?/, "")); };
+addEventListener("hashchange", manualHash);
+manualHash();
