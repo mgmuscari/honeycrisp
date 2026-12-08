@@ -988,6 +988,96 @@ fn after_a_driven_exec_every_other_input_is_eoferror() {
     assert_eq!(res[8].repr, b"1");
 }
 
+// ---- waiting in input() stops as a loop does ------------------------------
+
+/// A driven program waiting in input(), and its card. Waits for the wait.
+fn waiting_in_input() -> (Repl, Seen, AuditLog) {
+    let (mut r, seen, audit) = driving(vec![drive("x = input()"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.frames(60);
+    (r, seen, audit)
+}
+
+fn bottom(r: &Repl) -> String {
+    let shown = honeycrisp::threadsnake::screen(&r.m);
+    shown.iter().rev().map(|l| l.trim_end().trim_end_matches('`').trim_end()).find(|l| !l.is_empty()).unwrap().to_string()
+}
+
+const TIMEOUT: &[u8] = b"TimeoutError: the exec ran past 30 s and was stopped";
+
+/// How run's stop works (rom::PY_TICKS), so stop reaches a program waiting there.
+#[test]
+fn the_stop_tap_reaches_a_program_waiting_in_input() {
+    let (mut r, seen, _) = waiting_in_input();
+    let t = honeycrisp::rom::PY_TICKS as usize;
+    r.m.sys.mem.fast[t..t + 2].copy_from_slice(&(honeycrisp::rom::PY_LIMIT - 1).to_le_bytes());
+    run_until(&mut r, 10, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+    run_until(&mut r, 600, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"1", "the session goes on");
+}
+
+/// Nobody holding it open: the clock still runs, so it can't wait forever.
+#[test]
+fn a_program_nobody_answers_times_out_in_input() {
+    let (mut r, seen, _) = waiting_in_input();
+    r.frames(1000);
+    assert!(results(&seen).is_empty(), "too soon");
+    run_until(&mut r, honeycrisp::rom::PY_LIMIT as u64, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// KILL: the KeyboardInterrupt its grace is for, then the card's reset.
+#[test]
+fn kill_stops_a_program_waiting_in_input_within_its_grace() {
+    let (mut r, _seen, audit) = waiting_in_input();
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.frames(10); // well inside the quarter second
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("KeyboardInterrupt"), "{:?}", honeycrisp::threadsnake::screen(&r.m));
+    kill_resets(&mut r, &audit, 60);
+}
+
+/// The user's Ctrl-C in the wait is what it is in a loop: hard, no result.
+#[test]
+fn ctrl_c_in_a_driven_input_is_a_hard_stop() {
+    let (mut r, seen, _) = waiting_in_input();
+    r.press(3);
+    r.frames(120);
+    assert_eq!(bottom(&r), ">>>");
+    assert!(results(&seen).is_empty(), "no result for it (#52)");
+}
+
+/// And a finally after it gets the grace, not a second wait.
+#[test]
+fn ctrl_c_in_a_driven_input_doesnt_wait_again_in_a_finally() {
+    let (mut r, _seen, _) = driving(vec![drive("try:\n    input()\nfinally:\n    input()")], "pythia().serve()");
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.frames(60);
+    r.press(3);
+    r.frames(120);
+    assert_eq!(bottom(&r), ">>>");
+}
+
+/// No session: a card KILLed long ago has no say in the user's own program.
+#[test]
+fn a_killed_card_with_no_session_leaves_input_alone() {
+    let mut r = Repl::boot().unwrap();
+    let script = Script { out: Default::default(), answer: vec![], seen: Default::default() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.frames(5);
+    // (the real keyboard: KEYIN drops a queued key once the card is KILLED)
+    keyboard(&mut r, "x = input()");
+    r.frames(120);
+    keyboard(&mut r, "mine");
+    r.frames(60);
+    keyboard(&mut r, "print('got', x)");
+    r.frames(60);
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("got mine"), "{:?}", honeycrisp::threadsnake::screen(&r.m));
+}
+
 // ---- P6a: a pause on the agent's uncaught error ---------------------------------
 
 use honeycrisp::slot::pythia::{FramesResult, Pause, PauseFrame, SteerAct};

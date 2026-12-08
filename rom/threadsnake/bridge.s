@@ -224,7 +224,7 @@ br_attkey:
         lda rh_ag               ; KILLED with the agent's keys in the
         beq @att                ; statement: it goes, as Ctrl-C's (T5 U6d,
         jsr kq_killed           ; mailbox #30: the user's next Return
-        bcs @cancel             ; never runs the agent's fragment)
+        bcs br_cancel           ; never runs the agent's fragment)
 @att:   lda $C02D               ; the card in slot 4, selected for the look
         pha
         ora #$10
@@ -259,7 +259,7 @@ br_attkey:
         sta rh_ag
 @kin:   lda kya
         jmp keyin
-@cancel:
+br_cancel:
         ldy ch                  ; (the character under the cursor back, as
         lda kya                 ; KEYIN leaves it)
         sta (basl),y
@@ -285,6 +285,9 @@ br_tickkey:
         lda kbd
         bmi @key
         jsr br_tick
+        lda rh_noh              ; (input() in a session: a KILL or its clock:
+        cmp #3                  ; input.s il_frame)
+        beq br_cancel
         bra @w
 @key:   lda kya
         jmp keyin
@@ -296,7 +299,7 @@ br_tick:
         rep #$30
         .a16
         .i16
-        jsl ig_frame_l
+        jsl il_frame_l
         sep #$30
         .a8
         .i8

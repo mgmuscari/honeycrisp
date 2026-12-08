@@ -650,7 +650,9 @@ rh_ag      = $6A0A          ; nonzero: the agent's keys are in the statement
                             ; it at each >>>: T5 U6d, mailbox #30)
 rh_noh     = $6A0C          ; nonzero while input() reads its line: no ATTACH,
                             ; and not kept (input.s il_getline; ts_repl clears
-                            ; it at each >>>: RAM is anything after a reset)
+                            ; it at each >>>: RAM is anything after a reset).
+                            ; 1: no session; 2: a session's; 3: and its line
+                            ; is to be given up (input.s il_frame)
         .assert rh_ring + RH_N*256 <= rh_magic && rh_noh + 2 <= $6A10, "the history ring's span"
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF

@@ -6,6 +6,47 @@
 
         LONG il_getline_l, il_getline
         LONG ev_wait_l, ev_wait
+        LONG il_frame_l, il_frame
+
+; The bridge's frame routine (br_tick, while KSW waits for a key): ig_frame,
+; and while input() waits in a session (rh_noh = 2) what vm_poll would watch
+; if it ran: the card's KILLED and, in an agent's code, its clock. Either
+; gives the line up (rh_noh = 3): KSW hands GETLN a Ctrl-C, and il_getline
+; polls, which raises what a loop would get. It stops one frame short of
+; PY_LIMIT, so vm_poll is the one that reaches it. As ig_frame's contract:
+; keeps every register, no direct page, any DBR.
+; Entry native, A16 I16; exit A16 I16.
+il_frame:
+        jsl ig_frame_l
+        pha
+        phx
+        lda f:rh_noh
+        and #$00FF
+        cmp #2
+        bne @x
+        jsl fr_latch_l
+        lda f:fr_n
+        cmp f:py_vbl
+        beq @x
+        sta f:py_vbl
+        M8
+        lda f:PY_STATUS
+        M16
+        lsr a
+        bcs @out
+        lda f:py_inexec
+        beq @x
+        lda f:py_ticks
+        inc a
+        cmp #PY_LIMIT-1
+        bcs @out
+        sta f:py_ticks
+        bra @x
+@out:   lda #3
+        sta f:rh_noh
+@x:     plx
+        pla
+        rts
 
 ; <getline>(): input()'s read. An agent's exec has no stdin (serve() can't
 ; answer it: mailbox #61, #65), though a program it drives has
@@ -32,19 +73,35 @@ il_getline:
         pha
         lda #$0000
         sta f:ev_on
-        inc a
+        lda f:py_live           ; (2 in a session: il_frame watches)
+        beq @one
+        lda #$0001
+@one:   inc a
         sta f:rh_noh
         jsl BR_GETLNP           ; X = the length
+        lda f:rh_noh
+        and #$00FF
+        tay                     ; Y: 3 if il_frame gave the line up
         lda #$0000
         sta f:rh_noh
         pla
         sta f:ev_on
-        lda f:rh_cc
+        cpy #3
+        bne @user
+@stop:  jsl vm_poll_l           ; KILLED or the clock: what a loop gets, at its
+        bra @stop               ; next poll
+@user:  lda f:rh_cc
         and #$00FF
         beq @nc
-        lda f:py_live
-        beq @int
-        lda #EXF_HARD+EXF_NOPAUSE
+        lda f:py_live           ; Ctrl-C, as vm_poll's: in an agent's code a
+        beq @int                ; hard stop with a grace, and no result
+        lda f:py_inexec
+        beq @hard
+        lda #1
+        sta f:py_stop
+        lda #$0000
+        sta f:py_inexec
+@hard:  lda #EXF_HARD+EXF_NOPAUSE
         sta f:ex_mkf
 @int:   ldx #ec_interrupt & $FFFF
         jml ts_raise_fc_l

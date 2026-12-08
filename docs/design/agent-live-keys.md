@@ -157,16 +157,14 @@ run. That didn't matter while it never waited in an EXEC; it does now:
 - **KILL:** the card's `/RES` comes 1/4 s later (`KILL_RESET_TICKS`), which is the
   designed end, but without the "KeyboardInterrupt" the grace exists for.
 
-So `il_getline` sets `rh_noh` to 2 in a session. A new `$FF` routine, reached from
-`br_tick` when `rh_noh` is 2, counts frames as `vm_poll` does and sets a break flag
-when the card is KILLED or the count reaches the limit. `br_tickkey` then returns
-Ctrl-C ($83), the line is cancelled, and `il_getline` calls `vm_poll`, which raises
-exactly what it raises for a loop: the TimeoutError (`stop`'s), or the hard stop
-(KILL's). A real Ctrl-C falls through to `il_getline`'s existing path, changed to
-use `vm_poll`'s rule for agent code: `py_stop`, hard, no result.
-
-The bridge has about 23 bytes free since `msg_hint` moved, and this needs about 12.
-Everything else goes in `$FF`.
+So `il_getline` sets `rh_noh` to 2 in a session. `br_tick` now calls `il_frame`
+(`input.s`, `$FF`), which runs the frame routine and, when `rh_noh` is 2, counts
+frames as `vm_poll` does. When the card is KILLED, or the count reaches one short of
+the limit, it sets `rh_noh` to 3. `br_tickkey` then returns Ctrl-C ($83), the line is
+cancelled, and `il_getline` spins on `vm_poll` until it raises exactly what it raises
+for a loop: the TimeoutError (`stop`'s), or the hard stop (KILL's). A real Ctrl-C
+takes `il_getline`'s own path, which follows `vm_poll`'s rule for agent code:
+`py_stop`, hard, no result. The clock measures 1,800 frames, as for a loop.
 
 ### 7. `iigs.key()`
 

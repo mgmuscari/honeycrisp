@@ -1032,5 +1032,5 @@ Three things for agent mode, in every profile unless noted:
   raises `EOFError: EOF when reading a line` (CPython with no stdin), since
   `serve()` can't answer meanwhile. Driving a running program (games,
   `input()`) is a later design, and has to revisit (b): `run` is an EXEC.
-  KILL while a session's program waits there isn't polled: the card's reset
-  deals with it.
+  In a session the wait watches KILLED and the exec's clock (`il_frame`), so a
+  program waiting there stops as a loop does; `docs/design/agent-live-keys.md`.
