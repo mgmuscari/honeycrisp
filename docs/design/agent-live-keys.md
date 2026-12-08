@@ -33,29 +33,33 @@ What already works while an EXEC runs, without the mailbox:
 
 ## Proposal
 
-The agent starts a program, which stays running across model turns as one EXEC
-whose verdict is owed. Between turns it can look, type, wait and stop. Keys go
+`run` changes meaning: the program it starts stays running across model turns, as
+one EXEC whose verdict is owed, until it ends or the agent stops it. Between turns it can look, type, wait and stop. Keys go
 through System taps, not through `serve()`, on the pattern of the stop tap.
 
 ### 1. The agent's actions
 
-New in `src/slot/pythia/palimpsest.rs`. `run` stays as it is, for "run this for
-n seconds and show me".
+In `src/slot/pythia/palimpsest.rs`. `run` is the only way to start a program:
+there is no separate `start`.
 
 | `do` | Input | Effect |
 |---|---|---|
-| `start` | a statement | Starts it driven; returns after 2 s, or when it ends |
+| `run` | a statement, then seconds (5 unless given, at most 20) | Starts it driven and watches that long. Returns its result if it ended, or the screen if it's still running. **It is no longer stopped** |
 | `type` | text | Types the text, with no Return, unless the text says so |
 | `key` | key names | `RETURN ESC TAB DELETE SPACE LEFT RIGHT UP DOWN`, names as `profile.rs` `key_name` |
 | `stop` | none | The stop tap, then the owed verdict, then the result as `run` reports it |
 
 `look`, `wait`, `note`, `patch` and `revise` keep working while a program runs.
 
+The seconds now mean "how long to watch before the next turn", not "how long it may
+live". So `CodeAct::Run` stops calling `stop_code`, and the "still running at n s, so
+it was stopped there" path moves to `stop`. `Palimpsest.seen`, which keeps the screen
+from before a stop, goes too: nothing was stopped, so a look is simply now.
+
 - **Refused while one runs:** every action that needs `serve()` (`exec`, `eval`,
-  `read`, `write`, `edit`, `frames` and the rest). The result line says so and
-  names `stop`. Nothing is posted, so nothing can hang.
-- **Refused when none runs:** `type`, `key` and `stop`, with a line that names
-  `start`.
+  `read`, `write`, `edit`, `frames` and the rest), and a second `run`. The result line
+  says so and names `stop`. Nothing is posted, so nothing can hang.
+- **Refused when none runs:** `type`, `key` and `stop`, with a line that names `run`.
 - **`done` while one runs:** stops it first, then ends as usual.
 - **CTRL-C is not offered.** A Ctrl-C at the queue's head counts as the user's
   in `vm_poll`: a hard stop, with no result for the EXEC (#52), which would end
@@ -92,10 +96,10 @@ SCREEN / PICTURE: as now
   existing test of `py_inexec` is nonzero or zero, so all of them keep working,
   and every path that clears it clears this too. `Action::is_code` is true, so it
   is audited as `Code` and sets `code_posted`.
-- **`input()`:** `il_getline` raises EOFError only when `py_inexec` is 1. Plain
-  `exec` and `run` keep mailbox #65's rule. **This narrows that rule rather than
-  dropping it:** a verdict can only be owed for this long in a driven program,
-  because the agent is known to be holding it open.
+- **`input()`:** `il_getline` raises EOFError only when `py_inexec` is 1. `exec` and
+  `eval` keep mailbox #65's rule; `run` no longer does. **This narrows that rule
+  rather than dropping it:** a verdict can only be owed for this long in a driven
+  program, because the agent is known to be holding it open.
 - **`monitor()` and `run()`** stay refused inside it (`py_agent_code`).
 
 ### 4. The clock: a lease, not a removal
@@ -188,8 +192,7 @@ The Keyboard and Applesoft targets don't change.
   leaves raw `peek(0xC000)` programs undrivable.
 - A key is delivered only while a driven EXEC runs: never at `>>>`, in `serve()`,
   during a pause, or after a KILL.
-- `exec`, `eval` and `run` behave exactly as now, EOFError and the 30 s limit
-  included.
+- `exec` and `eval` behave exactly as now, EOFError and the 30 s limit included.
 - A lost worker can't leave a program running or a verdict owed forever.
 - Every agent key is in the audit log.
 - The agent sees the text screen as quoted guest text, so a program can't forge a
@@ -205,8 +208,16 @@ The Keyboard and Applesoft targets don't change.
   next transition. On resume the agent looks first, and the program may have ended.
 - A step is spent per model turn, so a long game costs what it costs. `wait` is
   bounded at 30 s, and `max_steps` still applies.
-- `there_is_no_key_action_and_an_exec_has_30_seconds` and the schema's `kinds`
-  golden change on purpose.
+- `there_is_no_key_action_and_an_exec_has_30_seconds`, the schema's `kinds` golden,
+  the `RUN` prompt text and the tests that pin `run`'s stop (in `palimpsest.rs`, and
+  `run_stops_a_program_that_loops_forever_at_its_seconds_and_the_session_goes_on` in
+  `link.rs`) change on purpose.
+- **A loop costs one more turn.** After running a program that doesn't end, the agent
+  must spend a turn on `stop` before it can `edit` and run again. Programs that end
+  within their seconds cost nothing extra. The refusal says what to do, so it should
+  cost at most that one turn; a paid call each time, which real sessions will show.
+- **The agent can forget a program.** It stays running until `stop`, `done` or the end
+  of the session, which uses the machine but nothing else.
 
 **Must never happen:**
 - An agent key at `>>>` runs as a statement.
@@ -256,7 +267,9 @@ Each is a RED test first. Units are in dependency order and each gets one commit
     `getpass` still waiting, and a real keyboard then completes it.
 
 **U4. The profile** (`palimpsest.rs` unit tests, `link.rs` end to end)
-15. Each refusal in Proposal 1 posts nothing: `env.proposals` is unchanged.
+15. Each refusal in Proposal 1 posts nothing: `env.proposals` is unchanged. A `run`
+    of a looping program returns at its seconds with the program still running, and
+    `stop` then returns the result that `run` used to.
 16. `observe` posts no STATE while running. A test env that hangs on STATE proves it.
 17. End to end through `link.rs` (following
     `run_stops_a_program_that_loops_forever_at_its_seconds_and_the_session_goes_on`):
@@ -289,8 +302,9 @@ before merge, which includes the corpus suites (about 24 min) because `defs.s` c
 ## Open
 
 - **For Maddy, on review, none blocking. These are what I decided; say if you disagree:**
-  1. `run` stays beside `start`. Two ways to run a program is a cost to the model, but
-     `run` is the right tool for "show me 5 s of this" and the existing sessions use it.
+  1. A `run` of a program that's still running is refused rather than restarting it, so
+     the agent says `stop` on purpose. The same goes for `edit` and the rest: stopping a
+     program silently could lose what the agent wanted to look at.
   2. `type` and `key` are refused rather than queued when no program runs. At `>>>` the
      agent has `exec`, and typing there brings back the attach and `rh_ag` hazards.
   3. Raw `peek(0xC000)` programs stay undrivable, to keep the `getpass` promise.
