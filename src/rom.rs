@@ -3704,7 +3704,7 @@ pea16:  php
         sta f:$019DFE
         lda #$9E1F
         tcs
-        pea $0F01
+pea_a:  pea $0F01
         pea $0F02
         pea $0F03
         pea $0F04
@@ -3720,31 +3720,7 @@ pea16:  php
         pea $0F0E
         pea $0F0F
         pea $0F10
-        lda f:$019DFE
-        tcs
-        sep #$20
-        .a8
-        sta f:$00C004
-        pla
-        sta f:$00C035
-        plp
-        rtl
-        ; the same without the 16 PEAs
-pea0:   php
-        sep #$20
-        .a8
-        lda f:$00C035
-        pha
-        and #$F7
-        sta f:$00C035
-        sta f:$00C005
-        rep #$20
-        .a16
-        tsc
-        sta f:$019DFE
-        lda #$9E1F
-        tcs
-        lda f:$019DFE
+pea_b:  lda f:$019DFE
         tcs
         sep #$20
         .a8
@@ -3782,18 +3758,20 @@ pea0:   php
         let unr = cost(&mut r, "unr") - base;
         let lp = cost(&mut r, "lp") - base;
         let shadow = r.m.sys.mem.map.shadow;
-        let (mut pea, mut p0s, mut p16s) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..20 {
-            let p0 = cost(&mut r, "pea0");
-            let p16 = cost(&mut r, "pea16");
-            (p0s.push(p0), p16s.push(p16));
-            pea.push(p16 - p0);
+        // The PEAs themselves, first to past the last, from many starts: the
+        // 1 MHz phase and the line both move under them. (A whole call's
+        // cost less an empty call's isn't this: each starts at its own
+        // phase, and the difference ran from under the floor to over a line.)
+        let (a, b) = (s("pea_a"), s("pea_b"));
+        let mut pea = Vec::new();
+        for i in 0..600u32 {
+            r.call_hook(s("pea16"), 0, 10_000, a, |m| {
+                let t = m.sys.ticks;
+                while ((m.cpu.pbr as u32) << 16 | m.cpu.pc as u32) != b { m.cpu.step(&mut m.sys); }
+                pea.push(m.sys.ticks - t);
+            }).unwrap();
+            for _ in 0..i % 7 + 1 { r.m.cpu.step(&mut r.m.sys); }
         }
-        // Each call's own cost moves with the 1 MHz phase it starts in
-        // (pea0 alone spans ~25 ticks: 604-629 measured), so one pair's
-        // difference can fall under the PEAs' true floor; the floor is each
-        // form's best case, min(pea16) - min(pea0).
-        let floor = p16s.iter().min().unwrap() - p0s.iter().min().unwrap();
         let pal: Vec<u8> = r.m.sys.mem.slow[0x1_9E00..0x1_9E20].to_vec();
         let want: Vec<u8> = (1..=16u16).rev().flat_map(|i| (0x0F00 | i).to_le_bytes()).collect();
         assert_eq!(pal, want, "the PEAs reach $E1:9E00 through bank 1's shadow");
@@ -3804,7 +3782,8 @@ pea0:   php
             crate::timing::TICKS_LINE, pct(unr), pct(lp), pea.iter().min().unwrap(), pea.iter().max().unwrap(), pct(*pea.iter().min().unwrap()), pct(*pea.iter().max().unwrap()));
         // 16 PEAs are 64 Mega II cycles (3 fast fetches miss one 1 MHz
         // edge: 4 cycles each), plus refresh: a line's 65, all but one.
-        assert!(floor >= 64 * crate::timing::TICKS_SLOW && *pea.iter().max().unwrap() <= crate::timing::TICKS_LINE, "floor {floor}: {pea:?}");
+        let (least, most) = (*pea.iter().min().unwrap(), *pea.iter().max().unwrap());
+        assert!(least >= 64 * crate::timing::TICKS_SLOW && most <= crate::timing::TICKS_LINE, "{least}-{most}");
         assert!(unr > crate::timing::TICKS_LINE, "lda/sta long can't keep up: why show3200 pushes");
     }
 

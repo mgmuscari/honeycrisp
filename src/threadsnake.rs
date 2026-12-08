@@ -18,6 +18,11 @@ pub const PROMPT: &[u8] = b">>> ";
 
 /// Frames allowed for booting to the `>>>` prompt.
 const BOOT_FRAMES: u64 = 600;
+/// Where the harness's clock starts, seconds since 1970 (2026-01-01): a
+/// test's machine is the same at any time of day. The boot banner prints the
+/// clock, in a number of cycles that depends on its digits, so the host's
+/// time would move every timing after it.
+pub const BOOT_UNIX_TIME: i64 = 1_767_225_600;
 
 /// A booted machine sitting at Threadsnake's `>>>` prompt, serial copy on.
 pub struct Repl {
@@ -63,6 +68,7 @@ impl Repl {
     /// The same, from a ROM image of the caller's (a test's mutated source).
     pub fn boot_rom(rom: Vec<u8>) -> Result<Repl, String> {
         let mut m = Machine::new(rom, 18);
+        m.sys.rtc.set_unix_time(BOOT_UNIX_TIME);
         for _ in 0..BOOT_FRAMES {
             m.run_frame();
             if screen(&m).iter().any(|l| l.starts_with(">>>")) {
