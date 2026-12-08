@@ -264,7 +264,11 @@ cx_restore:
         sta vm_limit
         lda f:px_old+CX_INEXEC,x
         sta f:py_inexec
-        lda f:px_old+CX_ERRAT,x
+        cmp #2                  ; (a driven program again: the wait that served
+        bne @nd                 ; its pause let py_dr go, and the queue must go
+        lda #$0001              ; when it ends: repl.s py_undrive)
+        sta f:py_dr
+@nd:    lda f:px_old+CX_ERRAT,x
         sta f:py_errat
         lda f:px_old+CX_SEQ,x
         sta f:py_seq

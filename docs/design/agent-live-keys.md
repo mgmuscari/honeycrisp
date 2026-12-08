@@ -101,6 +101,8 @@ SCREEN / PICTURE: as now
   rather than dropping it:** a verdict can only be owed for this long in a driven
   program, because the agent is known to be holding it open.
 - **`monitor()` and `run()`** stay refused inside it (`py_agent_code`).
+- **A stopped program never waits:** once `py_stop` is set (the user's hard stop, a
+  finally's grace) `input()` raises EOFError, driven or not.
 
 ### 4. The clock: a lease, not a removal
 
@@ -138,9 +140,12 @@ reader's and a tail moved back races it (`drop_agent_input` says why), so the li
 says it's still waiting.
 
 **A stale key must never reach `>>>`.** When a driven EXEC ends, by any path, the
-guest empties the queue (head = tail) before `serve()` answers or the REPL reads a
-line. The guest owns the head, so this doesn't race. KEYIN's KILLED check (#77)
-covers the rest.
+guest empties the queue (head = tail) before `serve()` takes the next proposal or the
+REPL reads a line (`py_undrive`, from `py_wait` and `py_atprompt`). The verdict can
+reach the host just before that, which is harmless: `PY_INEXEC` is no longer 2, so the
+key tap has stopped, and nothing but `vm_poll`'s Ctrl-C check reads the queue there.
+A pause resumed restores `py_dr` with `py_inexec`, so a resumed program counts too. The
+guest owns the head, so this doesn't race. KEYIN's KILLED check (#77) covers the rest.
 
 ### 6. Waiting in `input()` stops for the same reasons a loop does
 
@@ -251,7 +256,8 @@ Each is a RED test first. Units are in dependency order and each gets one commit
    and owes one verdict. The same source as EXEC still gives EOFError.
 6. With no kicks, Drive stops at 30 s with the TimeoutError.
 7. `monitor()` inside Drive is still refused.
-8. A key queued when Drive ends is gone before `serve()` answers, and before `>>>`.
+8. A key queued when Drive ends is gone before the next proposal and before `>>>`,
+   including after a pause is resumed.
 
 **U3. The taps** (`src/system.rs` or `threadsnake_pythia.rs`)
 9. Keep: a Drive runs past 30 s while `wants_keep`; once it's false, TimeoutError

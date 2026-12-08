@@ -188,6 +188,9 @@ fn exec(s: &str) -> Action {
 fn eval(s: &str) -> Action {
     Action::Eval { frame: GLOBALS, source: s.as_bytes().to_vec() }
 }
+fn drive(s: &str) -> Action {
+    Action::Drive { source: s.as_bytes().to_vec() }
+}
 
 /// docs/design/pythia-palimpsest.md, Verification 2: EXEC x = 6*7 then EVAL
 /// x gives 42; STATE lists x: int; an EXEC that raises returns its error
@@ -871,6 +874,118 @@ fn a_program_waiting_in_input_is_never_attached_into() {
     r.type_line("mine");
     run_until(&mut r, 2000, |_| !results(&seen).is_empty());
     assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"'mine'");
+}
+
+// ---- a driven EXEC (docs/design/agent-live-keys.md) ------------------------
+
+/// The agent's run: input() reads a line, where the same code in an EXEC
+/// gets EOFError. Its output and result come back as an EXEC's do.
+#[test]
+fn a_driven_exec_reads_a_line_where_an_exec_gets_eoferror() {
+    let (mut r, seen, audit) = driving(vec![exec("a = input()"), drive("b = input('? ')\nprint('got', b)"), eval("b")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, b"EOFError: EOF when reading a line");
+    r.frames(120);
+    assert_eq!(results(&seen).len(), 1, "waiting for its line");
+    r.type_line("mine");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let driven = ExecResult::decode(&res[1].2).unwrap();
+    assert_eq!((driven.output.as_slice(), driven.error.as_slice()), (&b"? got mine\n"[..], &b""[..]));
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"'mine'");
+    assert!(audit.entries().iter().any(|e| matches!(e, AuditEntry::Code { kind: 13, .. })), "audited as code");
+}
+
+/// It still can't take the machine.
+#[test]
+fn monitor_inside_a_driven_exec_is_still_an_error() {
+    let (mut r, seen, _audit) = driving(vec![drive("monitor()"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().error, b"RuntimeError: monitor() needs the keyboard: not inside an agent's exec");
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"1");
+}
+
+const KQHEAD: u32 = honeycrisp::rom::KEYQ_HEAD as u32;
+const KQTAIL: u32 = honeycrisp::rom::KEYQ_TAIL as u32;
+
+/// A key the program never read goes when it ends: it can't land in the
+/// next program, or at >>>.
+#[test]
+fn a_key_a_driven_exec_left_unread_goes_when_it_ends() {
+    let (mut r, seen, _audit) = driving(vec![drive("for i in range(4000):\n    pass"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 400, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.press(b'Q');
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL), "still in the queue while it runs");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    assert_eq!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+}
+
+/// A plain EXEC is as it was: its keys are nobody's to clear.
+#[test]
+fn a_key_after_a_plain_exec_stays() {
+    let (mut r, seen, _audit) = driving(vec![exec("1"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    r.press(b'Q');
+    r.frames(10);
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+}
+
+/// A pause and its resume are still the same driven program: it reads its
+/// line, and what it leaves unread goes when it ends.
+#[test]
+fn a_key_left_unread_after_a_resume_goes_too() {
+    let cont = Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+    let (mut r, seen, _) = pausing(vec![
+        Event::Propose(drive("breakpoint()\nfor i in range(20000):\n    pass")),
+        Event::Propose(cont),
+        Event::Propose(eval("1")),
+    ], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.press(b'Q');
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL), "still in the queue while it runs");
+    run_until(&mut r, 3000, |_| results(&seen).len() >= 3);
+    assert_eq!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+}
+
+/// The user's hard stop of a driven program paused in a try: its finally gets
+/// the grace it always had, and an input() there is EOFError, not a wait.
+#[test]
+fn input_in_a_let_go_finally_doesnt_wait_even_driven() {
+    let (mut r, seen, _) = pausing(vec![Event::Propose(drive("try:\n    breakpoint()\nfinally:\n    x = input()"))], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    r.frames(180);
+    let shown = honeycrisp::threadsnake::screen(&r.m);
+    let bottom = shown.iter().rev().map(|l| l.trim_end().trim_end_matches('`').trim_end()).find(|l| !l.is_empty()).unwrap().to_string();
+    assert_eq!(bottom, ">>>", "{shown:?}");
+}
+
+/// Only a Drive is driven: every other input() in a session is EOFError, whatever
+/// driven program came before it, paused, resumed or unwound. (An EXEC at the
+/// globals unwinds an open pause first, which restores the driven context.)
+#[test]
+fn after_a_driven_exec_every_other_input_is_eoferror() {
+    let cont = || Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+    let eof = b"EOFError: EOF when reading a line";
+    let ev = vec![
+        drive("1 // 0"), exec("input()"),                  // its pause open, unwound by the EXEC
+        drive("breakpoint()"), exec("input()"),            // the same, at a breakpoint
+        drive("breakpoint()\nprint('tail')"),
+        Action::Exec { frame: 0, source: b"input()".to_vec() }, // in its parked frame
+        cont(), exec("input()"),                           // resumed to its end, then an EXEC
+        eval("1"),
+    ];
+    let n = ev.len();
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= n);
+    let res: Vec<ExecResult> = results(&seen).iter().map(|x| ExecResult::decode(&x.2).unwrap()).collect();
+    for i in [1, 3, 5, 7] {
+        assert_eq!(res[i].error, eof, "proposal {i}: {:?}", String::from_utf8_lossy(&res[i].error));
+    }
+    assert_eq!(res[8].repr, b"1");
 }
 
 // ---- P6a: a pause on the agent's uncaught error ---------------------------------

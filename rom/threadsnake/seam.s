@@ -141,6 +141,7 @@ ts_puts_fd:
         LONG sq_cells_l, sq_cells
         LONG ts_brepr_l, ts_brepr
         LONG str_new_l, str_new
+        LONG py_undrive_l, py_undrive
         LONG str_put_l, str_put
         LONG ts_iter_m_l, ts_iter_m
         LONG ts_type_l, ts_type

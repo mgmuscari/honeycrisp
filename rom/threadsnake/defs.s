@@ -363,7 +363,10 @@ py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its st
 py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
 py_brg     = py_brs + 2             ; back to
 py_brh     = py_brg + 2
-vm_gens    = py_brh + 2             ; gens.s: the running generators, the
+py_dr      = py_brh + 2             ; a driven EXEC has run (docs/design/agent-
+                                    ; live-keys.md): the next to run is one, and
+                                    ; the queue goes when it's over (py_undrive)
+vm_gens    = py_dr + 2             ; gens.s: the running generators, the
                                     ; innermost first (linked by their b cell)
 gn_mode    = vm_gens + 4            ; gens.s: how a builtin's resume ends (GM_*)
 gn_orig    = gn_mode + 2            ; gens.s: a redirected call's callee (a

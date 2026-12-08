@@ -7,8 +7,9 @@
         LONG il_getline_l, il_getline
         LONG ev_wait_l, ev_wait
 
-; <getline>(): input()'s read. An agent's code has no stdin (serve() can't
-; answer it: mailbox #61, #65). Otherwise a line through the bridge, with
+; <getline>(): input()'s read. An agent's exec has no stdin (serve() can't
+; answer it: mailbox #61, #65), though a program it drives has
+; (docs/design/agent-live-keys.md). Otherwise a line through the bridge, with
 ; rh_noh set: the prompt's plain path, so the card is never looked at and
 ; nothing attaches into a program waiting here (#65), and the line stays
 ; out of >>>'s history. The capture is off meanwhile, as at >>>: the line's
@@ -18,9 +19,13 @@
 ; Entry A16 I16, DBR = $FF; exit A16 I16, r0 the str. Everything but the VM
 ; registers clobbered.
 il_getline:
+        lda f:py_stop           ; (stopped, a finally's grace: never a wait)
+        bne @eof
         lda f:py_inexec
-        ora f:py_stop
         beq @read
+        cmp #2                  ; (driven: the agent has its keys)
+        beq @read
+@eof:
         ldx #ef_eof & $FFFF
         jml ts_raise_ff_l
 @read:  lda f:ev_on
