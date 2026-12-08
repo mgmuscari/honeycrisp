@@ -66,7 +66,7 @@ UnboundLocalError, AttributeError, RuntimeError, RecursionError, NotImplementedE
 AssertionError, MemoryError, KeyboardInterrupt, SyntaxError, IndentationError, EOFError, OSError,
 TimeoutError, SystemError, GeneratorExit, FileNotFoundError, ImportError, ModuleNotFoundError, TabError.
 
-Builtins: print, input (in your exec or eval: EOFError, you have no keyboard), len, str, int, bool, repr, ord, chr, hex, bin, oct, bytearray, id, hash, abs, min, max, sum, any, all, range, list,
+Builtins: print, len, str, int, bool, repr, ord, chr, hex, bin, oct, bytearray, id, hash, abs, min, max, sum, any, all, range, list,
 tuple, dict, set, frozenset, slice, sorted, reversed, enumerate, zip, map, filter, iter, next, type,
 isinstance, issubclass, object, getattr, hasattr, setattr, delattr, vars, callable, super, staticmethod, classmethod, property, open, exec, eval, compile, breakpoint.
 Introspection: dir(), dir(x) (CPython's names but its objects' dunders), locals(), vars(__builtins__), help(x) (two lines: the kind, then the signature and what it does).
