@@ -816,6 +816,8 @@ pub enum AuditEntry {
     Code { seq: u16, kind: u8, len: u16, hash: u32 },
     /// The card pulled /RES: a KILL in a full-control session.
     KillReset,
+    /// An agent's key, put in the type-ahead queue for a driven program.
+    Key { key: u8 },
     /// A PROMPT, GENERATE or AGENT arrived while a session ran: refused
     /// with no frame and nothing submitted (mailbox #46 (a)); only code
     /// poking the card does this.
@@ -1538,6 +1540,7 @@ impl Pythia {
                 AuditEntry::Code { seq, hash, .. } => (10, *seq, *hash as u8),
                 AuditEntry::KillReset => (11, 0, 0),
                 AuditEntry::BusyRefused { op } => (12, 0, *op),
+                AuditEntry::Key { key } => (13, 0, *key),
             };
             [kind, seq as u8, (seq >> 8) as u8, detail]
         }).collect()
@@ -1760,6 +1763,34 @@ impl SlotCard for Pythia {
 
     fn code_stopped(&mut self, running: bool) {
         self.backend.code_stopped(running);
+    }
+
+    fn wants_text(&self) -> bool {
+        !self.killed && self.backend.wants_text()
+    }
+
+    fn screen_text(&mut self, text: &str) {
+        if !self.killed { self.backend.screen_text(text); }
+    }
+
+    /// As `wants_stop`: only while this card's proposal is in flight in a
+    /// session that posted code.
+    fn wants_live(&self) -> bool {
+        !self.killed && self.code_posted && !self.outstanding.is_empty() && self.backend.wants_live()
+    }
+
+    /// Never a Ctrl-C, in either form (the ROM looks at seven bits): at the
+    /// queue's head that is the user's, a hard stop with no result (vm_poll,
+    /// #52). The agent has `stop`.
+    fn next_key(&mut self) -> Option<u8> {
+        if !self.wants_live() { return None; }
+        let key = std::iter::from_fn(|| self.backend.next_key()).find(|&k| k & 0x7F != 3)?;
+        self.audit.push(AuditEntry::Key { key });
+        Some(key)
+    }
+
+    fn live_status(&mut self, status: &crate::slot::LiveStatus) {
+        if !self.killed { self.backend.live_status(status); }
     }
 
     fn video_mode(&mut self, mode: u8) {

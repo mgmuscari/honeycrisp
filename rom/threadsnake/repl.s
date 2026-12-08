@@ -363,11 +363,13 @@ ts_serve:
 py_undrive:
         lda f:py_dr
         beq @x
+        lda f:pz_open           ; (paused isn't over: its keys wait for the
+        bne @keep               ; resume, which sets py_dr again: cx_restore)
         M8
         lda f:kqtail
         sta f:kqhead
         M16
-        lda #$0000
+@keep:  lda #$0000
         sta f:py_dr
 @x:     rts
 

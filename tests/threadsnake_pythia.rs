@@ -1078,6 +1078,255 @@ fn a_killed_card_with_no_session_leaves_input_alone() {
     assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("got mine"), "{:?}", honeycrisp::threadsnake::screen(&r.m));
 }
 
+// ---- the live taps (docs/design/agent-live-keys.md) ------------------------
+
+use honeycrisp::slot::LiveStatus;
+
+/// What the agent's side of a live program holds, shared with the test.
+#[derive(Default)]
+struct Live {
+    on: bool,
+    stop: bool,
+    keys: VecDeque<u8>,
+    status: Option<LiveStatus>,
+    want_text: bool,
+    text: Option<String>,
+}
+type LiveCtl = Arc<Mutex<Live>>;
+
+struct LiveScript { script: Script, ctl: LiveCtl }
+
+/// The same, with a guest's PAUSED notes heard.
+struct LivePausing { inner: Pausing, ctl: LiveCtl }
+
+impl Backend for LivePausing {
+    fn submit(&mut self, req: Request) { self.inner.submit(req) }
+    fn poll(&mut self) -> Option<Event> { self.inner.poll() }
+    fn reset(&mut self) {}
+    fn pause(&mut self, p: Option<&Pause>) { self.inner.pause(p) }
+    fn wants_live(&self) -> bool { self.ctl.lock().unwrap().on }
+    fn next_key(&mut self) -> Option<u8> { self.ctl.lock().unwrap().keys.pop_front() }
+}
+
+impl Backend for LiveScript {
+    fn submit(&mut self, req: Request) { self.script.submit(req) }
+    fn poll(&mut self) -> Option<Event> { self.script.poll() }
+    fn reset(&mut self) {}
+    fn wants_live(&self) -> bool { self.ctl.lock().unwrap().on }
+    fn next_key(&mut self) -> Option<u8> { self.ctl.lock().unwrap().keys.pop_front() }
+    fn live_status(&mut self, s: &LiveStatus) { self.ctl.lock().unwrap().status = Some(*s); }
+    fn wants_stop(&self) -> bool { self.ctl.lock().unwrap().stop }
+    fn code_stopped(&mut self, _running: bool) { self.ctl.lock().unwrap().stop = false; }
+    fn wants_text(&self) -> bool { self.ctl.lock().unwrap().want_text }
+    fn screen_text(&mut self, text: &str) {
+        let mut c = self.ctl.lock().unwrap();
+        c.text = Some(text.to_string());
+        c.want_text = false;
+    }
+}
+
+fn live(actions: Vec<Action>, on: bool, keys: &[u8]) -> (Repl, Seen, AuditLog, LiveCtl) {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctl: LiveCtl = Arc::new(Mutex::new(Live { on, keys: keys.iter().copied().collect(), ..Live::default() }));
+    let script = Script { out: actions.into_iter().map(Event::Propose).collect(), answer: vec![], seen: seen.clone() };
+    let card = Pythia::with_backend(4, Box::new(LiveScript { script, ctl: ctl.clone() }));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
+    r.type_line("pythia().serve()");
+    (r, seen, audit, ctl)
+}
+
+fn driven(r: &mut Repl) {
+    run_until(r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+}
+
+#[test]
+fn the_lease_keeps_a_driven_program_past_30_s_and_ending_it_starts_the_clock() {
+    let (mut r, seen, _, ctl) = live(vec![drive("while True:\n    pass")], true, &[]);
+    driven(&mut r);
+    r.frames(2400);
+    assert!(results(&seen).is_empty(), "held open past 30 s");
+    ctl.lock().unwrap().on = false;
+    r.frames(1000);
+    assert!(results(&seen).is_empty(), "the clock starts from 0, not from where it was");
+    run_until(&mut r, 1000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// A stop gives up the lease first (a program held open would have its clock
+/// put back), as `Env::stop_code` does.
+#[test]
+fn a_stop_ends_a_program_the_lease_held() {
+    let (mut r, seen, _, ctl) = live(vec![drive("x = input()")], true, &[]);
+    driven(&mut r);
+    r.frames(60);
+    {
+        let mut c = ctl.lock().unwrap();
+        (c.on, c.stop) = (false, true);
+    }
+    run_until(&mut r, 20, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// One at a time: more keys than the queue holds, to a program that doesn't
+/// read them for a while, all arrive in order, and the queue never holds two.
+#[test]
+fn keys_arrive_one_at_a_time_and_in_order() {
+    let line: Vec<u8> = (0..40).map(|i| b'a' + i % 26).chain([b'\r']).collect();
+    let (mut r, seen, audit, ctl) = live(vec![drive("for i in range(3000):\n    pass\nx = input()"), eval("x")], true, &line);
+    driven(&mut r);
+    let mut most = 0;
+    run_until(&mut r, 3000, |r| {
+        most = most.max((r.m.sys.read(KQTAIL) as i32 - r.m.sys.read(KQHEAD) as i32).rem_euclid(16));
+        results(&seen).len() >= 2
+    });
+    assert_eq!(most, 1);
+    let want: String = line[..40].iter().map(|&k| k as char).collect();
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, format!("'{want}'").as_bytes());
+    assert!(ctl.lock().unwrap().keys.is_empty());
+    let keys: Vec<u8> = audit.entries().iter().filter_map(|e| match e { AuditEntry::Key { key } => Some(*key), _ => None }).collect();
+    assert_eq!(keys, line, "each in the audit log");
+}
+
+/// The agent's way to stop is stop: a Ctrl-C in the queue would be the user's.
+#[test]
+fn a_ctrl_c_never_reaches_the_queue() {
+    // (0x83 too: vm_poll and GETLN look at seven bits, or at KEYIN's high one)
+    let (mut r, seen, _, _ctl) = live(vec![drive("x = input()"), eval("x")], true, &[3, b'o', 0x83, b'k', b'\r']);
+    run_until(&mut r, 3000, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"'ok'");
+}
+
+/// A pause isn't the program's end: the key queued as it opens waits for the
+/// resume. (The wait serving the pause emptied the queue: 'ello'.) Each length
+/// of loop puts the pause at another moment in the keys' flow.
+#[test]
+fn a_key_queued_as_a_pause_opens_isnt_lost() {
+    for n in [0, 20, 50, 100, 200, 500, 1000, 2000, 3000] {
+        let src = format!("for i in range({n}):\n    pass\nbreakpoint()\nb = input()");
+        let cont = Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+        let ctl: LiveCtl = Arc::new(Mutex::new(Live { on: true, keys: b"hello\r".iter().copied().collect(), ..Live::default() }));
+        let mut r = Repl::boot().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = Script { out: [Event::Propose(drive(&src)), Event::Propose(cont), Event::Propose(eval("b"))].into(), answer: vec![], seen: seen.clone() };
+        let pauses = Arc::new(Mutex::new(Vec::new()));
+        let inner = Pausing { script, pauses };
+        let card = Pythia::with_backend(4, Box::new(LivePausing { inner, ctl: ctl.clone() }));
+        r.m.sys.insert_card(4, Box::new(card)).unwrap();
+        r.type_line("pythia().serve()");
+        run_until(&mut r, 4000, |_| results(&seen).len() >= 3);
+        assert_eq!(ExecResult::decode(&results(&seen)[2].2).unwrap().repr, b"'hello'", "pause after {n}");
+    }
+}
+
+/// A pause that's never resumed: its stale key still goes, and never reaches >>>.
+#[test]
+fn a_key_left_at_a_pause_goes_when_the_session_ends() {
+    let (mut r, seen, _, ctl) = live(vec![drive("for i in range(300):\n    pass\nbreakpoint()")], true, b"QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    ctl.lock().unwrap().keys.clear();
+    r.frames(10);
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL), "the queue held one at the pause");
+    r.m.sys.adb.key_down(3); // the user's Ctrl-C at the pause: the session goes
+    r.frames(4);
+    r.m.sys.adb.key_up();
+    r.frames(240);
+    assert_eq!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+    assert_eq!(bottom(&r), ">>>");
+}
+
+fn undelivered(r: &mut Repl, ctl: &LiveCtl, when: &str) {
+    let tail = r.m.sys.read(KQTAIL);
+    r.frames(30);
+    assert_eq!(r.m.sys.read(KQTAIL), tail, "{when}: the queue");
+    assert_eq!(ctl.lock().unwrap().keys.len(), 1, "{when}: still the agent's");
+}
+
+/// Only in a driven program: never at >>>, in serve(), in a plain exec, during
+/// a pause, or after a KILL.
+#[test]
+fn a_key_lands_only_in_a_running_driven_program() {
+    // serve(), nothing proposed
+    let (mut r, _, _, ctl) = live(vec![], true, b"Q");
+    r.frames(120);
+    undelivered(&mut r, &ctl, "in serve()");
+    // a plain exec
+    let (mut r, _, _, ctl) = live(vec![exec("while True:\n    pass")], true, b"Q");
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 1);
+    undelivered(&mut r, &ctl, "in an exec");
+    // >>>, no session
+    let mut r = Repl::boot().unwrap();
+    let ctl: LiveCtl = Arc::new(Mutex::new(Live { on: true, keys: [b'Q'].into(), ..Live::default() }));
+    let script = Script { out: Default::default(), answer: vec![], seen: Default::default() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(LiveScript { script, ctl: ctl.clone() })))).unwrap();
+    undelivered(&mut r, &ctl, "at >>>");
+    // a pause
+    let (mut r, seen, _, ctl) = live(vec![drive("breakpoint()")], true, b"Q");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(10);
+    undelivered(&mut r, &ctl, "at a pause");
+    // after a KILL, its reset's grace included
+    let (mut r, _, audit, ctl) = live(vec![drive("while True:\n    pass")], true, &[]);
+    driven(&mut r);
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    ctl.lock().unwrap().keys.push_back(b'Q');
+    r.frames(60); // (its reset comes in here, and clears the queue's pointers)
+    assert_eq!(ctl.lock().unwrap().keys.len(), 1, "after a KILL: still the agent's");
+    assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::Key { .. })));
+}
+
+/// docs: libs/http/CARD.txt promises an agent can't type into getpass, which
+/// reads the real keyboard only. Its loop, as written there: the agent's keys
+/// never reach it, and the real keyboard still does.
+#[test]
+fn a_program_reading_the_keyboard_never_sees_an_agents_keys() {
+    let getpass = "got = []\nwhile True:\n    k = peek(0xC000)\n    if k < 128:\n        continue\n    poke(0xC010, 0)\n    k = k & 127\n    if k == 13:\n        break\n    got.append(chr(k))\nx = ''.join(got)";
+    let (mut r, seen, _, ctl) = live(vec![drive(getpass), eval("x")], true, b"hunter2\r");
+    driven(&mut r);
+    r.frames(300);
+    assert!(results(&seen).is_empty(), "still waiting");
+    assert_eq!(ctl.lock().unwrap().status.map(|s| s.key_unread), Some(true), "and its one queued key says so");
+    assert_eq!(ctl.lock().unwrap().keys.len(), 7, "the rest held back");
+    assert_eq!(r.m.sys.read(0x00_C000) & 0x80, 0, "nothing on the latch");
+    for c in "me\r".bytes() {
+        r.m.sys.adb.key_down(c);
+        r.frames(4);
+        r.m.sys.adb.key_up();
+        r.frames(4);
+    }
+    run_until(&mut r, 600, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"'me'");
+}
+
+#[test]
+fn the_status_says_what_a_driven_program_is_doing() {
+    let (mut r, seen, _, ctl) = live(vec![drive("for i in range(500):\n    pass\nx = input()"), eval("1")], true, &[]);
+    driven(&mut r);
+    r.frames(2);
+    assert_eq!(ctl.lock().unwrap().status, Some(LiveStatus { running: true, in_input: false, key_unread: false }));
+    r.frames(200);
+    assert_eq!(ctl.lock().unwrap().status, Some(LiveStatus { running: true, in_input: true, key_unread: false }));
+    ctl.lock().unwrap().keys.extend(b"\r");
+    run_until(&mut r, 600, |_| !results(&seen).is_empty());
+    r.frames(2);
+    assert_eq!(ctl.lock().unwrap().status.map(|s| s.running), Some(false));
+}
+
+/// An agent with no vision has only this.
+#[test]
+fn the_text_tap_reads_the_screen_while_a_program_runs() {
+    let (mut r, _, _, ctl) = live(vec![drive("print('on the screen')\nwhile True:\n    pass")], true, &[]);
+    driven(&mut r);
+    r.frames(30);
+    ctl.lock().unwrap().want_text = true;
+    r.frames(2);
+    let c = ctl.lock().unwrap();
+    assert!(c.text.as_ref().unwrap().lines().any(|l| l.trim_end() == "on the screen"), "{:?}", c.text);
+    assert!(!c.want_text);
+}
+
 // ---- P6a: a pause on the agent's uncaught error ---------------------------------
 
 use honeycrisp::slot::pythia::{FramesResult, Pause, PauseFrame, SteerAct};

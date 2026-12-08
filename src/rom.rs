@@ -163,6 +163,8 @@ pub fn image_128k() -> Result<Vec<u8>, String> {
 pub const PY_INEXEC: u32 = 0x03_3114;
 pub const PY_TICKS: u32 = 0x03_3124;
 pub const PY_LIMIT: u16 = 1800;
+/// Nonzero while input() reads its line (input.s, rh_noh), in bank 0.
+pub const RH_NOH: u16 = 0x6A0C;
 
 #[cfg(test)]
 mod tests {
@@ -170,6 +172,7 @@ mod tests {
     fn the_exec_clocks_addresses_are_the_roms() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         assert_eq!((PY_INEXEC, PY_TICKS, PY_LIMIT as u32), (img.symbols["py_inexec"], img.symbols["py_ticks"], img.symbols["PY_LIMIT"]));
+        assert_eq!(RH_NOH as u32, img.symbols["rh_noh"]);
     }
 
     use super::*;

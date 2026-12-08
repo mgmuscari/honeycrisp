@@ -64,6 +64,17 @@ pub trait Backend: Send {
     /// `code_stopped`: whether code was running.
     fn wants_stop(&self) -> bool { false }
     fn code_stopped(&mut self, _running: bool) {}
+    /// Wants the text screen, delivered with `screen_text`.
+    fn wants_text(&self) -> bool { false }
+    fn screen_text(&mut self, _text: &str) {}
+    /// Holds a driven program open (docs/design/agent-live-keys.md): its
+    /// clock kept at 0, and `next_key` and `live_status` once a frame. A
+    /// stop gives this up first: held, its clock would be put back.
+    fn wants_live(&self) -> bool { false }
+    /// The next key for the program: asked while it runs and the type-ahead
+    /// queue is empty, so at most one is ever queued.
+    fn next_key(&mut self) -> Option<u8> { None }
+    fn live_status(&mut self, _status: &crate::slot::LiveStatus) {}
     fn drive_busy(&mut self, _on: bool) {}
     /// The guest's pause, each time it changes (its PAUSED notes, a reset,
     /// a KILL): the one truth of whether one is open (mailbox #15).

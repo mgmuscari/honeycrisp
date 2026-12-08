@@ -144,8 +144,9 @@ guest empties the queue (head = tail) before `serve()` takes the next proposal o
 REPL reads a line (`py_undrive`, from `py_wait` and `py_atprompt`). The verdict can
 reach the host just before that, which is harmless: `PY_INEXEC` is no longer 2, so the
 key tap has stopped, and nothing but `vm_poll`'s Ctrl-C check reads the queue there.
-A pause resumed restores `py_dr` with `py_inexec`, so a resumed program counts too. The
-guest owns the head, so this doesn't race. KEYIN's KILLED check (#77) covers the rest.
+A pause isn't an end: its key stays queued for the resume, which restores `py_dr` with
+`py_inexec`. A pause that never resumes unwinds through the same restore. The guest owns
+the head, so this doesn't race. KEYIN's KILLED check (#77) covers the rest.
 
 ### 6. Waiting in `input()` stops for the same reasons a loop does
 

@@ -480,6 +480,38 @@ impl System {
                     if card.wants_picture() { card.screen_picture(&text); }
                 }
             }
+            // Text tap: the text screen, for an agent's look at a running program.
+            if self.slots.iter().flatten().any(|c| c.wants_text()) {
+                let text = self.text_screen().join("\n");
+                for card in self.slots.iter_mut().flatten() {
+                    if card.wants_text() { card.screen_text(&text); }
+                }
+            }
+            // Live tap (docs/design/agent-live-keys.md): a driven program a card
+            // holds open keeps its clock at 0, and gets the agent's next key when
+            // the type-ahead queue is empty, so it never holds more than one.
+            // Written directly to bank 0, as a bus write follows RAMWRT; only the
+            // producer's tail, so nothing races KEYIN, which owns the head.
+            let holds_exec = self.mem.fast.len() > crate::rom::PY_TICKS as usize + 1; // (Threadsnake's RAM)
+            if holds_exec && self.slots.iter().flatten().any(|c| c.wants_live()) {
+                use crate::rom::{KEYQ_BUF, KEYQ_HEAD, KEYQ_LEN, KEYQ_TAIL, PY_INEXEC, PY_TICKS, RH_NOH};
+                let inexec = u16::from_le_bytes([self.mem.fast[PY_INEXEC as usize], self.mem.fast[PY_INEXEC as usize + 1]]);
+                let driven = inexec == 2;
+                if driven && !self.slots.iter().flatten().any(|c| c.wants_stop()) {
+                    self.mem.fast[PY_TICKS as usize..PY_TICKS as usize + 2].fill(0);
+                }
+                let (head, tail) = (self.mem.fast[KEYQ_HEAD as usize], self.mem.fast[KEYQ_TAIL as usize]);
+                let mut unread = head != tail;
+                if driven && !unread {
+                    if let Some(k) = self.slots.iter_mut().flatten().find_map(|c| c.next_key()) {
+                        self.mem.fast[(KEYQ_BUF + tail as u16) as usize] = k;
+                        self.mem.fast[KEYQ_TAIL as usize] = ((tail as u16 + 1) & (KEYQ_LEN - 1)) as u8;
+                        unread = true;
+                    }
+                }
+                let status = crate::slot::LiveStatus { running: driven, in_input: driven && self.mem.fast[RH_NOH as usize] != 0, key_unread: unread };
+                for card in self.slots.iter_mut().flatten() { card.live_status(&status); }
+            }
             // Stop tap (Pythia's run): the agent's EXEC, if its code runs,
             // gets the ROM's own timeout at its next frame (rom::PY_TICKS).
             if self.slots.iter().flatten().any(|c| c.wants_stop()) {
@@ -534,6 +566,17 @@ impl System {
     }
 
     /// Bring the SCC up to the current cycle (its timing is finer than a line).
+    /// The 40-column text screen as 24 lines of ASCII.
+    pub fn text_screen(&self) -> Vec<String> {
+        (0..24).map(|r| {
+            let base = crate::video::text_addr(false, r);
+            self.mem.slow[base..base + 40].iter().map(|&b| {
+                let c = b & 0x7F;
+                (if c < 0x20 { c + 0x40 } else { c }) as char
+            }).collect()
+        }).collect()
+    }
+
     fn sync_scc(&mut self) {
         let d = self.ticks - self.scc_ticks;
         self.scc.advance(d);

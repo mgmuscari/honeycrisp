@@ -45,18 +45,7 @@ pub struct Output {
 
 /// The 40-column text screen as 24 lines of ASCII.
 pub fn screen(m: &Machine) -> Vec<String> {
-    (0..24)
-        .map(|r| {
-            let base = crate::video::text_addr(false, r);
-            m.sys.mem.slow[base..base + 40]
-                .iter()
-                .map(|&b| {
-                    let c = b & 0x7F;
-                    (if c < 0x20 { c + 0x40 } else { c }) as char
-                })
-                .collect()
-        })
-        .collect()
+    m.sys.text_screen()
 }
 
 impl Repl {

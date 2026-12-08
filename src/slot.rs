@@ -14,6 +14,18 @@
 pub mod pythia;
 pub mod scsi;
 
+/// A driven program as the machine shows it, once a frame while a card holds
+/// one open (`Slot::wants_live`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveStatus {
+    /// A driven program is running (`rom::PY_INEXEC` is 2).
+    pub running: bool,
+    /// It's waiting in input().
+    pub in_input: bool,
+    /// The type-ahead queue holds a key nothing has read yet.
+    pub key_unread: bool,
+}
+
 /// A peripheral card. Each access method is one bus cycle of the matching
 /// select line; `write` is `Some(v)` on a write cycle, and the returned byte
 /// is what the card drives onto the data bus on a read cycle.
@@ -68,6 +80,20 @@ pub trait SlotCard {
     fn wants_picture(&self) -> bool { false }
     /// The picture (`slot::pythia::picture`), or "" when super hi-res is off.
     fn screen_picture(&mut self, _text: &str) {}
+    /// Wants the text screen (an agent's look at a program it's driving).
+    /// NOT-FROM-SCHEMATIC: an emulator tap, as the rest.
+    fn wants_text(&self) -> bool { false }
+    /// The text screen's 24 lines (`System::text_screen`), newline-separated.
+    fn screen_text(&mut self, _text: &str) {}
+    /// Holds a driven program open across the agent's turns: its clock is
+    /// kept at 0 while this is true, and `next_key` and `live_status` are
+    /// called once a frame. NOT-FROM-SCHEMATIC: an emulator tap, so that
+    /// keys reach a program while the guest's driver can't answer.
+    fn wants_live(&self) -> bool { false }
+    /// The agent's next key, asked only while a driven program runs and the
+    /// type-ahead queue is empty.
+    fn next_key(&mut self) -> Option<u8> { None }
+    fn live_status(&mut self, _status: &LiveStatus) {}
     /// Wants the agent's code in flight stopped now, by the ROM's own
     /// exec timeout (Pythia's run). NOT-FROM-SCHEMATIC: an emulator tap.
     fn wants_stop(&self) -> bool { false }
