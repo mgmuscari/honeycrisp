@@ -68,6 +68,7 @@ rom_files!(
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
     "threadsnake/numfmt.s",
+    "threadsnake/input.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
     // bank $FF from $E000, below the bridge, seen from bank 0 too
@@ -159,8 +160,8 @@ pub fn image_128k() -> Result<Vec<u8>, String> {
 /// stop). Pythia's `run` ends a program early by setting the count to
 /// one short of the limit (System's stop tap): the ROM's own timeout,
 /// sooner, so the EXEC still answers.
-pub const PY_INEXEC: u32 = 0x03_3110;
-pub const PY_TICKS: u32 = 0x03_3120;
+pub const PY_INEXEC: u32 = 0x03_3114;
+pub const PY_TICKS: u32 = 0x03_3124;
 pub const PY_LIMIT: u16 = 1800;
 
 #[cfg(test)]
@@ -320,16 +321,16 @@ mod tests {
     /// The layout lint (modem U7's bug, the verifier's gate on d7ca327):
     /// no bank's bytes run into the next, and no two sections overlap;
     /// the assembler says so (src/asm.rs), so the shipped ROM can't be
-    /// laid out that way. d7ca327's layout, rebuilt (its 159-byte
-    /// iigs.serial help line), is refused with bank $FD named.
+    /// laid out that way. d7ca327's fault, rebuilt (a help line more than
+    /// $FD has room for), is refused with bank $FD named.
     #[test]
     fn lint_rom_banks_neither_overlap_nor_cross() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         assert_eq!(&img.bytes[(0xFE0000 - ROM_BASE) as usize..][..10], b"PALIMPSEST", "$FE's signature");
         let help = include_str!("../rom/threadsnake/helptext.s");
         let now = help.lines().find(|l| l.contains(",\"serial(data, n, ticks)")).unwrap();
-        let then = r#"        .byte 159,"serial(data, n, ticks) -- send data (a str or bytearray) out of the modem port; return up to n bytes (256 at most) as a str, waiting ticks frames for the first""#;
-        let old = SOURCE.replace(now, then);
+        let then = format!("{now}\n        .byte \"{}\"", "x".repeat(600));
+        let old = SOURCE.replace(now, &then);
         assert_ne!(old, SOURCE);
         let e = assemble(&old, ROM_BASE, ROM_SIZE, 0xFF).unwrap_err();
         // ($FE's signature was emitted first, so the first byte over is a

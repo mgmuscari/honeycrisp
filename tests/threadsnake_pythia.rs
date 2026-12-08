@@ -833,6 +833,46 @@ fn monitor_inside_an_exec_is_an_error() {
     assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"1");
 }
 
+/// Mailbox #61, #65: serve() can't answer inside an EXEC, so input() there
+/// is CPython's with no stdin: the prompt, then EOFError, which its code
+/// may catch; the session carries on.
+#[test]
+fn input_inside_an_exec_is_eoferror() {
+    let (mut r, seen, _audit) = driving(vec![
+        exec("x = input('? ')"),
+        exec("try:\n    input()\nexcept EOFError as e:\n    print('caught', e)"),
+        eval("1"),
+    ], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let first = ExecResult::decode(&res[0].2).unwrap();
+    assert_eq!(first.error, b"EOFError: EOF when reading a line");
+    assert_eq!(first.output, b"? ");
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().output, b"caught EOF when reading a line\n");
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"1");
+}
+
+/// Mailbox #65: a program waiting in input() can't be attached into; the
+/// request waits for >>>, and its answer is still the program's.
+#[test]
+fn a_program_waiting_in_input_is_never_attached_into() {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(eval("x"))].into(), answer: vec![], seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
+    r.type_line("x = input()");
+    r.frames(30);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    r.frames(600); // (an attach at >>> answers within about 113)
+    assert!(results(&seen).is_empty(), "attached while input() waits");
+    let shown = honeycrisp::threadsnake::screen(&r.m);
+    let bottom = shown.iter().rev().map(|l| l.trim_end().trim_end_matches('`')).find(|l| !l.is_empty()).unwrap();
+    assert_eq!(bottom, ">>> x = input()", "input() still waiting, not back at >>>");
+    r.type_line("mine");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"'mine'");
+}
+
 // ---- P6a: a pause on the agent's uncaught error ---------------------------------
 
 use honeycrisp::slot::pythia::{FramesResult, Pause, PauseFrame, SteerAct};

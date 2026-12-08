@@ -684,7 +684,8 @@ PL_FF0     = PL_IMPORT      ; (the helpers from here on: their sources in
                             ; $FF, prodos.s gl_srcff)
 PL_SAVE    = 50             ; (T7b U9: save()'s; its source in $FF)
 PL_INTRO   = 51             ; (dir(), help(), locals(): pause.s; in $FF)
-PL_LAST    = PL_INTRO       ; the last helper compiled on first use
+PL_INPUT   = 52             ; (input(prompt): its source in $FF)
+PL_LAST    = PL_INPUT       ; the last helper compiled on first use
 GP_ONE     = $80            ; bi_genpl: only when given one positional argument
 
 ; Per builtin: where a call with a generator among its positional
@@ -718,6 +719,7 @@ bi_genpl:
         .byte 0, 0, 0, 0                                            ; dir, help, locals, <sig>
         .byte 0, 0, 0                                               ; hex, bin, oct
         .byte PL_VIA                                                ; bytearray
+        .byte 0, 0                                                  ; input, <getline>
         .byte 0, 0, 0, 0, 0                                         ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0                                         ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0                                         ; <hgr> .. <tone>
@@ -1140,6 +1142,7 @@ gl_dflt:
         .byte 0                 ; <import>
         .byte 0                 ; <save>
         .byte 0                 ; <intro>
+        .byte 0                 ; <input>
         .assert * - gl_dflt = PL_LAST + 1 - PL_VIA, "a generator helper without its defaults"
         .assert PL_ENUM - PL_VIA = 7 && PL_ZIP - PL_VIA = 8, "gl_dflt's order"
 
@@ -1375,6 +1378,20 @@ gn_iterables:
         ldx #e_notiter & $FFFF
         jmp ts_raise
 @x:     rts
+
+; input(prompt=None): with a prompt, prelude's <input> writes it (print,
+; so an instance's __str__ runs) and reads the line; without, just that.
+; Entry A16 I16; exit A16 I16, r0 the line, or tail-calling <input>.
+bi_input:
+        ldx #0
+        ldy #1
+        jsl bi_nargs_l
+        lda bi_argc
+        bne @p
+        jsl il_getline_l
+        rts
+@p:     lda #PL_INPUT
+        jmp gn_tailargs
 
 ; Tail-call prelude function A with the positional arguments as a tuple
 ; (r0), as the builtin's result (vm_done makes the call).

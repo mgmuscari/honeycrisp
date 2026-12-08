@@ -50,6 +50,7 @@ bi_table:
         .word bxv_dir & $FFFF, bxv_help & $FFFF, bxv_locals & $FFFF, bxv_sig & $FFFF ; (pause.s)
         .word bi_hex & $FFFF, bi_bin & $FFFF, bi_oct & $FFFF ; (numfmt.s, $FF: modules.s THUNKs)
         .word bi_bytearray & $FFFF      ; (bytearray.s, $FD: a modules.s THUNK)
+        .word bi_input & $FFFF, bi_getline & $FFFF ; (gens.s; input.s, $FF: a modules.s THUNK)
         .word bi_text & $FFFF, bi_shr & $FFFF, bi_palette & $FFFF ; (the iigs module, T6b:
         .word bi_scb & $FFFF, bi_clear & $FFFF                    ; modules.s, iigs.s)
         .word bi_plot & $FFFF, bi_pixel & $FFFF, bi_line & $FFFF, bi_rect & $FFFF, bi_fill & $FFFF
@@ -93,6 +94,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
         .byte 0, 0, 0           ; hex, bin, oct
         .byte 0                 ; bytearray
+        .byte 0, 0              ; input, <getline>
         .byte 0, 1, 0, 0, 0     ; <text>, <shr> (mode=, clear=), <palette>, <scb>, <clear>
         .byte 0, 0, 0, 1, 0     ; <plot> .. <fill> (<rect>: xor=)
         .byte 0, 0, 0, 0, 0     ; <hgr>, <hplot>, <hline>, <mouse>, <tone>
@@ -1126,6 +1128,7 @@ is_types:
         .byte 0, 0, 0, 0        ; dir, help, locals, <sig>
         .byte 0, 0, 0           ; hex, bin, oct
         .byte TY_BYTES          ; bytearray
+        .byte 0, 0              ; input, <getline>
         .byte 0, 0, 0, 0, 0     ; <text> .. <clear>
         .byte 0, 0, 0, 0, 0     ; <plot> .. <fill>
         .byte 0, 0, 0, 0, 0     ; <hgr> .. <tone>

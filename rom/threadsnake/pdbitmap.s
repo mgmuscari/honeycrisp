@@ -653,4 +653,8 @@ pw_used:
         sec
         rts
 
+; The banner's last line (palimpsest.s; the 128 KB build has its own).
+msg_hint:
+        .byte 13,"monitor() GOES TO THE * MONITOR",13,0
+
         .assert * <= $FFF000, "pdbitmap.s runs into the bridge"

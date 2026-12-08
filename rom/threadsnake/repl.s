@@ -158,6 +158,7 @@ ts_repl:
         sta f:rp_tq
         sta f:rp_skip
         sta f:rh_ag
+        sta f:rh_noh
         ldx #s_prompt & $FFFF
 @read:  jsr ts_puts
         jsl BR_GETLNP           ; X = the length (the bridge: the card may

@@ -1024,9 +1024,13 @@ Three things for agent mode, in every profile unless noted:
   Applesoft and Keyboard profiles apply.
 - **Out of scope:** Pythia on the web (increment 2); writing to disk;
   toolbox calls from Threadsnake.
-- **When `input()` arrives** (mailbox #65), it must (a) read through
-  plain `BR_GETLN`, never `BR_GETLNP`, so a program waiting for input can
-  never be attached into, and (b) raise `EOFError: EOF when reading a
-  line` inside an EXEC or EVAL (CPython with no stdin), since `serve()`
-  can't answer meanwhile. Driving a running program (games, `input()`)
-  is a later design.
+- **`input()` (mailbox #65), as built:** `rom/threadsnake/input.s`. (a) The
+  read goes through `BR_GETLNP` with `rh_noh` set, which takes the prompt's
+  no-card path: the card is never looked at, so a program waiting for input
+  can't be attached into. (This replaces the note's "plain `BR_GETLN`": that
+  has no Ctrl-C and doesn't tick the voices.) (b) Inside an EXEC or EVAL it
+  raises `EOFError: EOF when reading a line` (CPython with no stdin), since
+  `serve()` can't answer meanwhile. Driving a running program (games,
+  `input()`) is a later design, and has to revisit (b): `run` is an EXEC.
+  KILL while a session's program waits there isn't polled: the card's reset
+  deals with it.

@@ -359,6 +359,7 @@ bi_names:
         .byte 3,"dir", 4,"help", 6,"locals", 5,"<sig>" ; (the agent's helpers: pause.s)
         .byte 3,"hex", 3,"bin", 3,"oct" ; (numfmt.s, graphics U0)
         .byte 9,"bytearray"             ; (bytearray.s, graphics U2)
+        .byte 5,"input", 9,"<getline>"  ; (gens.s, input.s)
 ; ...then the iigs module's natives, builtins BI_N on (T6b, mailbox #8), in
 ; the same run, so builtin k is still name KW_N + k...
 ig_names:
