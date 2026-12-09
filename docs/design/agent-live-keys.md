@@ -371,5 +371,6 @@ Where the build differs from the proposal above:
 
 **Tried with a real model** (Maddy, in the browser, 2026-12-08): a number-guessing game over
 `input()`, played by `type`, and a program moved with the arrow keys through `iigs.key(True)`,
-driven by `key`. Both worked. Not tried: a graphics program, or a long session.
+driven by `key`, and a super hi-res game played from `look`. All three worked. Not tried: the
+desktop path with a real model, or a long session.
 
