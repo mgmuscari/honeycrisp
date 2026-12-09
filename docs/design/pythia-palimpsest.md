@@ -261,10 +261,10 @@ As built (T2, after U3; `rom/threadsnake/pythia.s`, in bank `$FC`):
 
 As built (after P3; `src/slot/pythia/palimpsest.rs`):
 - **Actions:** exec, eval, state, and look (only with vision: mailbox #64),
-  plus the machine's wait, note, patch, revise and done. There is no `key`:
-  `serve()` can't answer while an EXEC runs, so driving a running program
-  (a game, input()) is a later design (mailbox #61). The prompt says an
-  exec or eval has 30 seconds.
+  plus the machine's wait, note, patch, revise and done. `serve()` can't answer
+  while an EXEC runs (mailbox #61), and the prompt says an exec or eval has 30
+  seconds. Driving a running program (a game, input()) came later, through host
+  taps: `run`, `type`, `key`, `stop`; `docs/design/agent-live-keys.md`.
 - **Not done yet:** the prompt names the deviations and peek, poke, run
   and monitor, but not the ROM's own documentation strings.
 
@@ -1030,7 +1030,6 @@ Three things for agent mode, in every profile unless noted:
   can't be attached into. (This replaces the note's "plain `BR_GETLN`": that
   has no Ctrl-C and doesn't tick the voices.) (b) Inside an EXEC or EVAL it
   raises `EOFError: EOF when reading a line` (CPython with no stdin), since
-  `serve()` can't answer meanwhile. Driving a running program (games,
-  `input()`) is a later design, and has to revisit (b): `run` is an EXEC.
-  In a session the wait watches KILLED and the exec's clock (`il_frame`), so a
+  `serve()` can't answer meanwhile. A driven EXEC, what `run` starts, reads
+  the line the agent types. In a session the wait watches KILLED and the exec's clock (`il_frame`), so a
   program waiting there stops as a loop does; `docs/design/agent-live-keys.md`.

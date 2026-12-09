@@ -930,7 +930,7 @@ CPython builtins that **aren't** here: `float`, `complex`, `bytes`, `memoryview`
 
 `print` takes `sep`, `end` and `flush`, but no `file=`.
 
-`input(prompt='')` writes the prompt, reads a line and returns it without its Return. Delete edits as you type, and up and down recall lines from `>>>`; the answer itself isn't kept. Ctrl-C is a `KeyboardInterrupt`. A line past 253 characters is a `ValueError`. There is no Ctrl-D, so `EOFError` comes only inside an agent's exec, which has no keyboard. For a single key, or to keep a program moving while it waits, see [the iigs module](50-iigs).
+`input(prompt='')` writes the prompt, reads a line and returns it without its Return. Delete edits as you type, and up and down recall lines from `>>>`; the answer itself isn't kept. Ctrl-C is a `KeyboardInterrupt`. A line past 253 characters is a `ValueError`. There is no Ctrl-D, so `EOFError` comes only inside an agent's exec or eval, which has no keyboard; a program an agent is [driving](80-pythia#driving) reads what it types. For a single key, or to keep a program moving while it waits, see [the iigs module](50-iigs).
 
 Next: [exec and eval](#exec)
 

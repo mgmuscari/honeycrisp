@@ -21,6 +21,7 @@ Pythia is an AI card for slot 4. You give it a goal, and an agent, run by a lang
 - [Talking to it](#talking) · [Take Over](#take-over)
 - [KILL](#kill) · [End](#end)
 - [On Palimpsest](#palimpsest) · [What it can do there](#palimpsest-actions)
+- [Driving a program](#driving)
 - [On Applesoft](#applesoft)
 - [When its code fails](#errors)
 - [The debugger and breakpoint()](#debugger)
@@ -216,6 +217,8 @@ The button becomes **Resume** (F4 again). The agent is told you took over, looks
 
 Messages you type while holding it reach it when it resumes.
 
+A program it's [driving](#driving) keeps running while you hold it, and the keyboard is yours to use with it. If it ends meanwhile, the agent is told when it resumes.
+
 Taking over isn't KILL. KILL still works while you hold it.
 
 Next: [KILL](#kill)
@@ -266,7 +269,7 @@ Each step it can see:
 
 It works in the same globals as you. A function it defines is there for you to call at `>>>`, and yours are there for it.
 
-Its code has 30 seconds a go, then `TimeoutError`. It can't call `run()` or `monitor()`, which need the keyboard.
+An `exec` or `eval` has 30 seconds, then `TimeoutError`, and it has no keyboard: `input()` there raises `EOFError`. It can't call `run()` or `monitor()`. To use a program the way you would, it starts it with **run** and [drives it](#driving).
 
 It knows Threadsnake's differences from CPython: a reference to them is part of its instructions.
 
@@ -281,7 +284,8 @@ Each step is one of these:
 | | |
 |---|---|
 | exec, eval | run statements; evaluate an expression and see its repr |
-| run | run a statement for at most some seconds, then look at the screen |
+| run | start a program and watch it; it keeps running ([Driving a program](#driving)) |
+| type, key, stop | send a running program keys; stop it |
 | look, state | see the screen; read the session's state |
 | read, write, edit | read a file's lines; write or change a file on disk |
 | save | write its own definitions to disk as `NAME.py` |
@@ -293,6 +297,38 @@ Each step is one of these:
 | done | hand the machine back, with a message |
 
 At a pause (next cards) it can also read every frame, run code in one, and decide how the program goes on.
+
+Next: [Driving a program](#driving)
+
+---
+
+## Driving a program {#driving}
+
+The agent can use a running program across its turns: answer its prompts, press its keys and watch what it does.
+
+**run** starts the program and watches it for some seconds, 5 unless it says otherwise, at most 20. If the program hasn't ended by then, it keeps running. Each step after that the agent sees what the program is doing, and whether it's waiting in `input()`, with the text screen in place of the session's state. It can then:
+
+| | |
+|---|---|
+| type | type text; a line ending in `\n` is a Return |
+| key | press named keys: RETURN, ESC, TAB, DELETE, SPACE and the arrows |
+| look | see the screen, as a picture too |
+| wait | let it run for up to 30 seconds; a wait ends early if the program ends or pauses |
+| stop | stop it, and see what it printed |
+
+Each key is delivered as the program reads it, at most one a frame. The agent is told how many were read. If the program doesn't read a key for 2 seconds, the rest are dropped and the agent is told why.
+
+While a program runs, the agent can't `exec`, `eval` or change files, because the code that would do it is waiting for the program. It's told so, and nothing is sent. **done** stops the program first, and so does running out of steps.
+
+**What can be driven.** The agent's keys reach `input()`, `iigs.key()` and `iigs.events()`. A program reading `peek(0xC000)` sees only the real keyboard, so the agent can't type into it. `http.getpass` reads the keyboard that way on purpose, so an agent can never type into it.
+
+**Its 30 seconds don't apply** while the agent holds the program open. If the agent's session goes away, a cancelled one included, the program's clock starts and it gets a `TimeoutError` within 30 seconds. KILL stops it at once.
+
+**You can type too.** Your keys and the agent's go to the same program. Ctrl-C on your keyboard stops the program and ends the session. The agent has no Ctrl-C.
+
+Each of the agent's keys is in the audit log.
+
+**A program it pauses.** A `breakpoint()`, or a raise it's catching, pauses the program as usual. **continue** and the other steers resume it, and it's still the agent's to answer. An `exec` at a pause ends the paused program; `exec_in` doesn't.
 
 Next: [On Applesoft](#applesoft)
 
@@ -342,7 +378,7 @@ Paused: ZeroDivisionError: integer division or modulo by zero in f, line ... (F6
 
 No model is called until you press **F6**. Then Pythia looks and explains. Ask it to fix things, and it may. **Ctrl-C** lets the error go on as usual.
 
-`breakpoint()` pauses the same way, in your program with the debugger on, or in the agent's code; the agent's **continue** resumes it. Anywhere else it does nothing:
+`breakpoint()` pauses the same way, in your program with the debugger on, or in the agent's code; the agent's **continue** resumes it. A program it's [driving](#driving) stays driven after the resume. Anywhere else it does nothing:
 
 ```python
 def g():

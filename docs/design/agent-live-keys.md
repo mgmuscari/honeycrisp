@@ -1,6 +1,6 @@
 # The agent drives a running program
 
-**Status:** DRAFT · **Weight:** design · **Test command:** `cargo test --release --test threadsnake_input --test threadsnake_pythia --test threadsnake_harness && cargo test --release --lib slot::pythia`
+**Status:** BUILT (see "As built", at the end) · **Weight:** design · **Test command:** `cargo test --release --test threadsnake_input --test threadsnake_pythia --test threadsnake_harness && cargo test --release --lib slot::pythia`
 
 Builds on `feature/input`. Answers the "later design" named in
 `docs/design/pythia-palimpsest.md` (P4, and the `input()` note in Open).
@@ -66,8 +66,11 @@ from before a stop, goes too: nothing was stopped, so a look is simply now.
   the session. `stop` is the agent's way. `type` and `key` refuse code 3 before
   anything is sent.
 
-The profile holds `running: Option<Live>` (statement, start time). A verdict
-arriving at any time clears it, including a pause's.
+The profile holds `running: Option<String>` (the statement). A verdict arriving at any
+time clears it. If it's a pause's, the statement moves to `parked`: a steer of that pause
+takes the lease up again, and the program is `running` once more (Maddy's goal: a program
+with a `breakpoint()` before its `input()` must still be answerable). A pause closed some
+other way, by an exec at the globals, clears `parked`.
 
 ### 2. Observing without `serve()`
 
@@ -169,11 +172,22 @@ takes `il_getline`'s own path, which follows `vm_poll`'s rule for agent code:
 
 ### 7. `iigs.key()`
 
-`iigs.key(wait=False)`: the next key's code, 0-127, or None. It reads the latch,
-then the queue. With `wait=True` it spins on `vm_poll`, so Ctrl-C, KILL, the clock
-and the voices all work. It takes a queued key the way KEYIN does (take it, then
-check KILLED: #77), and leaves a Ctrl-C for `vm_poll`. While `iigs.events` captures,
-it returns None, as `peek(0xC000)` sees nothing then.
+`iigs.key(wait=False, /)`: the next key's code, 0-127, or None; with a true `wait`,
+it waits for one. Positional only, as `iigs.wait`. Each call:
+
+1. `vm_poll`, so Ctrl-C, KILL, the clock and the voices all work.
+2. The latch: a key there is taken and its strobe cleared. A Ctrl-C in either form is
+   left for `vm_poll`.
+3. The queue, unless `py_inexec` is 1: a key at its head is taken, then `vm_poll` runs
+   again (take it, then check KILLED: #77), and a Ctrl-C is left. An exec's code sees the
+   latch only, so an `exec_in` can't take a key parked for a paused program.
+4. Nothing: None, or with `wait`, back to 1.
+
+While `iigs.events` captures, the keys are the capture's: it returns None, as
+`peek(0xC000)` sees nothing then, and `key(True)` raises RuntimeError, since it could never
+return. `key(True)` in an exec or eval is EOFError, as `input()` is: nothing can send those
+keys. There are no modifiers and no key-up: `iigs.events` has those. An agent's keys arrive
+at most one a frame.
 
 - A `<key>` native in `ig_names`, with `IG_N` + 1, in `input.s` (`$FF`).
 - The manual's `getkey()` recipe (`docs/manual/50-iigs.md`) becomes `iigs.key(True)`.
@@ -324,3 +338,36 @@ before merge, which includes the corpus suites (about 24 min) because `defs.s` c
   Maddy's say-so first.
 - **`feature/input` isn't merged.** This branch builds on it and its corpus suites are
   still owed.
+
+## As built
+
+Where the build differs from the proposal above:
+
+- **`start` became `run`** (Maddy): one action, and it no longer stops the program.
+- **The order:** U2 before U1, since a waiting `input()` needs a driven EXEC to test.
+- **`input.s` is at `$FF:DC00`**, the free run above Palimpsest's firmware. `$FD`, the bridge
+  and both other `$FF` runs were too small; `iigs.wait` moved there too, and `msg_hint` to
+  `pdbitmap.s`.
+- **The lease and status follow the backend, not the card's proposal gate.** The status has
+  to see a program's end, past its verdict. Only `next_key` keeps the gate.
+- **`send_keys` can't always tell.** A key queued as a program stops was read, or went with
+  the queue. It says "may not have read that one" rather than guess.
+- **`wait` in `iigs.key` is a bool or an int,** not any truthy value: an instance's `__bool__`
+  can't run on that path.
+- **Tests the work changed:** `iigs_play` measures from `play()`'s entry, as its torture
+  branch and the ROM do (#76): its setup can move the first sound across a frame edge. The
+  palette budget test times the PEAs themselves. The harness pins the clock.
+
+**Known limits:**
+- A Ctrl-C through the queue (only tests do that) isn't seen behind a stuck agent key: `vm_poll`
+  looks only at the head. The real keyboard's goes through the latch.
+- Cancel leaves a program up to 30 s of clock. KILL is immediate.
+- The lease has no time limit of its own: only its release paths end it. They're the worker's
+  exit (a Drop guard on the desktop, `agent()` on the web), a reset and KILL.
+- After a Ctrl-C, an error raised in a `finally` prints `RuntimeError: pythia() drives the session`
+  at `>>>`. It's misleading, not harmful, and a stopped loop does the same.
+- Real-keyboard keys pressed before a program reads them are lost to the one-key latch, as the
+  manual says.
+
+**Not yet tried:** a real model.
+
