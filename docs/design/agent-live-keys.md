@@ -369,5 +369,7 @@ Where the build differs from the proposal above:
 - Real-keyboard keys pressed before a program reads them are lost to the one-key latch, as the
   manual says.
 
-**Not yet tried:** a real model.
+**Tried with a real model** (Maddy, in the browser, 2026-12-08): a number-guessing game over
+`input()`, played by `type`, and a program moved with the arrow keys through `iigs.key(True)`,
+driven by `key`. Both worked. Not tried: a graphics program, or a long session.
 
