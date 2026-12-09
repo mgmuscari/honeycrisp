@@ -66,6 +66,7 @@ bi_table:
         .word bi_events & $FFFF, bi_wait & $FFFF ; (events.s)
         .word bi_clip & $FFFF           ; (iigs.clip: text.s)
         .word bi_serial & $FFFF         ; (iigs.serial: serial.s)
+        .word bi_iikey & $FFFF          ; (iigs.key: input.s)
         .assert * - bi_table = BI_END * 2, "a builtin without a routine"
 ; Per builtin: 1 when it takes keyword arguments (methods.s kw_get).
 bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
@@ -109,6 +110,7 @@ bi_kwok: .byte 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0
         .byte 0, 0              ; <events>, <wait>
         .byte 0                 ; <clip>
         .byte 0                 ; <serial>
+        .byte 0                 ; <key>
         .assert * - bi_kwok = BI_END, "a builtin without its keyword flag"
 
 
@@ -1143,6 +1145,7 @@ is_types:
         .byte 0, 0              ; <events>, <wait>
         .byte 0                 ; <clip>
         .byte 0                 ; <serial>
+        .byte 0                 ; <key>
         .assert * - is_types = BI_END, "a builtin without its isinstance type"
 
 ; repr(x): a new str of what printing x's repr prints. restartable, as

@@ -68,9 +68,11 @@ rom_files!(
     "threadsnake/sony.s",
     "threadsnake/pdwrite.s",
     "threadsnake/numfmt.s",
-    "threadsnake/input.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
+    // what waits on the keyboard (input(), iigs.wait, iigs.key): bank $FF,
+    // above Palimpsest's firmware
+    "threadsnake/input.s",
     // bank $FF from $E000, below the bridge, seen from bank 0 too
     "threadsnake/track.s",
     "threadsnake/track_emu.s",
@@ -3274,7 +3276,7 @@ S = (100, 50, 4, 64)\n";
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'clip', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'serial', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wait', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'clip', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'key', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'serial', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wait', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -5022,8 +5024,14 @@ pea_b:  lda f:$019DFE
                 let got = changes(&log);
                 assert_eq!(got.len(), 4, "{body}: {got:?}");
                 if !torture {
-                    for (g, w) in got.iter().zip(want) {
-                        assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                    // From play()'s entry, as the ROM times a track (#76): its
+                    // setup moves the first sound across a frame edge, not the
+                    // boundaries. The first sound comes within two frames of it.
+                    let (e, first) = (entry.expect("play() ran"), log.iter().position(|l| l.0).unwrap());
+                    assert!(first >= e && first - e <= 2, "{body}: first sound at {first}, entry {e}");
+                    let from_entry: Vec<usize> = got.iter().map(|g| first + g - e).collect();
+                    for (g, w) in from_entry.iter().zip(want) {
+                        assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {from_entry:?} from its entry, want {want:?}");
                     }
                 } else {
                     // (Lead's ruling on reviewer #31: with the collector

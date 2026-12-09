@@ -1090,7 +1090,7 @@ KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
 BI_N       = 112            ; builtins, named after the keywords (bi_names)
-IG_N       = 36             ; then the iigs module's natives (T6b, mailbox #8,
+IG_N       = 37             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -1133,6 +1133,7 @@ BI_EVENTS  = BI_N + 32      ; (iigs.events: events.s, ts-deck #L4)
 BI_WAIT    = BI_N + 33      ; (iigs.wait: events.s)
 BI_CLIP    = BI_N + 34      ; (iigs.clip: text.s)
 BI_SERIAL  = BI_N + 35      ; (iigs.serial: serial.s, the modem port)
+BI_KEY     = BI_N + 36      ; (iigs.key: input.s)
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)

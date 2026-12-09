@@ -1327,6 +1327,90 @@ fn the_text_tap_reads_the_screen_while_a_program_runs() {
     assert!(!c.want_text);
 }
 
+// ---- iigs.key in a session -------------------------------------------------
+
+/// Nothing can send an exec keys: as input(), not a 30 s wait.
+#[test]
+fn key_true_in_an_exec_is_eoferror() {
+    let (mut r, seen, _audit) = driving(vec![exec("import iigs\niigs.key(True)"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 400, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, b"EOFError: EOF when reading a line");
+}
+
+/// A program the agent drives reads its keys with key(), as a game does.
+#[test]
+fn a_driven_program_reads_the_agents_keys_with_key() {
+    let (mut r, seen, _, _ctl) = live(vec![drive("import iigs\nx = [iigs.key(True) for i in range(3)]"), eval("x")], true, b"abc");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"[97, 98, 99]");
+}
+
+/// And its wait is on the clock, as a loop's is.
+#[test]
+fn a_waiting_key_times_out_with_nobody_holding_it() {
+    let (mut r, seen, _, _ctl) = live(vec![drive("import iigs\niigs.key(True)")], false, &[]);
+    run_until(&mut r, 2200, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// A stop reaches it, by the same clock.
+#[test]
+fn a_stop_reaches_a_waiting_key() {
+    let (mut r, seen, _, ctl) = live(vec![drive("import iigs\niigs.key(True)")], true, &[]);
+    driven(&mut r);
+    r.frames(60);
+    {
+        let mut c = ctl.lock().unwrap();
+        (c.on, c.stop) = (false, true);
+    }
+    run_until(&mut r, 20, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// The key parked for a paused program is that program's: code run in the
+/// pause can't take it, and the resume finds it.
+#[test]
+fn code_in_a_pause_cant_take_a_key_parked_for_the_program() {
+    let cont = Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+    let in_frame = Action::Eval { frame: 0, source: b"iigs.key()".to_vec() };
+    let (mut r, seen, _) = pausing(vec![
+        Event::Propose(drive("import iigs\nbreakpoint()\nx = iigs.key(True)")),
+        Event::Propose(in_frame),
+        Event::Propose(cont),
+        Event::Propose(eval("x")),
+    ], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.press(b'Q'); // parked: the queue's, the program's next
+    run_until(&mut r, 3000, |_| results(&seen).len() >= 4);
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"None", "code in the pause");
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().repr, b"81", "the program, resumed");
+}
+
+/// KILL: a key taken after it goes nowhere (#77).
+#[test]
+fn a_key_after_a_kill_never_reaches_the_program() {
+    let (mut r, _, audit, _ctl) = live(vec![drive("import iigs\nwhile True:\n    k = iigs.key()\n    if k:\n        poke(0x7F0, 1)")], true, &[]);
+    driven(&mut r);
+    r.frames(120); // (its import)
+    let before = r.m.sys.read(0x00_07F0);
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.press(b'Q');
+    r.frames(5);
+    assert_eq!(r.m.sys.read(0x00_07F0), before, "the program never had it");
+    kill_resets(&mut r, &audit, 60);
+}
+
+/// The manual says so: the agent's keys reach a program that captures events.
+#[test]
+fn a_driven_program_gets_the_agents_keys_through_events() {
+    let src = "import iigs\niigs.events(True)\nx = []\nwhile len(x) < 3:\n    x += iigs.events()";
+    let (mut r, seen, _, _ctl) = live(vec![drive(src), eval("x")], true, b"abc");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"[('key', 97, 0), ('key', 98, 0), ('key', 99, 0)]");
+}
+
 // ---- P6a: a pause on the agent's uncaught error ---------------------------------
 
 use honeycrisp::slot::pythia::{FramesResult, Pause, PauseFrame, SteerAct};

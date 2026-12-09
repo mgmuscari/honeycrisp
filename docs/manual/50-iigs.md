@@ -593,22 +593,18 @@ Next: [The keyboard](#keyboard)
 
 ## The keyboard {#keyboard}
 
-The keyboard is two addresses. `peek(0xC000)` is 128 or more when a key is waiting; its low 7 bits are the key's code. `poke(0xC010, 0)` takes the key, so the next one can arrive.
+`iigs.key()` returns the next key's code, or `None` if no key is waiting. `iigs.key(True)` waits for one:
 
 ```python
-def getkey():
-    while peek(0xC000) < 128:
-        pass
-    k = peek(0xC000) & 127
-    poke(0xC010, 0)
-    return k
-
-print('you pressed', getkey())
+import iigs
+print('you pressed', iigs.key(True))
 ```
 
 Some codes: Return 13, Esc 27, Tab 9, Delete 127, Space 32, left arrow 8, right 21, up 11, down 10. Letters are their ASCII codes.
 
-This holds one key: a second key pressed before you take the first replaces it. To catch every key and click, use [events](#events).
+It holds one key: a second key pressed before you take the first replaces it. It gives no modifiers. To catch every key and click, with Shift and the rest, use [events](#events). While `iigs.events` is capturing, `key()` is `None` and `key(True)` is a `RuntimeError`: the capture has the keys.
+
+Underneath, the keyboard is two addresses: `peek(0xC000)` is 128 or more when a key is waiting, its low 7 bits the code, and `poke(0xC010, 0)` takes it. A program that reads them sees only the real keyboard, so an attached agent can't type into it; that is how `http.getpass` keeps your password out of its reach. A program that uses `iigs.key()` or `input()` can be driven by an agent.
 
 Next: [Events](#events)
 

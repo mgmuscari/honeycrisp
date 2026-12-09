@@ -1,12 +1,105 @@
 ; =====================================================================
-; Natives that wait on the keyboard: input()'s line and iigs.wait. Bank
-; $FF ($FD and the bridge have no room); $FE keeps each one's dispatch
-; entry, a THUNK (modules.s).
+; Natives that wait on the keyboard: input()'s line, iigs.wait and iigs.key.
+; Bank $FF, in the free run above Palimpsest's firmware ($FD, the bridge and
+; $FF's other runs have no room), leaving the firmware room to grow; $FE keeps
+; each one's dispatch entry, a THUNK (modules.s).
 ; =====================================================================
+
+        .org $FFDC00
 
         LONG il_getline_l, il_getline
         LONG ev_wait_l, ev_wait
         LONG il_frame_l, il_frame
+        LONG il_key_l, il_key
+
+; iigs.key(wait=False, /): the next key's code, or None; wait: until there is
+; one. See docs/design/agent-live-keys.md 7. An exec's code (py_inexec 1) sees
+; the latch only: the queue is a driven program's, or the keyboard's own at no
+; agent's code. vm_poll first, each time round: Ctrl-C, KILL, the clock and the
+; voices; a key from the queue is taken, then KILLED checked (#77), by a poll.
+; Entry A16 I16 (bi_args, bi_argc); exit A16 I16, r0 the result.
+il_key:
+        ldx #0
+        ldy #1
+        jsl bi_nargs_l
+        lda #$0000
+        ldx bi_argc
+        beq @w0
+        ldy #0
+        lda [bi_args],y
+        sta t0
+        ldy #2
+        lda [bi_args],y
+        sta t0+2
+        jsl bi_int_l            ; (a bool or an int; TypeError for the rest)
+        lda m0
+        ora m0+2
+@w0:    pha                     ; 1,s: wait
+        beq @go
+        lda f:py_stop           ; nobody can send those keys: as input()
+        bne @eof
+        lda f:py_inexec
+        cmp #1
+        beq @eof
+        lda f:ev_on             ; the capture has the keys: it'd never return
+        beq @go
+        ldx #ef_keycap & $FFFF
+        jml ts_raise_ff_l
+@eof:   ldx #ef_eof & $FFFF
+        jml ts_raise_ff_l
+@go:    jsl vm_poll_l
+        lda f:ev_on
+        bne @none
+        M8
+        lda f:kbd               ; the latch (one byte: $C001 is a soft switch's
+        bpl @q                  ; neighbour)
+        and #$7F
+        cmp #3                  ; a Ctrl-C: vm_poll's
+        beq @q
+        sta f:kbdstrb
+        bra @got
+@q:     M16
+        lda f:py_inexec
+        cmp #1
+        beq @none
+        M8
+        lda f:kqhead
+        cmp f:kqtail
+        beq @none8
+        M16
+        and #$00FF
+        tax
+        lda f:kqbuf,x
+        and #$007F
+        cmp #3                  ; (vm_poll's, at the head)
+        beq @none
+        pha
+        txa
+        inc a
+        and #$000F
+        M8
+        sta f:kqhead
+        M16
+        jsl vm_poll_l           ; (KILLED: it goes)
+        pla
+        bra @have
+@none8: M16
+@none:  lda 1,s
+        bne @go
+        pla
+        lda #C_NONE
+        sta r0
+        stz r0+2
+        rts
+@got:   M16
+        and #$007F
+@have:  sec
+        rol a
+        sta r0
+        stz r0+2
+        pla
+        rts
+ef_keycap: .byte "RuntimeError: iigs.events has the keys: key(True) would never return",0
 
 ; The bridge's frame routine (br_tick, while KSW waits for a key): ig_frame,
 ; and while input() waits in a session (rh_noh = 2) what vm_poll would watch
@@ -212,3 +305,5 @@ ev_wait:
 ev_waitx:                       ; (rom.rs: where wait returns)
         rts
 ef_wfrm: .byte "ValueError: frames must be in range(0, 32768)",0
+
+        .assert * <= $FFE000, "input.s runs into track.s"

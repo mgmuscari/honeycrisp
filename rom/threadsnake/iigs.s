@@ -105,6 +105,7 @@ bm_iigs:
         .byte "wait = <wait>",10
         .byte "clip = <clip>",10
         .byte "serial = <serial>",10
+        .byte "key = <key>",10
         .byte 0
 
 ; Super hi-res memory, $E1 (long, always: DBR stays $FF).

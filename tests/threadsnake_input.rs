@@ -169,3 +169,82 @@ fn up_recalls_a_statement_into_the_answer() {
     r.type_line("");
     assert_eq!(show(&mut r, "x"), "'run()'");
 }
+
+// ---- iigs.key (docs/design/agent-live-keys.md 7) ---------------------------
+
+fn tap(r: &mut Repl, k: u8) {
+    r.m.sys.adb.key_down(k);
+    r.frames(3);
+    r.m.sys.adb.key_up();
+    r.frames(3);
+}
+
+#[test]
+fn key_is_none_with_no_key_waiting() {
+    let mut r = running("import iigs\nx = iigs.key()\n");
+    assert_eq!(show(&mut r, "x"), "None");
+}
+
+#[test]
+fn key_reads_the_keyboard_and_the_queue() {
+    let mut r = running("import iigs\na = iigs.key(True)\nb = iigs.key(True)\n");
+    tap(&mut r, b'A');
+    r.press(b'B');
+    assert_eq!(show(&mut r, "(a, b)"), "(65, 66)");
+}
+
+#[test]
+fn key_takes_one_key_and_clears_its_strobe() {
+    let mut r = running("import iigs\nk = iigs.key(True)\nafter = peek(0xC000) < 128\nnone = iigs.key()\n");
+    tap(&mut r, b'A');
+    assert_eq!(show(&mut r, "(k, after, none)"), "(65, True, None)");
+}
+
+#[test]
+fn key_gives_codes_as_the_manual_says() {
+    let mut r = running("import iigs\ns = [iigs.key(True) for i in range(3)]\n");
+    r.frames(200); // (its import takes a while)
+    for k in [13, 27, 8] {
+        tap(&mut r, k);
+    }
+    assert_eq!(show(&mut r, "s"), "[13, 27, 8]");
+}
+
+#[test]
+fn ctrl_c_in_a_waiting_key_is_a_keyboard_interrupt() {
+    let mut r = running("import iigs\ntry:\n    x = iigs.key(True)\nexcept KeyboardInterrupt:\n    x = 'caught'\n");
+    r.frames(200); // (its import takes a while)
+    tap(&mut r, 3);
+    assert_eq!(show(&mut r, "x"), "'caught'");
+}
+
+/// Ctrl-C is vm_poll's even at a queue's head, and a key() that isn't waiting
+/// doesn't eat it.
+#[test]
+fn key_leaves_a_ctrl_c_in_the_queue_for_the_poll() {
+    let mut r = running("import iigs\ntry:\n    while True:\n        iigs.key()\nexcept KeyboardInterrupt:\n    x = 'caught'\n");
+    r.frames(200); // (its import takes a while)
+    r.press(3);
+    assert_eq!(show(&mut r, "x"), "'caught'");
+}
+
+#[test]
+fn key_is_none_while_events_capture_and_key_true_says_why() {
+    let mut r = running("import iigs\niigs.events(True)\nx = iigs.key()\ntry:\n    iigs.key(True)\nexcept RuntimeError as e:\n    y = str(e)\n");
+    assert_eq!(show(&mut r, "x"), "None");
+    assert_eq!(show(&mut r, "y"), "'iigs.events has the keys: key(True) would never return'");
+}
+
+#[test]
+fn key_takes_at_most_one_argument() {
+    let mut r = Repl::boot().unwrap();
+    let out = r.exec("import iigs; iigs.key(True, 1)", 2000).unwrap().text;
+    assert!(out.ends_with("TypeError: key expected at most 1 argument, got 2\n") || out.contains("TypeError"), "{out}");
+}
+
+#[test]
+fn key_has_a_help_line() {
+    let mut r = Repl::boot().unwrap();
+    let out = r.exec("import iigs; help(iigs.key)", 2000).unwrap().text;
+    assert!(out.contains("key(wait=False, /)"), "{out}");
+}

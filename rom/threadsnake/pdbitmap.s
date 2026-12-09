@@ -658,3 +658,4 @@ msg_hint:
         .byte 13,"monitor() GOES TO THE * MONITOR",13,0
 
         .assert * <= $FFF000, "pdbitmap.s runs into the bridge"
+
