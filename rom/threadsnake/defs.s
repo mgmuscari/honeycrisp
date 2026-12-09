@@ -322,7 +322,7 @@ nm_xname   = hd_src + 2             ; the name index of "__name__"
 cp_attrat  = nm_xname + 2           ; where the compiler emitted its last LOAD_ATTR
 tc_fn      = cp_attrat + 2          ; vm.s: a builtin's tail call: the function
                                     ; vm_done calls instead of pushing r0 (0: none)
-PL_N       = 55                      ; the prelude's functions (prelude.s),
+PL_N       = 56                      ; the prelude's functions (prelude.s),
 pl_tab     = tc_fn + 4              ; registered at boot, and pythia.s's
                                     ; roots after them (all: gc.s)
                                     ; (the sort's state, cp_kr0 .. ca_top:
@@ -363,7 +363,10 @@ py_brep    = py_vbl + 2             ; calls.s ts_brepr: a full capture is its st
 py_brs     = py_brep + 2            ; and its S, gc_tmpn and rp_head to go
 py_brg     = py_brs + 2             ; back to
 py_brh     = py_brg + 2
-vm_gens    = py_brh + 2             ; gens.s: the running generators, the
+py_dr      = py_brh + 2             ; a driven EXEC has run (docs/design/agent-
+                                    ; live-keys.md): the next to run is one, and
+                                    ; the queue goes when it's over (py_undrive)
+vm_gens    = py_dr + 2             ; gens.s: the running generators, the
                                     ; innermost first (linked by their b cell)
 gn_mode    = vm_gens + 4            ; gens.s: how a builtin's resume ends (GM_*)
 gn_orig    = gn_mode + 2            ; gens.s: a redirected call's callee (a
@@ -645,7 +648,12 @@ rh_cc      = $6A09          ; nonzero: Ctrl-C cancelled the line (repl.s, T5 U6b
 rh_ag      = $6A0A          ; nonzero: the agent's keys are in the statement
                             ; being typed (bridge.s br_attkey; ts_repl clears
                             ; it at each >>>: T5 U6d, mailbox #30)
-        .assert rh_ring + RH_N*256 <= rh_magic && rh_ag + 2 <= $6A10, "the history ring's span"
+rh_noh     = $6A0C          ; nonzero while input() reads its line: no ATTACH,
+                            ; and not kept (input.s il_getline; ts_repl clears
+                            ; it at each >>>: RAM is anything after a reset).
+                            ; 1: no session; 2: a session's; 3: and its line
+                            ; is to be given up (input.s il_frame)
+        .assert rh_ring + RH_N*256 <= rh_magic && rh_noh + 2 <= $6A10, "the history ring's span"
 ; bank $04: bytecode being compiled, and its constants
 cp_code    = $040000        ; bytecode, to $04BFFF
 CP_CODE_END = $C000
@@ -1081,8 +1089,8 @@ KW_DEL     = 30
 KW_YIELD   = 31
 KW_NONLOCAL = 32
 KW_N       = 35             ; every Python keyword is reserved
-BI_N       = 110            ; builtins, named after the keywords (bi_names)
-IG_N       = 36             ; then the iigs module's natives (T6b, mailbox #8,
+BI_N       = 112            ; builtins, named after the keywords (bi_names)
+IG_N       = 37             ; then the iigs module's natives (T6b, mailbox #8,
                             ; #10): builtins BI_N .. BI_END-1, named <text> in
                             ; ig_names, so no program reaches one by name; iigs's
                             ; dict binds each under its public name, the same
@@ -1125,6 +1133,7 @@ BI_EVENTS  = BI_N + 32      ; (iigs.events: events.s, ts-deck #L4)
 BI_WAIT    = BI_N + 33      ; (iigs.wait: events.s)
 BI_CLIP    = BI_N + 34      ; (iigs.clip: text.s)
 BI_SERIAL  = BI_N + 35      ; (iigs.serial: serial.s, the modem port)
+BI_KEY     = BI_N + 36      ; (iigs.key: input.s)
         .assert BI_END < 256, "rs_op is RS_CALL + a builtin's number (#9)"
 ; builtins that are also types (isinstance, <class '...'>)
 BI_PRINT   = 0              ; (U9: its restart record)

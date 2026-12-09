@@ -922,13 +922,15 @@ Next: [builtins](#builtins)
 
 These are all the built-in functions and types:
 
-`abs all any ascii bin bool breakpoint bytearray callable chr classmethod compile delattr dict dir enumerate eval exec filter format frozenset getattr globals hasattr hash help hex id int isinstance issubclass iter len list locals map max min monitor next object oct open ord peek poke print property pythia range repr reversed run save set setattr slice sorted staticmethod str sum super tuple type vars zip`
+`abs all any ascii bin bool breakpoint bytearray callable chr classmethod compile delattr dict dir enumerate eval exec filter format frozenset getattr globals hasattr hash help hex id input int isinstance issubclass iter len list locals map max min monitor next object oct open ord peek poke print property pythia range repr reversed run save set setattr slice sorted staticmethod str sum super tuple type vars zip`
 
 Threadsnake's own: `run()` and `save()` ([programs](#programs)), `monitor()` ([Palimpsest](30-palimpsest)), `peek(addr)` and `poke(addr, b)` (memory: see [the iigs module](50-iigs)), and `pythia()` ([Pythia](80-pythia)).
 
-CPython builtins that **aren't** here: `input`, `float`, `complex`, `bytes`, `memoryview`, `divmod`, `pow`, `round`, `aiter`, `anext`. For keys and the mouse, see [the iigs module](50-iigs).
+CPython builtins that **aren't** here: `float`, `complex`, `bytes`, `memoryview`, `divmod`, `pow`, `round`, `aiter`, `anext`. For keys and the mouse, see [the iigs module](50-iigs).
 
 `print` takes `sep`, `end` and `flush`, but no `file=`.
+
+`input(prompt='')` writes the prompt, reads a line and returns it without its Return. Delete edits as you type, and up and down recall lines from `>>>`; the answer itself isn't kept. Ctrl-C is a `KeyboardInterrupt`. A line past 253 characters is a `ValueError`. There is no Ctrl-D, so `EOFError` comes only inside an agent's exec or eval, which has no keyboard; a program an agent is [driving](80-pythia#driving) reads what it types. For a single key, or to keep a program moving while it waits, see [the iigs module](50-iigs).
 
 Next: [exec and eval](#exec)
 
@@ -989,7 +991,6 @@ Next: [not in Threadsnake yet](#missing)
 | `[*a, x]`, `{**d}` | SyntaxError | `a + [x]`, `dict(d)` |
 | `@` as an operator | SyntaxError | a method |
 | `bytes`, `b'..'` | SyntaxError | str, bytearray |
-| `input()` | NameError | [iigs](50-iigs) keys |
 | `async`, `await` | SyntaxError | generators |
 
 Also missing: relative imports, `importlib`, most of the standard library (only [these modules](#stdlib) are built in), `divmod`, `pow` and `round`.

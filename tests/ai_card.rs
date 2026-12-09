@@ -1902,6 +1902,48 @@ fn p4_the_agent_defines_and_calls_a_function_on_palimpsest() {
     assert!(asked[2].contains("eval f(21): = 42"), "{}", asked[2]);
 }
 
+/// docs/design/agent-live-keys.md, as the desktop runs it: a program the agent
+/// started goes on across its turns, reads what it types, and a program left
+/// running at the session's end doesn't keep the driver from hearing it.
+#[test]
+fn the_agent_drives_a_running_program_on_palimpsest() {
+    let _serial = serial();
+    use honeycrisp::pythia_host::{start_palimpsest, Attach};
+    use honeycrisp::slot::pythia::http::{Http, SessionEnd};
+    let reply = |d: &str, input: &[&str]| serde_json::json!({"thought": "t", "do": d, "input": input}).to_string();
+    let (url, got) = scripted_server(vec![
+        reply("run", &["a = input('name? ')\nprint('hello', a)\nwhile True:\n    pass", "1"]),
+        reply("type", &["Ada"]),
+        reply("key", &["RETURN"]),
+        reply("eval", &["a"]),
+        reply("done", &["It said hello."]),
+    ]);
+    let http = Http::new(&url, "m").with_palimpsest();
+    let end = http.session_end();
+    let card = Pythia::with_backend(4, Box::new(http));
+    let mut m = Machine::new(honeycrisp::rom::image().unwrap(), 18);
+    m.sys.insert_card(4, Box::new(card)).unwrap();
+    m.reset();
+    let mut watch = start_palimpsest(&mut m, 4, "greet it");
+    let t = std::time::Instant::now();
+    while end.lock().unwrap().is_none() {
+        assert!(t.elapsed().as_secs() < 60, "no end:\n{}", honeycrisp::threadsnake::screen(&m).join("\n"));
+        m.run_frame();
+        assert!(!matches!(watch.tick(&mut m, 4), Attach::Abandoned | Attach::Refused(_)));
+    }
+    assert_eq!(*end.lock().unwrap(), Some(SessionEnd::Done("It said hello.".into())));
+    for _ in 0..300 { m.run_frame(); }
+    assert!(honeycrisp::threadsnake::screen(&m).iter().any(|l| l.starts_with(">>>")), "back at >>>: {}", honeycrisp::threadsnake::screen(&m).join("\n"));
+    let asked: Vec<String> = got.try_iter().map(|b| {
+        let c = &b["messages"][1]["content"];
+        c.as_str().map(str::to_string).unwrap_or_else(|| c[0]["text"].as_str().unwrap_or_default().to_string())
+    }).collect();
+    assert!(asked[1].contains("waiting in input(): yes") && asked[1].contains("| name? "), "{}", asked[1]);
+    assert!(asked[2].contains("typed \"Ada\": all read"), "{}", asked[2]);
+    assert!(asked[3].contains("| hello Ada"), "{}", asked[3]);
+    assert!(asked[4].contains("not sent: a = input('name? ') (+3 lines) is still running"), "{}", asked[4]);
+}
+
 /// The training log (agent logging) on a real Palimpsest run: one JSONL
 /// file per run whose calls are the model's exact turns, ready to train on
 /// (system, user, assistant), ending with how the run ended. The API key

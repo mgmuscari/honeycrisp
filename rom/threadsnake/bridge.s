@@ -172,6 +172,8 @@ br_tab: .word cout, rdkey, getln1, br_banks, br_atline, rdblk, pd_off, br_rdkt, 
         .a8
         .i8
 br_atline:
+        lda rh_noh              ; input()'s line: never the card (#65)
+        bne @plain
         lda $C02D
         pha
         ora #$10
@@ -181,7 +183,7 @@ br_atline:
         sta $C02D
         cpx #'P'
         beq @hook
-        jsr br_ticker           ; none: GETLN, with the history, the voices
+@plain: jsr br_ticker           ; none: GETLN, with the history, the voices
         jsr getlnh              ; ticking while it waits (T6b U6a, #40)
         pha
         jsr setkbd
@@ -222,7 +224,7 @@ br_attkey:
         lda rh_ag               ; KILLED with the agent's keys in the
         beq @att                ; statement: it goes, as Ctrl-C's (T5 U6d,
         jsr kq_killed           ; mailbox #30: the user's next Return
-        bcs @cancel             ; never runs the agent's fragment)
+        bcs br_cancel           ; never runs the agent's fragment)
 @att:   lda $C02D               ; the card in slot 4, selected for the look
         pha
         ora #$10
@@ -257,7 +259,7 @@ br_attkey:
         sta rh_ag
 @kin:   lda kya
         jmp keyin
-@cancel:
+br_cancel:
         ldy ch                  ; (the character under the cursor back, as
         lda kya                 ; KEYIN leaves it)
         sta (basl),y
@@ -283,6 +285,9 @@ br_tickkey:
         lda kbd
         bmi @key
         jsr br_tick
+        lda rh_noh              ; (input() in a session: a KILL or its clock:
+        cmp #3                  ; input.s il_frame)
+        beq br_cancel
         bra @w
 @key:   lda kya
         jmp keyin
@@ -294,7 +299,7 @@ br_tick:
         rep #$30
         .a16
         .i16
-        jsl ig_frame_l
+        jsl il_frame_l
         sep #$30
         .a8
         .i8
@@ -496,7 +501,10 @@ rh_ptr: sta rh_t2
 ; blank or the newest already. X kept.
 ; Emulation mode, A8 X8. A, Y clobbered.
 rh_keep:
-        stx rh_r
+        lda rh_noh              ; (input()'s line: it isn't kept)
+        beq @k
+        rts
+@k:     stx rh_r
         ldy #$00
 @b:     cpy rh_r                ; blank (spaces or nothing)?
         beq @x
@@ -639,7 +647,7 @@ PD_STOPS = 5                ; a running motor's stop: 5 waits of 0.33 s
                             ; (its timer's second, and half again)
 PD_POLLS = 140              ; the address search's budget: 140 * 256 polls
                             ; of the data register (two revolutions and more)
-        .assert rh_ag + 2 <= pd_ht && pd_ep + 2 <= pd_clk && pd_clk + 4 <= pd_tf && pd_tf < pd_mt && pd_mt + 2 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
+        .assert rh_noh + 2 <= pd_ht && pd_ep + 2 <= pd_clk && pd_clk + 4 <= pd_tf && pd_tf < pd_mt && pd_mt + 2 <= pd_aux && pd_aux + 86 <= PD_BUF, "the disk's state in bank 0"
         .assert PD_BUF + 512 <= pd_wn && pd_wn + 86 = pd_wm && (pd_wm & $FF) = 0 && pd_wm + 256 <= $7000, "wrblk's nibbles in bank 0"
 ; ---------------------------------------------------------------------
 ; The Apple II SCSI Card's hard disks (scsi U8; design scsi-hard-disk.md,
@@ -1474,9 +1482,6 @@ pd_wme:
 pd_d12: rts
         .assert (pd_wsy & $FFFF00) = (pd_wsye & $FFFF00) && (pd_wa & $FFFF00) = (pd_wae & $FFFF00) && (pd_wml & $FFFF00) = (pd_wme & $FFFF00), "pd_wdat's timed loops each in one page"
 
-; The banner's last line (palimpsest.s; the 128 KB build has its own).
-msg_hint:
-        .byte 13,"monitor() GOES TO THE * MONITOR",13,0
         .assert * <= $FFFB2F, "the bridge runs into the Apple II entry points"
 
 

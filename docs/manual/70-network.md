@@ -255,7 +255,7 @@ When a [Pythia](80-pythia) agent is attached, its model is shown **the screen an
 
 **Never type a password as a literal at `>>>`.** Use `http.getpass()`, which doesn't echo it, and keep logins in a `Session`. Their reprs hide what they hold.
 
-An agent's own code can still use or reveal a credential if it chooses to: it has full control of the machine. If that matters, detach the agent before you log in.
+An agent's own code can still use or reveal a credential if it chooses to: it has full control of the machine. If that matters, detach the agent before you log in. It can't type into `getpass`, but what you type into `input()` shows on the text screen, which it reads. Don't use `input()` for a secret.
 
 Next: [getpass and login](#login)
 

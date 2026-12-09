@@ -133,6 +133,15 @@ taken. So while capturing, a program peeking $C000 sees no key, and
 events() has the key. Stop the capture around it (`iigs.events(False)`)
 or give it frames. `>>>` ends the capture.
 
+## input() reads a line of at most 253 characters
+
+`input()` takes the line through the same editor as `>>>`, so a line past
+253 characters raises `ValueError: input line too long (more than 253
+characters)` once its Return has been read; CPython's has no limit. There
+is no Ctrl-D, so `EOFError` comes only inside a Pythia agent's EXEC or EVAL,
+which has no keyboard. Pinned by `tests/threadsnake_input.rs`: the oracle
+has no stdin to compare with.
+
 ## Sets of strs, tuples and frozensets iterate in another order
 
 Ints hash as CPython's (`hash(n) == n`, `hash(-1) == -2`), so a set of ints

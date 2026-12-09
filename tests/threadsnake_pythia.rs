@@ -188,6 +188,9 @@ fn exec(s: &str) -> Action {
 fn eval(s: &str) -> Action {
     Action::Eval { frame: GLOBALS, source: s.as_bytes().to_vec() }
 }
+fn drive(s: &str) -> Action {
+    Action::Drive { source: s.as_bytes().to_vec() }
+}
 
 /// docs/design/pythia-palimpsest.md, Verification 2: EXEC x = 6*7 then EVAL
 /// x gives 42; STATE lists x: int; an EXEC that raises returns its error
@@ -831,6 +834,581 @@ fn monitor_inside_an_exec_is_an_error() {
     let res = results(&seen);
     assert_eq!(ExecResult::decode(&res[0].2).unwrap().error, b"RuntimeError: monitor() needs the keyboard: not inside an agent's exec");
     assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"1");
+}
+
+/// Mailbox #61, #65: serve() can't answer inside an EXEC, so input() there
+/// is CPython's with no stdin: the prompt, then EOFError, which its code
+/// may catch; the session carries on.
+#[test]
+fn input_inside_an_exec_is_eoferror() {
+    let (mut r, seen, _audit) = driving(vec![
+        exec("x = input('? ')"),
+        exec("try:\n    input()\nexcept EOFError as e:\n    print('caught', e)"),
+        eval("1"),
+    ], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let first = ExecResult::decode(&res[0].2).unwrap();
+    assert_eq!(first.error, b"EOFError: EOF when reading a line");
+    assert_eq!(first.output, b"? ");
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().output, b"caught EOF when reading a line\n");
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"1");
+}
+
+/// Mailbox #65: a program waiting in input() can't be attached into; the
+/// request waits for >>>, and its answer is still the program's.
+#[test]
+fn a_program_waiting_in_input_is_never_attached_into() {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let script = Script { out: [Event::Propose(eval("x"))].into(), answer: vec![], seen: seen.clone() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
+    r.type_line("x = input()");
+    r.frames(30);
+    r.m.sys.slots[4].as_mut().unwrap().request_attach();
+    r.frames(600); // (an attach at >>> answers within about 113)
+    assert!(results(&seen).is_empty(), "attached while input() waits");
+    let shown = honeycrisp::threadsnake::screen(&r.m);
+    let bottom = shown.iter().rev().map(|l| l.trim_end().trim_end_matches('`')).find(|l| !l.is_empty()).unwrap();
+    assert_eq!(bottom, ">>> x = input()", "input() still waiting, not back at >>>");
+    r.type_line("mine");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().repr, b"'mine'");
+}
+
+// ---- a driven EXEC (docs/design/agent-live-keys.md) ------------------------
+
+/// The agent's run: input() reads a line, where the same code in an EXEC
+/// gets EOFError. Its output and result come back as an EXEC's do.
+#[test]
+fn a_driven_exec_reads_a_line_where_an_exec_gets_eoferror() {
+    let (mut r, seen, audit) = driving(vec![exec("a = input()"), drive("b = input('? ')\nprint('got', b)"), eval("b")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, b"EOFError: EOF when reading a line");
+    r.frames(120);
+    assert_eq!(results(&seen).len(), 1, "waiting for its line");
+    r.type_line("mine");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 3);
+    let res = results(&seen);
+    let driven = ExecResult::decode(&res[1].2).unwrap();
+    assert_eq!((driven.output.as_slice(), driven.error.as_slice()), (&b"? got mine\n"[..], &b""[..]));
+    assert_eq!(ExecResult::decode(&res[2].2).unwrap().repr, b"'mine'");
+    assert!(audit.entries().iter().any(|e| matches!(e, AuditEntry::Code { kind: 13, .. })), "audited as code");
+}
+
+/// It still can't take the machine.
+#[test]
+fn monitor_inside_a_driven_exec_is_still_an_error() {
+    let (mut r, seen, _audit) = driving(vec![drive("monitor()"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[0].2).unwrap().error, b"RuntimeError: monitor() needs the keyboard: not inside an agent's exec");
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"1");
+}
+
+const KQHEAD: u32 = honeycrisp::rom::KEYQ_HEAD as u32;
+const KQTAIL: u32 = honeycrisp::rom::KEYQ_TAIL as u32;
+
+/// A key the program never read goes when it ends: it can't land in the
+/// next program, or at >>>.
+#[test]
+fn a_key_a_driven_exec_left_unread_goes_when_it_ends() {
+    let (mut r, seen, _audit) = driving(vec![drive("for i in range(4000):\n    pass"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 400, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.press(b'Q');
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL), "still in the queue while it runs");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    assert_eq!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+}
+
+/// A plain EXEC is as it was: its keys are nobody's to clear.
+#[test]
+fn a_key_after_a_plain_exec_stays() {
+    let (mut r, seen, _audit) = driving(vec![exec("1"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    r.press(b'Q');
+    r.frames(10);
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+}
+
+/// A pause and its resume are still the same driven program: it reads its
+/// line, and what it leaves unread goes when it ends.
+#[test]
+fn a_key_left_unread_after_a_resume_goes_too() {
+    let cont = Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+    let (mut r, seen, _) = pausing(vec![
+        Event::Propose(drive("breakpoint()\nfor i in range(20000):\n    pass")),
+        Event::Propose(cont),
+        Event::Propose(eval("1")),
+    ], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.press(b'Q');
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL), "still in the queue while it runs");
+    run_until(&mut r, 3000, |_| results(&seen).len() >= 3);
+    assert_eq!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+}
+
+/// The user's hard stop of a driven program paused in a try: its finally gets
+/// the grace it always had, and an input() there is EOFError, not a wait.
+#[test]
+fn input_in_a_let_go_finally_doesnt_wait_even_driven() {
+    let (mut r, seen, _) = pausing(vec![Event::Propose(drive("try:\n    breakpoint()\nfinally:\n    x = input()"))], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(30);
+    r.press(3);
+    r.frames(180);
+    let shown = honeycrisp::threadsnake::screen(&r.m);
+    let bottom = shown.iter().rev().map(|l| l.trim_end().trim_end_matches('`').trim_end()).find(|l| !l.is_empty()).unwrap().to_string();
+    assert_eq!(bottom, ">>>", "{shown:?}");
+}
+
+/// Only a Drive is driven: every other input() in a session is EOFError, whatever
+/// driven program came before it, paused, resumed or unwound. (An EXEC at the
+/// globals unwinds an open pause first, which restores the driven context.)
+#[test]
+fn after_a_driven_exec_every_other_input_is_eoferror() {
+    let cont = || Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+    let eof = b"EOFError: EOF when reading a line";
+    let ev = vec![
+        drive("1 // 0"), exec("input()"),                  // its pause open, unwound by the EXEC
+        drive("breakpoint()"), exec("input()"),            // the same, at a breakpoint
+        drive("breakpoint()\nprint('tail')"),
+        Action::Exec { frame: 0, source: b"input()".to_vec() }, // in its parked frame
+        cont(), exec("input()"),                           // resumed to its end, then an EXEC
+        eval("1"),
+    ];
+    let n = ev.len();
+    let (mut r, seen, _) = pausing(ev.into_iter().map(Event::Propose).collect(), "pythia().serve()");
+    run_until(&mut r, 4000, |_| results(&seen).len() >= n);
+    let res: Vec<ExecResult> = results(&seen).iter().map(|x| ExecResult::decode(&x.2).unwrap()).collect();
+    for i in [1, 3, 5, 7] {
+        assert_eq!(res[i].error, eof, "proposal {i}: {:?}", String::from_utf8_lossy(&res[i].error));
+    }
+    assert_eq!(res[8].repr, b"1");
+}
+
+// ---- waiting in input() stops as a loop does ------------------------------
+
+/// A driven program waiting in input(), and its card. Waits for the wait.
+fn waiting_in_input() -> (Repl, Seen, AuditLog) {
+    let (mut r, seen, audit) = driving(vec![drive("x = input()"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.frames(60);
+    (r, seen, audit)
+}
+
+fn bottom(r: &Repl) -> String {
+    let shown = honeycrisp::threadsnake::screen(&r.m);
+    shown.iter().rev().map(|l| l.trim_end().trim_end_matches('`').trim_end()).find(|l| !l.is_empty()).unwrap().to_string()
+}
+
+const TIMEOUT: &[u8] = b"TimeoutError: the exec ran past 30 s and was stopped";
+
+/// How run's stop works (rom::PY_TICKS), so stop reaches a program waiting there.
+#[test]
+fn the_stop_tap_reaches_a_program_waiting_in_input() {
+    let (mut r, seen, _) = waiting_in_input();
+    let t = honeycrisp::rom::PY_TICKS as usize;
+    r.m.sys.mem.fast[t..t + 2].copy_from_slice(&(honeycrisp::rom::PY_LIMIT - 1).to_le_bytes());
+    run_until(&mut r, 10, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+    run_until(&mut r, 600, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"1", "the session goes on");
+}
+
+/// Nobody holding it open: the clock still runs, so it can't wait forever.
+#[test]
+fn a_program_nobody_answers_times_out_in_input() {
+    let (mut r, seen, _) = waiting_in_input();
+    r.frames(1000);
+    assert!(results(&seen).is_empty(), "too soon");
+    run_until(&mut r, honeycrisp::rom::PY_LIMIT as u64, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// KILL: the KeyboardInterrupt its grace is for, then the card's reset.
+#[test]
+fn kill_stops_a_program_waiting_in_input_within_its_grace() {
+    let (mut r, _seen, audit) = waiting_in_input();
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.frames(10); // well inside the quarter second
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("KeyboardInterrupt"), "{:?}", honeycrisp::threadsnake::screen(&r.m));
+    kill_resets(&mut r, &audit, 60);
+}
+
+/// The user's Ctrl-C in the wait is what it is in a loop: hard, no result.
+#[test]
+fn ctrl_c_in_a_driven_input_is_a_hard_stop() {
+    let (mut r, seen, _) = waiting_in_input();
+    r.press(3);
+    r.frames(120);
+    assert_eq!(bottom(&r), ">>>");
+    assert!(results(&seen).is_empty(), "no result for it (#52)");
+}
+
+/// And a finally after it gets the grace, not a second wait.
+#[test]
+fn ctrl_c_in_a_driven_input_doesnt_wait_again_in_a_finally() {
+    let (mut r, _seen, _) = driving(vec![drive("try:\n    input()\nfinally:\n    input()")], "pythia().serve()");
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+    r.frames(60);
+    r.press(3);
+    r.frames(120);
+    assert_eq!(bottom(&r), ">>>");
+}
+
+/// No session: a card KILLed long ago has no say in the user's own program.
+#[test]
+fn a_killed_card_with_no_session_leaves_input_alone() {
+    let mut r = Repl::boot().unwrap();
+    let script = Script { out: Default::default(), answer: vec![], seen: Default::default() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(script)))).unwrap();
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.frames(5);
+    // (the real keyboard: KEYIN drops a queued key once the card is KILLED)
+    keyboard(&mut r, "x = input()");
+    r.frames(120);
+    keyboard(&mut r, "mine");
+    r.frames(60);
+    keyboard(&mut r, "print('got', x)");
+    r.frames(60);
+    assert!(String::from_utf8_lossy(&r.m.sys.scc.b.tx).contains("got mine"), "{:?}", honeycrisp::threadsnake::screen(&r.m));
+}
+
+// ---- the live taps (docs/design/agent-live-keys.md) ------------------------
+
+use honeycrisp::slot::LiveStatus;
+
+/// What the agent's side of a live program holds, shared with the test.
+#[derive(Default)]
+struct Live {
+    on: bool,
+    stop: bool,
+    keys: VecDeque<u8>,
+    status: Option<LiveStatus>,
+    want_text: bool,
+    text: Option<String>,
+}
+type LiveCtl = Arc<Mutex<Live>>;
+
+struct LiveScript { script: Script, ctl: LiveCtl }
+
+/// The same, with a guest's PAUSED notes heard.
+struct LivePausing { inner: Pausing, ctl: LiveCtl }
+
+impl Backend for LivePausing {
+    fn submit(&mut self, req: Request) { self.inner.submit(req) }
+    fn poll(&mut self) -> Option<Event> { self.inner.poll() }
+    fn reset(&mut self) {}
+    fn pause(&mut self, p: Option<&Pause>) { self.inner.pause(p) }
+    fn wants_live(&self) -> bool { self.ctl.lock().unwrap().on }
+    fn next_key(&mut self) -> Option<u8> { self.ctl.lock().unwrap().keys.pop_front() }
+}
+
+impl Backend for LiveScript {
+    fn submit(&mut self, req: Request) { self.script.submit(req) }
+    fn poll(&mut self) -> Option<Event> { self.script.poll() }
+    fn reset(&mut self) {}
+    fn wants_live(&self) -> bool { self.ctl.lock().unwrap().on }
+    fn next_key(&mut self) -> Option<u8> { self.ctl.lock().unwrap().keys.pop_front() }
+    fn live_status(&mut self, s: &LiveStatus) { self.ctl.lock().unwrap().status = Some(*s); }
+    fn wants_stop(&self) -> bool { self.ctl.lock().unwrap().stop }
+    fn code_stopped(&mut self, _running: bool) { self.ctl.lock().unwrap().stop = false; }
+    fn wants_text(&self) -> bool { self.ctl.lock().unwrap().want_text }
+    fn screen_text(&mut self, text: &str) {
+        let mut c = self.ctl.lock().unwrap();
+        c.text = Some(text.to_string());
+        c.want_text = false;
+    }
+}
+
+fn live(actions: Vec<Action>, on: bool, keys: &[u8]) -> (Repl, Seen, AuditLog, LiveCtl) {
+    let mut r = Repl::boot().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctl: LiveCtl = Arc::new(Mutex::new(Live { on, keys: keys.iter().copied().collect(), ..Live::default() }));
+    let script = Script { out: actions.into_iter().map(Event::Propose).collect(), answer: vec![], seen: seen.clone() };
+    let card = Pythia::with_backend(4, Box::new(LiveScript { script, ctl: ctl.clone() }));
+    let audit = card.audit();
+    r.m.sys.insert_card(4, Box::new(card)).unwrap();
+    r.type_line("pythia().serve()");
+    (r, seen, audit, ctl)
+}
+
+fn driven(r: &mut Repl) {
+    run_until(r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 2);
+}
+
+#[test]
+fn the_lease_keeps_a_driven_program_past_30_s_and_ending_it_starts_the_clock() {
+    let (mut r, seen, _, ctl) = live(vec![drive("while True:\n    pass")], true, &[]);
+    driven(&mut r);
+    r.frames(2400);
+    assert!(results(&seen).is_empty(), "held open past 30 s");
+    ctl.lock().unwrap().on = false;
+    r.frames(1000);
+    assert!(results(&seen).is_empty(), "the clock starts from 0, not from where it was");
+    run_until(&mut r, 1000, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// A stop gives up the lease first (a program held open would have its clock
+/// put back), as `Env::stop_code` does.
+#[test]
+fn a_stop_ends_a_program_the_lease_held() {
+    let (mut r, seen, _, ctl) = live(vec![drive("x = input()")], true, &[]);
+    driven(&mut r);
+    r.frames(60);
+    {
+        let mut c = ctl.lock().unwrap();
+        (c.on, c.stop) = (false, true);
+    }
+    run_until(&mut r, 20, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// One at a time: more keys than the queue holds, to a program that doesn't
+/// read them for a while, all arrive in order, and the queue never holds two.
+#[test]
+fn keys_arrive_one_at_a_time_and_in_order() {
+    let line: Vec<u8> = (0..40).map(|i| b'a' + i % 26).chain([b'\r']).collect();
+    let (mut r, seen, audit, ctl) = live(vec![drive("for i in range(3000):\n    pass\nx = input()"), eval("x")], true, &line);
+    driven(&mut r);
+    let mut most = 0;
+    run_until(&mut r, 3000, |r| {
+        most = most.max((r.m.sys.read(KQTAIL) as i32 - r.m.sys.read(KQHEAD) as i32).rem_euclid(16));
+        results(&seen).len() >= 2
+    });
+    assert_eq!(most, 1);
+    let want: String = line[..40].iter().map(|&k| k as char).collect();
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, format!("'{want}'").as_bytes());
+    assert!(ctl.lock().unwrap().keys.is_empty());
+    let keys: Vec<u8> = audit.entries().iter().filter_map(|e| match e { AuditEntry::Key { key } => Some(*key), _ => None }).collect();
+    assert_eq!(keys, line, "each in the audit log");
+}
+
+/// The agent's way to stop is stop: a Ctrl-C in the queue would be the user's.
+#[test]
+fn a_ctrl_c_never_reaches_the_queue() {
+    // (0x83 too: vm_poll and GETLN look at seven bits, or at KEYIN's high one)
+    let (mut r, seen, _, _ctl) = live(vec![drive("x = input()"), eval("x")], true, &[3, b'o', 0x83, b'k', b'\r']);
+    run_until(&mut r, 3000, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"'ok'");
+}
+
+/// A pause isn't the program's end: the key queued as it opens waits for the
+/// resume. (The wait serving the pause emptied the queue: 'ello'.) Each length
+/// of loop puts the pause at another moment in the keys' flow.
+#[test]
+fn a_key_queued_as_a_pause_opens_isnt_lost() {
+    for n in [0, 20, 50, 100, 200, 500, 1000, 2000, 3000] {
+        let src = format!("for i in range({n}):\n    pass\nbreakpoint()\nb = input()");
+        let cont = Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+        let ctl: LiveCtl = Arc::new(Mutex::new(Live { on: true, keys: b"hello\r".iter().copied().collect(), ..Live::default() }));
+        let mut r = Repl::boot().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let script = Script { out: [Event::Propose(drive(&src)), Event::Propose(cont), Event::Propose(eval("b"))].into(), answer: vec![], seen: seen.clone() };
+        let pauses = Arc::new(Mutex::new(Vec::new()));
+        let inner = Pausing { script, pauses };
+        let card = Pythia::with_backend(4, Box::new(LivePausing { inner, ctl: ctl.clone() }));
+        r.m.sys.insert_card(4, Box::new(card)).unwrap();
+        r.type_line("pythia().serve()");
+        run_until(&mut r, 4000, |_| results(&seen).len() >= 3);
+        assert_eq!(ExecResult::decode(&results(&seen)[2].2).unwrap().repr, b"'hello'", "pause after {n}");
+    }
+}
+
+/// A pause that's never resumed: its stale key still goes, and never reaches >>>.
+#[test]
+fn a_key_left_at_a_pause_goes_when_the_session_ends() {
+    let (mut r, seen, _, ctl) = live(vec![drive("for i in range(300):\n    pass\nbreakpoint()")], true, b"QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    ctl.lock().unwrap().keys.clear();
+    r.frames(10);
+    assert_ne!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL), "the queue held one at the pause");
+    r.m.sys.adb.key_down(3); // the user's Ctrl-C at the pause: the session goes
+    r.frames(4);
+    r.m.sys.adb.key_up();
+    r.frames(240);
+    assert_eq!(r.m.sys.read(KQHEAD), r.m.sys.read(KQTAIL));
+    assert_eq!(bottom(&r), ">>>");
+}
+
+fn undelivered(r: &mut Repl, ctl: &LiveCtl, when: &str) {
+    let tail = r.m.sys.read(KQTAIL);
+    r.frames(30);
+    assert_eq!(r.m.sys.read(KQTAIL), tail, "{when}: the queue");
+    assert_eq!(ctl.lock().unwrap().keys.len(), 1, "{when}: still the agent's");
+}
+
+/// Only in a driven program: never at >>>, in serve(), in a plain exec, during
+/// a pause, or after a KILL.
+#[test]
+fn a_key_lands_only_in_a_running_driven_program() {
+    // serve(), nothing proposed
+    let (mut r, _, _, ctl) = live(vec![], true, b"Q");
+    r.frames(120);
+    undelivered(&mut r, &ctl, "in serve()");
+    // a plain exec
+    let (mut r, _, _, ctl) = live(vec![exec("while True:\n    pass")], true, b"Q");
+    run_until(&mut r, 2000, |r| r.m.sys.read(honeycrisp::rom::PY_INEXEC) == 1);
+    undelivered(&mut r, &ctl, "in an exec");
+    // >>>, no session
+    let mut r = Repl::boot().unwrap();
+    let ctl: LiveCtl = Arc::new(Mutex::new(Live { on: true, keys: [b'Q'].into(), ..Live::default() }));
+    let script = Script { out: Default::default(), answer: vec![], seen: Default::default() };
+    r.m.sys.insert_card(4, Box::new(Pythia::with_backend(4, Box::new(LiveScript { script, ctl: ctl.clone() })))).unwrap();
+    undelivered(&mut r, &ctl, "at >>>");
+    // a pause
+    let (mut r, seen, _, ctl) = live(vec![drive("breakpoint()")], true, b"Q");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.frames(10);
+    undelivered(&mut r, &ctl, "at a pause");
+    // after a KILL, its reset's grace included
+    let (mut r, _, audit, ctl) = live(vec![drive("while True:\n    pass")], true, &[]);
+    driven(&mut r);
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    ctl.lock().unwrap().keys.push_back(b'Q');
+    r.frames(60); // (its reset comes in here, and clears the queue's pointers)
+    assert_eq!(ctl.lock().unwrap().keys.len(), 1, "after a KILL: still the agent's");
+    assert!(!audit.entries().iter().any(|e| matches!(e, AuditEntry::Key { .. })));
+}
+
+/// docs: libs/http/CARD.txt promises an agent can't type into getpass, which
+/// reads the real keyboard only. Its loop, as written there: the agent's keys
+/// never reach it, and the real keyboard still does.
+#[test]
+fn a_program_reading_the_keyboard_never_sees_an_agents_keys() {
+    let getpass = "got = []\nwhile True:\n    k = peek(0xC000)\n    if k < 128:\n        continue\n    poke(0xC010, 0)\n    k = k & 127\n    if k == 13:\n        break\n    got.append(chr(k))\nx = ''.join(got)";
+    let (mut r, seen, _, ctl) = live(vec![drive(getpass), eval("x")], true, b"hunter2\r");
+    driven(&mut r);
+    r.frames(300);
+    assert!(results(&seen).is_empty(), "still waiting");
+    assert_eq!(ctl.lock().unwrap().status.map(|s| s.key_unread), Some(true), "and its one queued key says so");
+    assert_eq!(ctl.lock().unwrap().keys.len(), 7, "the rest held back");
+    assert_eq!(r.m.sys.read(0x00_C000) & 0x80, 0, "nothing on the latch");
+    for c in "me\r".bytes() {
+        r.m.sys.adb.key_down(c);
+        r.frames(4);
+        r.m.sys.adb.key_up();
+        r.frames(4);
+    }
+    run_until(&mut r, 600, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"'me'");
+}
+
+#[test]
+fn the_status_says_what_a_driven_program_is_doing() {
+    let (mut r, seen, _, ctl) = live(vec![drive("for i in range(500):\n    pass\nx = input()"), eval("1")], true, &[]);
+    driven(&mut r);
+    r.frames(2);
+    assert_eq!(ctl.lock().unwrap().status, Some(LiveStatus { running: true, in_input: false, key_unread: false }));
+    r.frames(200);
+    assert_eq!(ctl.lock().unwrap().status, Some(LiveStatus { running: true, in_input: true, key_unread: false }));
+    ctl.lock().unwrap().keys.extend(b"\r");
+    run_until(&mut r, 600, |_| !results(&seen).is_empty());
+    r.frames(2);
+    assert_eq!(ctl.lock().unwrap().status.map(|s| s.running), Some(false));
+}
+
+/// An agent with no vision has only this.
+#[test]
+fn the_text_tap_reads_the_screen_while_a_program_runs() {
+    let (mut r, _, _, ctl) = live(vec![drive("print('on the screen')\nwhile True:\n    pass")], true, &[]);
+    driven(&mut r);
+    r.frames(30);
+    ctl.lock().unwrap().want_text = true;
+    r.frames(2);
+    let c = ctl.lock().unwrap();
+    assert!(c.text.as_ref().unwrap().lines().any(|l| l.trim_end() == "on the screen"), "{:?}", c.text);
+    assert!(!c.want_text);
+}
+
+// ---- iigs.key in a session -------------------------------------------------
+
+/// Nothing can send an exec keys: as input(), not a 30 s wait.
+#[test]
+fn key_true_in_an_exec_is_eoferror() {
+    let (mut r, seen, _audit) = driving(vec![exec("import iigs\niigs.key(True)"), eval("1")], "pythia().serve()");
+    run_until(&mut r, 400, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, b"EOFError: EOF when reading a line");
+}
+
+/// A program the agent drives reads its keys with key(), as a game does.
+#[test]
+fn a_driven_program_reads_the_agents_keys_with_key() {
+    let (mut r, seen, _, _ctl) = live(vec![drive("import iigs\nx = [iigs.key(True) for i in range(3)]"), eval("x")], true, b"abc");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"[97, 98, 99]");
+}
+
+/// And its wait is on the clock, as a loop's is.
+#[test]
+fn a_waiting_key_times_out_with_nobody_holding_it() {
+    let (mut r, seen, _, _ctl) = live(vec![drive("import iigs\niigs.key(True)")], false, &[]);
+    run_until(&mut r, 2200, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// A stop reaches it, by the same clock.
+#[test]
+fn a_stop_reaches_a_waiting_key() {
+    let (mut r, seen, _, ctl) = live(vec![drive("import iigs\niigs.key(True)")], true, &[]);
+    driven(&mut r);
+    r.frames(60);
+    {
+        let mut c = ctl.lock().unwrap();
+        (c.on, c.stop) = (false, true);
+    }
+    run_until(&mut r, 20, |_| !results(&seen).is_empty());
+    assert_eq!(ExecResult::decode(&results(&seen)[0].2).unwrap().error, TIMEOUT);
+}
+
+/// The key parked for a paused program is that program's: code run in the
+/// pause can't take it, and the resume finds it.
+#[test]
+fn code_in_a_pause_cant_take_a_key_parked_for_the_program() {
+    let cont = Action::Steer { act: SteerAct::Continue, frame: 0, source: vec![] };
+    let in_frame = Action::Eval { frame: 0, source: b"iigs.key()".to_vec() };
+    let (mut r, seen, _) = pausing(vec![
+        Event::Propose(drive("import iigs\nbreakpoint()\nx = iigs.key(True)")),
+        Event::Propose(in_frame),
+        Event::Propose(cont),
+        Event::Propose(eval("x")),
+    ], "pythia().serve()");
+    run_until(&mut r, 2000, |_| !results(&seen).is_empty());
+    r.press(b'Q'); // parked: the queue's, the program's next
+    run_until(&mut r, 3000, |_| results(&seen).len() >= 4);
+    let res = results(&seen);
+    assert_eq!(ExecResult::decode(&res[1].2).unwrap().repr, b"None", "code in the pause");
+    assert_eq!(ExecResult::decode(&res[3].2).unwrap().repr, b"81", "the program, resumed");
+}
+
+/// KILL: a key taken after it goes nowhere (#77).
+#[test]
+fn a_key_after_a_kill_never_reaches_the_program() {
+    let (mut r, _, audit, _ctl) = live(vec![drive("import iigs\nwhile True:\n    k = iigs.key()\n    if k:\n        poke(0x7F0, 1)")], true, &[]);
+    driven(&mut r);
+    r.frames(120); // (its import)
+    let before = r.m.sys.read(0x00_07F0);
+    r.m.sys.write(0x00_C02D, r.m.sys.mem.slotromsel | 0x10);
+    r.m.sys.write(0x00_C0C9, KILL_KEY);
+    r.press(b'Q');
+    r.frames(5);
+    assert_eq!(r.m.sys.read(0x00_07F0), before, "the program never had it");
+    kill_resets(&mut r, &audit, 60);
+}
+
+/// The manual says so: the agent's keys reach a program that captures events.
+#[test]
+fn a_driven_program_gets_the_agents_keys_through_events() {
+    let src = "import iigs\niigs.events(True)\nx = []\nwhile len(x) < 3:\n    x += iigs.events()";
+    let (mut r, seen, _, _ctl) = live(vec![drive(src), eval("x")], true, b"abc");
+    run_until(&mut r, 2000, |_| results(&seen).len() >= 2);
+    assert_eq!(ExecResult::decode(&results(&seen)[1].2).unwrap().repr, b"[('key', 97, 0), ('key', 98, 0), ('key', 99, 0)]");
 }
 
 // ---- P6a: a pause on the agent's uncaught error ---------------------------------

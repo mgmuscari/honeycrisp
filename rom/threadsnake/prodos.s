@@ -1704,6 +1704,7 @@ gl_srcff:
         .word gl_import & $FFFF
         .word gl_save & $FFFF
         .word gl_intro & $FFFF
+        .word gl_input & $FFFF
         .assert * - gl_srcff = (PL_LAST + 1 - PL_FF0) * 2, "a helper in $FF without its source"
 
 ; <save>((name, source)): source (None: the program buffer, run()'s) to
@@ -1743,6 +1744,13 @@ gl_save:
 ; first line (a deviation: no pydoc); a builtin's, its help line (<sig>:
 ; helptext.s), an iigs function's first line naming iigs, the module
 ; sys.modules has it in.
+; <input>((prompt,)): print writes the prompt, so an instance's __str__
+; runs; input.s's <getline> reads the line.
+gl_input:
+        .byte "def <input>(a):",10
+        .byte "\tprint(a[0], end='')",10
+        .byte "\treturn <getline>()",10
+        .byte 0
 gl_intro:
         .byte "def <intro>(a):",10
         .byte "\tm, x = a",10

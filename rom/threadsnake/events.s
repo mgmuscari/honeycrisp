@@ -34,7 +34,6 @@
 ; =====================================================================
 
         LONG ev_events_l, ev_events
-        LONG ev_wait_l, ev_wait
 
 ; A frame's keys (ig_fwork's): while capturing, a key on the strobe (the
 ; strobe cleared), then every key in KEYIN's type-ahead queue (the
@@ -287,78 +286,6 @@ ev_events:
         jsl ls_append_l
         rts
 
-; wait(frames): sleep until an event is queued (capturing) or frames
-; frames pass, frames 0-32767; True if events wait, else False. While
-; capturing a pointer move ends it too (False: a move is no event). A long
-; native: vm_poll at every turn (Ctrl-C, KILL, an exec's time, and the
-; frame clock's sample, so the voices and the capture go on), a few
-; hundred cycles apart. The frames are ig_fc's, from the entry.
-; Entry A16 I16 (bi_args, bi_argc); exit A16 I16, r0 the result.
-ev_wait:
-        ldx #1
-        ldy #1
-        jsl bi_nargs_l
-        ldy #0
-        lda [bi_args],y
-        sta t0
-        ldy #2
-        lda [bi_args],y
-        sta t0+2
-        lda t0                  ; an int's cell: n << 1 | 1
-        lsr a
-        bcs @tag
-        jsl bi_int_l            ; (a bool; TypeError for the rest)
-        bra @val
-@tag:   lda t0+2
-        cmp #$8000
-        ror a
-        sta m0+2
-        lda t0
-        ror a
-        sta m0
-@val:   lda m0+2
-        bne @rng
-        lda m0
-        bmi @rng
-        pha                     ; 7,s: the frames
-        lda f:ig_fc
-        pha                     ; 5,s: the count at the entry
-        lda f:ig_my
-        pha                     ; 3,s, 1,s: the pointer at the entry
-        lda f:ig_mx
-        pha
-@w:     lda f:ev_on
-        beq @t
-        lda f:ev_n
-        ora f:ev_drop
-        bne @yes
-        lda f:ig_mx             ; capturing, a move ends it too (deck: the
-        cmp 1,s                 ; cursor's first move after a quiet spell
-        bne @no                 ; lagged up to 4 frames); not an event:
-        lda f:ig_my             ; False
-        cmp 3,s
-        bne @no
-@t:     lda f:ig_fc
-        sec
-        sbc 5,s
-        cmp 7,s
-        bcs @no
-        jsl vm_poll_l
-        bra @w
-@rng:   ldx #ed_wfrm & $FFFF
-        jml ts_raise_fd_l
-@yes:   ldx #C_TRUE
-        bra @r
-@no:    ldx #C_FALSE
-@r:     pla
-        pla
-        pla
-        pla
-        stx r0
-        stz r0+2
-ev_waitx:                       ; (rom.rs: where wait returns)
-        rts
-ed_wfrm: .byte "ValueError: frames must be in range(0, 32768)",0
 
 ev_names: .word ev_sdown & $FFFF, ev_sup & $FFFF, ev_skey & $FFFF ; (by kind - 1)
         .align 4                ; (an object: a cell's low bit is an int's tag)

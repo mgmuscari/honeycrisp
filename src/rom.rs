@@ -70,6 +70,9 @@ rom_files!(
     "threadsnake/numfmt.s",
     "threadsnake/verify.s",
     "threadsnake/cache.s",
+    // what waits on the keyboard (input(), iigs.wait, iigs.key): bank $FF,
+    // above Palimpsest's firmware
+    "threadsnake/input.s",
     // bank $FF from $E000, below the bridge, seen from bank 0 too
     "threadsnake/track.s",
     "threadsnake/track_emu.s",
@@ -159,9 +162,11 @@ pub fn image_128k() -> Result<Vec<u8>, String> {
 /// stop). Pythia's `run` ends a program early by setting the count to
 /// one short of the limit (System's stop tap): the ROM's own timeout,
 /// sooner, so the EXEC still answers.
-pub const PY_INEXEC: u32 = 0x03_3110;
-pub const PY_TICKS: u32 = 0x03_3120;
+pub const PY_INEXEC: u32 = 0x03_3114;
+pub const PY_TICKS: u32 = 0x03_3124;
 pub const PY_LIMIT: u16 = 1800;
+/// Nonzero while input() reads its line (input.s, rh_noh), in bank 0.
+pub const RH_NOH: u16 = 0x6A0C;
 
 #[cfg(test)]
 mod tests {
@@ -169,6 +174,7 @@ mod tests {
     fn the_exec_clocks_addresses_are_the_roms() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         assert_eq!((PY_INEXEC, PY_TICKS, PY_LIMIT as u32), (img.symbols["py_inexec"], img.symbols["py_ticks"], img.symbols["PY_LIMIT"]));
+        assert_eq!(RH_NOH as u32, img.symbols["rh_noh"]);
     }
 
     use super::*;
@@ -320,16 +326,16 @@ mod tests {
     /// The layout lint (modem U7's bug, the verifier's gate on d7ca327):
     /// no bank's bytes run into the next, and no two sections overlap;
     /// the assembler says so (src/asm.rs), so the shipped ROM can't be
-    /// laid out that way. d7ca327's layout, rebuilt (its 159-byte
-    /// iigs.serial help line), is refused with bank $FD named.
+    /// laid out that way. d7ca327's fault, rebuilt (a help line more than
+    /// $FD has room for), is refused with bank $FD named.
     #[test]
     fn lint_rom_banks_neither_overlap_nor_cross() {
         let img = assemble(SOURCE, ROM_BASE, ROM_SIZE, 0xFF).unwrap();
         assert_eq!(&img.bytes[(0xFE0000 - ROM_BASE) as usize..][..10], b"PALIMPSEST", "$FE's signature");
         let help = include_str!("../rom/threadsnake/helptext.s");
         let now = help.lines().find(|l| l.contains(",\"serial(data, n, ticks)")).unwrap();
-        let then = r#"        .byte 159,"serial(data, n, ticks) -- send data (a str or bytearray) out of the modem port; return up to n bytes (256 at most) as a str, waiting ticks frames for the first""#;
-        let old = SOURCE.replace(now, then);
+        let then = format!("{now}\n        .byte \"{}\"", "x".repeat(600));
+        let old = SOURCE.replace(now, &then);
         assert_ne!(old, SOURCE);
         let e = assemble(&old, ROM_BASE, ROM_SIZE, 0xFF).unwrap_err();
         // ($FE's signature was emitted first, so the first byte over is a
@@ -3270,7 +3276,7 @@ S = (100, 50, 4, 64)\n";
             assert_eq!(ex("import iigs; print(iigs.__name__, repr(iigs.text), iigs.text.__name__)"),
                 "iigs <built-in function text> text\n");
             assert_eq!(ex("print(iigs.text())"), "None\n");
-            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'clip', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'serial', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wait', 'wavetable']\n");
+            assert_eq!(ex("print(sorted(vars(iigs)))"), "['__doc__', '__name__', 'blit', 'clear', 'clip', 'copy', 'draw', 'events', 'fill', 'font', 'grab', 'hgr', 'hline', 'hplot', 'instrument', 'key', 'line', 'mouse', 'note', 'palette', 'pixel', 'play', 'playing', 'plot', 'rect', 'scb', 'serial', 'show3200', 'shr', 'sprite', 'stop', 'text', 'text_at', 'ticks', 'tone', 'vbl', 'wait', 'wavetable']\n");
             assert!(ex("text").ends_with("NameError: name 'text' is not defined\n"));
             assert_eq!(ex("from iigs import text; print(text is iigs.text)"), "True\n");
             // the methods' names follow the natives' (mailbox #8, #10: clear is both)
@@ -3704,7 +3710,7 @@ pea16:  php
         sta f:$019DFE
         lda #$9E1F
         tcs
-        pea $0F01
+pea_a:  pea $0F01
         pea $0F02
         pea $0F03
         pea $0F04
@@ -3720,31 +3726,7 @@ pea16:  php
         pea $0F0E
         pea $0F0F
         pea $0F10
-        lda f:$019DFE
-        tcs
-        sep #$20
-        .a8
-        sta f:$00C004
-        pla
-        sta f:$00C035
-        plp
-        rtl
-        ; the same without the 16 PEAs
-pea0:   php
-        sep #$20
-        .a8
-        lda f:$00C035
-        pha
-        and #$F7
-        sta f:$00C035
-        sta f:$00C005
-        rep #$20
-        .a16
-        tsc
-        sta f:$019DFE
-        lda #$9E1F
-        tcs
-        lda f:$019DFE
+pea_b:  lda f:$019DFE
         tcs
         sep #$20
         .a8
@@ -3782,18 +3764,20 @@ pea0:   php
         let unr = cost(&mut r, "unr") - base;
         let lp = cost(&mut r, "lp") - base;
         let shadow = r.m.sys.mem.map.shadow;
-        let (mut pea, mut p0s, mut p16s) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..20 {
-            let p0 = cost(&mut r, "pea0");
-            let p16 = cost(&mut r, "pea16");
-            (p0s.push(p0), p16s.push(p16));
-            pea.push(p16 - p0);
+        // The PEAs themselves, first to past the last, from many starts: the
+        // 1 MHz phase and the line both move under them. (A whole call's
+        // cost less an empty call's isn't this: each starts at its own
+        // phase, and the difference ran from under the floor to over a line.)
+        let (a, b) = (s("pea_a"), s("pea_b"));
+        let mut pea = Vec::new();
+        for i in 0..600u32 {
+            r.call_hook(s("pea16"), 0, 10_000, a, |m| {
+                let t = m.sys.ticks;
+                while ((m.cpu.pbr as u32) << 16 | m.cpu.pc as u32) != b { m.cpu.step(&mut m.sys); }
+                pea.push(m.sys.ticks - t);
+            }).unwrap();
+            for _ in 0..i % 7 + 1 { r.m.cpu.step(&mut r.m.sys); }
         }
-        // Each call's own cost moves with the 1 MHz phase it starts in
-        // (pea0 alone spans ~25 ticks: 604-629 measured), so one pair's
-        // difference can fall under the PEAs' true floor; the floor is each
-        // form's best case, min(pea16) - min(pea0).
-        let floor = p16s.iter().min().unwrap() - p0s.iter().min().unwrap();
         let pal: Vec<u8> = r.m.sys.mem.slow[0x1_9E00..0x1_9E20].to_vec();
         let want: Vec<u8> = (1..=16u16).rev().flat_map(|i| (0x0F00 | i).to_le_bytes()).collect();
         assert_eq!(pal, want, "the PEAs reach $E1:9E00 through bank 1's shadow");
@@ -3804,7 +3788,8 @@ pea0:   php
             crate::timing::TICKS_LINE, pct(unr), pct(lp), pea.iter().min().unwrap(), pea.iter().max().unwrap(), pct(*pea.iter().min().unwrap()), pct(*pea.iter().max().unwrap()));
         // 16 PEAs are 64 Mega II cycles (3 fast fetches miss one 1 MHz
         // edge: 4 cycles each), plus refresh: a line's 65, all but one.
-        assert!(floor >= 64 * crate::timing::TICKS_SLOW && *pea.iter().max().unwrap() <= crate::timing::TICKS_LINE, "floor {floor}: {pea:?}");
+        let (least, most) = (*pea.iter().min().unwrap(), *pea.iter().max().unwrap());
+        assert!(least >= 64 * crate::timing::TICKS_SLOW && most <= crate::timing::TICKS_LINE, "{least}-{most}");
         assert!(unr > crate::timing::TICKS_LINE, "lda/sta long can't keep up: why show3200 pushes");
     }
 
@@ -5039,8 +5024,14 @@ pea0:   php
                 let got = changes(&log);
                 assert_eq!(got.len(), 4, "{body}: {got:?}");
                 if !torture {
-                    for (g, w) in got.iter().zip(want) {
-                        assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {got:?}, want {want:?}");
+                    // From play()'s entry, as the ROM times a track (#76): its
+                    // setup moves the first sound across a frame edge, not the
+                    // boundaries. The first sound comes within two frames of it.
+                    let (e, first) = (entry.expect("play() ran"), log.iter().position(|l| l.0).unwrap());
+                    assert!(first >= e && first - e <= 2, "{body}: first sound at {first}, entry {e}");
+                    let from_entry: Vec<usize> = got.iter().map(|g| first + g - e).collect();
+                    for (g, w) in from_entry.iter().zip(want) {
+                        assert!((*g as i32 - w).abs() <= 1, "{body}: boundaries {from_entry:?} from its entry, want {want:?}");
                     }
                 } else {
                     // (Lead's ruling on reviewer #31: with the collector

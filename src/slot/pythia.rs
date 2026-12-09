@@ -129,7 +129,7 @@ fn mandatory_denied(a: &Action) -> bool {
         Action::KeyInject(_) | Action::MouseTo { .. } | Action::ToolboxCall { .. } => false,
         // Full control (docs/design/pythia-palimpsest.md): the code runs in
         // the driver's language, which has no deny set of its own.
-        Action::Exec { .. } | Action::Eval { .. } | Action::State
+        Action::Exec { .. } | Action::Eval { .. } | Action::Drive { .. } | Action::State
         | Action::Frames | Action::Steer { .. } | Action::Catch { .. } => false,
     }
 }
@@ -292,6 +292,11 @@ pub enum Action {
     /// `GLOBALS`) or in an open pause's frame (P6); the verdict's data is
     /// an `ExecResult`.
     Exec { frame: u16, source: Vec<u8> },
+    /// Run a program the agent will drive across its turns, in the session's
+    /// globals (docs/design/agent-live-keys.md): as EXEC, but input() reads a
+    /// line, and the verdict is owed until it ends. Same fields as EXEC, its
+    /// frame always `GLOBALS`.
+    Drive { source: Vec<u8> },
     /// Evaluate a Threadsnake expression, as EXEC; `ExecResult::repr` has
     /// its repr.
     Eval { frame: u16, source: Vec<u8> },
@@ -409,7 +414,8 @@ impl Action {
     /// 3 SOFT_SWITCH addr16 rw(0 read, 1 write) value · 4 KEY_INJECT key ·
     /// 5 TOOLBOX_CALL call16 params · 6 MOUSE_TO x16 y16 button ·
     /// 7 EXEC frame16 len16 source · 8 EVAL frame16 len16 source · 9 STATE ·
-    /// 10 FRAMES · 11 STEER act frame16 len16 source · 12 CATCH len16 names
+    /// 10 FRAMES · 11 STEER act frame16 len16 source · 12 CATCH len16 names ·
+    /// 13 DRIVE frame16 len16 source
     pub fn encode(&self) -> Vec<u8> {
         let a24 = |a: u32| [a as u8, (a >> 8) as u8, (a >> 16) as u8];
         match self {
@@ -431,6 +437,9 @@ impl Action {
             }
             Action::Eval { frame, source } => {
                 [&[8][..], &frame.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
+            }
+            Action::Drive { source } => {
+                [&[13][..], &GLOBALS.to_le_bytes(), &(source.len() as u16).to_le_bytes(), source].concat()
             }
             Action::State => vec![9],
             Action::Frames => vec![10],
@@ -457,6 +466,7 @@ impl Action {
             Action::MouseTo { x, y, button } => format!("mouse to ({x}, {y}){}", if *button { ", button down" } else { "" }),
             Action::Exec { frame, source } => format!("exec{} {}", at(*frame), first_line(source)),
             Action::Eval { frame, source } => format!("eval{} {}", at(*frame), one_line(source)),
+            Action::Drive { source } => format!("run {}", first_line(source)),
             Action::State => "state".into(),
             Action::Frames => "frames".into(),
             Action::Steer { act, frame, source } => match act {
@@ -475,7 +485,7 @@ impl Action {
     /// an EXEC's or EVAL's (or a steer's) ExecResult as one line.
     fn outcome(&self, verdict: u8, value: u8, data: &[u8]) -> String {
         match (Verdict::from(verdict), self) {
-            (Verdict::Executed, Action::Exec { .. }) => palimpsest::resumed(value, data, false),
+            (Verdict::Executed, Action::Exec { .. } | Action::Drive { .. }) => palimpsest::resumed(value, data, false),
             (Verdict::Executed, Action::Eval { .. }) => palimpsest::resumed(value, data, true),
             (Verdict::Executed, Action::Steer { .. }) if data.is_empty() => "the program went on".into(),
             (Verdict::Executed, Action::Steer { .. }) => palimpsest::resumed(value, data, palimpsest::has_repr(data)),
@@ -489,7 +499,7 @@ impl Action {
     /// The source an EXEC or EVAL runs.
     pub fn source(&self) -> Option<&[u8]> {
         match self {
-            Action::Exec { source, .. } | Action::Eval { source, .. } => Some(source),
+            Action::Exec { source, .. } | Action::Eval { source, .. } | Action::Drive { source } => Some(source),
             _ => None,
         }
     }
@@ -507,7 +517,7 @@ impl Action {
     /// Only Palimpsest's driver answers these: a session that posts one is
     /// full control.
     fn is_code(&self) -> bool {
-        matches!(self, Action::Exec { .. } | Action::Eval { .. } | Action::State
+        matches!(self, Action::Exec { .. } | Action::Eval { .. } | Action::Drive { .. } | Action::State
             | Action::Frames | Action::Steer { .. } | Action::Catch { .. })
     }
 }
@@ -806,6 +816,8 @@ pub enum AuditEntry {
     Code { seq: u16, kind: u8, len: u16, hash: u32 },
     /// The card pulled /RES: a KILL in a full-control session.
     KillReset,
+    /// An agent's key, put in the type-ahead queue for a driven program.
+    Key { key: u8 },
     /// A PROMPT, GENERATE or AGENT arrived while a session ran: refused
     /// with no frame and nothing submitted (mailbox #46 (a)); only code
     /// poking the card does this.
@@ -1528,6 +1540,7 @@ impl Pythia {
                 AuditEntry::Code { seq, hash, .. } => (10, *seq, *hash as u8),
                 AuditEntry::KillReset => (11, 0, 0),
                 AuditEntry::BusyRefused { op } => (12, 0, *op),
+                AuditEntry::Key { key } => (13, 0, *key),
             };
             [kind, seq as u8, (seq >> 8) as u8, detail]
         }).collect()
@@ -1750,6 +1763,36 @@ impl SlotCard for Pythia {
 
     fn code_stopped(&mut self, running: bool) {
         self.backend.code_stopped(running);
+    }
+
+    fn wants_text(&self) -> bool {
+        !self.killed && self.backend.wants_text()
+    }
+
+    fn screen_text(&mut self, text: &str) {
+        if !self.killed { self.backend.screen_text(text); }
+    }
+
+    /// The clock and the status follow the backend's word (the status must
+    /// see a program's end, past its verdict). A key is `next_key`'s to gate.
+    fn wants_live(&self) -> bool {
+        !self.killed && self.backend.wants_live()
+    }
+
+    /// Never a Ctrl-C, in either form (the ROM looks at seven bits): at the
+    /// queue's head that is the user's, a hard stop with no result (vm_poll,
+    /// #52). The agent has `stop`.
+    fn next_key(&mut self) -> Option<u8> {
+        // As `wants_stop`: only while this card's proposal is in flight in a
+        // session that posted code.
+        if !self.wants_live() || !self.code_posted || self.outstanding.is_empty() { return None; }
+        let key = std::iter::from_fn(|| self.backend.next_key()).find(|&k| k & 0x7F != 3)?;
+        self.audit.push(AuditEntry::Key { key });
+        Some(key)
+    }
+
+    fn live_status(&mut self, status: &crate::slot::LiveStatus) {
+        if !self.killed { self.backend.live_status(status); }
     }
 
     fn video_mode(&mut self, mode: u8) {
@@ -2069,6 +2112,7 @@ mod tests {
     fn exec_eval_and_state_encode_and_need_no_capability() {
         // docs/design/pythia-palimpsest.md P2: full control, no grant.
         assert_eq!(Action::Exec { frame: GLOBALS, source: b"x = 6*7".to_vec() }.encode(), [&[7, 0xFF, 0xFF, 7, 0][..], b"x = 6*7"].concat());
+        assert_eq!(Action::Drive { source: b"x".to_vec() }.encode(), vec![13, 0xFF, 0xFF, 1, 0, b'x']);
         assert_eq!(Action::Eval { frame: GLOBALS, source: b"x".to_vec() }.encode(), vec![8, 0xFF, 0xFF, 1, 0, b'x']);
         // P6: a pause's frame, u16 (mailbox #7)
         assert_eq!(Action::Eval { frame: 0x0102, source: b"x".to_vec() }.encode(), vec![8, 2, 1, 1, 0, b'x']);

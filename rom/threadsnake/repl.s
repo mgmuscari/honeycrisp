@@ -158,6 +158,7 @@ ts_repl:
         sta f:rp_tq
         sta f:rp_skip
         sta f:rh_ag
+        sta f:rh_noh
         ldx #s_prompt & $FFFF
 @read:  jsr ts_puts
         jsl BR_GETLNP           ; X = the length (the bridge: the card may
@@ -354,12 +355,31 @@ ts_serve:
         jsr vm_run
         jmp ts_repl
 
+; A driven EXEC is over, by any path: what it left unread in the type-ahead
+; queue goes, so no agent key lands in the next program or at >>>. The guest
+; owns the head, so this races nothing. (At the first >>>, py_dr is cleared
+; whatever RAM held.)
+; Entry A16 I16; exit A16 I16. A clobbered.
+py_undrive:
+        lda f:py_dr
+        beq @x
+        lda f:pz_open           ; (paused isn't over: its keys wait for the
+        bne @keep               ; resume, which sets py_dr again: cx_restore)
+        M8
+        lda f:kqtail
+        sta f:kqhead
+        M16
+@keep:  lda #$0000
+        sta f:py_dr
+@x:     rts
+
 ; At >>>: a Pythia session ends (Ctrl-C, an error in serve()'s own code,
 ; a KILL). The card hears it (CANCEL, so the host reports the end rather
 ; than waiting out a timeout: mailbox #52), and $C02D is put back as the
 ; session found it (slot 4 is the mouse's firmware on a IIgs: #38).
 ; Entry A16 I16; exit A16 I16. A, X clobbered.
 py_atprompt:
+        jsr py_undrive
         lda f:py_live
         beq @x
         lda f:pz_open           ; a pause open: the host hears it close

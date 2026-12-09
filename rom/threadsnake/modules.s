@@ -3265,13 +3265,15 @@ ig_textmode:
         THUNK bi_font, tx_font_l
         THUNK bi_grab, gb_grab_l
         THUNK bi_events, ev_events_l    ; (events.s)
-        THUNK bi_wait, ev_wait_l
+        THUNK bi_wait, ev_wait_l        ; (input.s)
         THUNK bi_clip, cl_clip_l        ; (iigs.clip: text.s)
         THUNK bi_serial, sr_serial_l    ; (iigs.serial: serial.s)
+        THUNK bi_iikey, il_key_l         ; (iigs.key: input.s)
         THUNK bi_hex, nf_hex_l          ; (numfmt.s, graphics U0)
         THUNK bi_bin, nf_bin_l
         THUNK bi_oct, nf_oct_l
         THUNK bi_bytearray, ba_new_l    ; (bytearray.s, graphics U2)
+        THUNK bi_getline, il_getline_l  ; (input()'s: input.s)
         THUNK bam_append, ba_append_l   ; (its methods: U3)
         THUNK bam_extend, ba_extend_l
         THUNK bam_pop, ba_pop_l

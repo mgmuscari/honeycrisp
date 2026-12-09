@@ -15,6 +15,5 @@ while True:
         last = (x, y)
     else:
         last = None
-    if peek(0xC000) >= 128:
-        poke(0xC010, 0)
+    if iigs.key() is not None:
         iigs.clear()

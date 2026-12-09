@@ -578,6 +578,19 @@ py_ev:  lda #CU_EVAL|CU_PYDONE
         bra pe_go
 py_evv: lda #CU_EVAL|CU_PYDONE|CU_PYVAL
 pe_go:  pha
+        jsl py_undrive_l        ; (what's left of a driven one, a pause unwound
+                                ; just now: this one is driven only if it says)
+        lda bi_argc             ; <py>(5, source, seq, frame, 13): DRIVE's
+        cmp #5
+        bcc @nd
+        lda #4
+        jsr fc_arg
+        lda t0
+        cmp #13*2+1
+        bne @nd
+        lda #$0001
+        sta f:py_dr
+@nd:    lda 1,s
         and #$FFFF-CU_PYDONE-CU_PYVAL ; (its kind, and the frame that called: a
         sta f:py_kind           ; pause's boundary is the code's frame,
         lda vm_fp               ; this one's callee: pause.s)
@@ -632,7 +645,8 @@ pe_go:  pha
         lda #$0000              ; (compiled: no frame for the next)
         sta f:cp_frame
         sta f:cp_frame+2
-        lda #$0001              ; its code runs from here to PYDONE (a
+        lda f:py_dr             ; its code runs from here to PYDONE: 1, or
+        inc a                   ; 2 driven, when input() reads (input.s) (a
         sta f:py_inexec         ; compile error is the driver's to catch,
         lda ts_flags            ; with <py> open to it: Gate 1, #46)
         ora #TSF_PYCAP
@@ -814,6 +828,7 @@ py_lastout:
 ; () the card's next frame, waited for: (seq, op, flags, payload). Ctrl-C
 ; and KILL stop the wait (vm_poll); the link-up event is acknowledged.
 py_wait:
+        jsl py_undrive_l        ; (a driven EXEC's over)
 @w:     jsl vm_poll_l
         M8
         lda f:PY_DEV+4          ; CAUSE
@@ -1232,18 +1247,18 @@ py_driver:
         .byte "\t\tseq, op, flags, p = f",10
         .byte "\t\tif op == 130:",10
         .byte "\t\t\tk = ord(p[0])",10
-        .byte "\t\t\tif k == 7 or k == 8:",10
+        .byte "\t\t\tif k == 7 or k == 8 or k == 13:",10
         .byte "\t\t\t\tfr = ord(p[1]) + 256 * ord(p[2])",10
         .byte "\t\t\t\tif fr != 65535 and not <py>(13):",10
         .byte "\t\t\t\t\treply(seq, 1, '', 4)",10
         .byte "\t\t\t\telif fr != 65535 and <py>(14, fr) is None:",10
         .byte "\t\t\t\t\treply(seq, 1, '', 5)",10
         .byte "\t\t\t\telse:",10
-        .byte "\t\t\t\t\tif k == 7 and fr == 65535 and <py>(13) and not <py>(13)[4]:",10
+        .byte "\t\t\t\t\tif k != 8 and fr == 65535 and <py>(13) and not <py>(13)[4]:",10
         .byte "\t\t\t\t\t\t<py>(15, 0, seq)",10
         .byte "\t\t\t\t\ttry:",10                     ; no finally here, nor anything owed
-        .byte "\t\t\t\t\t\tif k == 7:",10             ; after <py>(EXEC/EVAL): a steer's run
-        .byte "\t\t\t\t\t\t\t<py>(5, p[5:], seq, fr)",10                ; drops this serve()
+        .byte "\t\t\t\t\t\tif k != 8:",10             ; after <py>(EXEC/EVAL): a steer's run
+        .byte "\t\t\t\t\t\t\t<py>(5, p[5:], seq, fr, k)",10                ; drops this serve()
         .byte "\t\t\t\t\t\t\tr = <py>(7, None)",10                      ; (mailbox #28)
         .byte "\t\t\t\t\t\telse:",10
         .byte "\t\t\t\t\t\t\tr = <py>(7, <py>(6, p[5:], seq, fr))",10

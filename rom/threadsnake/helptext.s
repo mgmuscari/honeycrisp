@@ -165,6 +165,8 @@ hl_text:
         .byte 42,"bin(x, /) -- x (an int) in binary: '0b101'"
         .byte 40,"oct(x, /) -- x (an int) in octal: '0o17'"
         .byte 102,"bytearray(source=0, encoding=None, /) -- a mutable run of bytes: n zeros, a str's bytes, or ints 0-255"
+        .byte 53,"input(prompt='', /) -- a line typed, after the prompt"
+        .byte 0                 ; <getline>
         .byte 32,"text() -- back to 40-column text"
         .byte 88,"shr(mode=320, clear=True) -- super hi-res on (320 or 640; clear=False keeps the picture)"
         .byte 64,"palette(n, i, rgb) -- set palette n's colour i to $0RGB (0-$FFF)"
@@ -201,4 +203,5 @@ hl_text:
         .byte 129,"wait(frames) -- sleep until an event is queued or the pointer moves (events(True)), or frames pass (0-32767): True if events wait"
         .byte 180,"clip(x0, y0, x1, y1) -- drawing from now on changes only pixels in that box (corners inclusive); clip() or clip(None): the whole screen; returns the clip before as (x0, y0, x1, y1)"
         .byte 115,"serial(data, n, ticks) -- send data out of the modem port; return up to n bytes (256 at most), waiting ticks frames"
+        .byte 78,"key(wait=False, /) -- the next key's code (0-127), or None; wait: wait for one"
 hl_end:
