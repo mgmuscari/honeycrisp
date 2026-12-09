@@ -21,7 +21,7 @@ Pythia is an AI card for slot 4. You give it a goal, and an agent, run by a lang
 - [Talking to it](#talking) · [Take Over](#take-over)
 - [KILL](#kill) · [End](#end)
 - [On Palimpsest](#palimpsest) · [What it can do there](#palimpsest-actions)
-- [Driving a program](#driving)
+- [Driving a program](#driving) · [What it can drive](#driving-limits)
 - [On Applesoft](#applesoft)
 - [When its code fails](#errors)
 - [The debugger and breakpoint()](#debugger)
@@ -319,6 +319,12 @@ The agent can use a running program across its turns: answer its prompts, press 
 Each key is delivered as the program reads it, at most one a frame. The agent is told how many were read. If the program doesn't read a key for 2 seconds, the rest are dropped and the agent is told why.
 
 While a program runs, the agent can't `exec`, `eval` or change files, because the code that would do it is waiting for the program. It's told so, and nothing is sent. **done** stops the program first, and so does running out of steps.
+
+Next: [What it can drive](#driving-limits)
+
+---
+
+## What it can drive {#driving-limits}
 
 **What can be driven.** The agent's keys reach `input()`, `iigs.key()` and `iigs.events()`. A program reading `peek(0xC000)` sees only the real keyboard, so the agent can't type into it. `http.getpass` reads the keyboard that way on purpose, so an agent can never type into it.
 
