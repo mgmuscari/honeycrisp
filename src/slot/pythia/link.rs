@@ -120,6 +120,13 @@ struct Shared {
     /// A stop of the agent's code (run): asked for, then whether code ran.
     want_stop: bool,
     stopped: bool,
+    /// A driven program held open, the keys it hasn't had, how it is, and
+    /// the text screen: docs/design/agent-live-keys.md.
+    live: bool,
+    keys: VecDeque<u8>,
+    status: crate::slot::LiveStatus,
+    want_text: bool,
+    text: String,
     /// What the user typed into the running session, not yet read (P7).
     said: VecDeque<String>,
     /// The user's take-over (P7 (3)): asked for, and the machine holding.
@@ -231,6 +238,26 @@ impl Backend for LinkBackend {
         self.0.with(|s| { s.stopped = running; s.want_stop = false; });
     }
 
+    fn wants_live(&self) -> bool {
+        self.0.with(|s| s.live)
+    }
+
+    fn next_key(&mut self) -> Option<u8> {
+        self.0.with(|s| s.keys.pop_front())
+    }
+
+    fn live_status(&mut self, status: &crate::slot::LiveStatus) {
+        self.0.with(|s| s.status = *status);
+    }
+
+    fn wants_text(&self) -> bool {
+        self.0.with(|s| s.want_text)
+    }
+
+    fn screen_text(&mut self, text: &str) {
+        self.0.with(|s| { s.text = text.to_string(); s.want_text = false; });
+    }
+
     fn pause(&mut self, p: Option<&Pause>) {
         self.0.with(|s| s.pause = p.cloned());
     }
@@ -248,6 +275,8 @@ impl Backend for LinkBackend {
             s.take_want = false;
             s.held = false;
             s.talk = Talk::default();
+            (s.live, s.status) = (false, Default::default());
+            s.keys.clear();
         });
     }
 }
@@ -512,6 +541,43 @@ impl Env for WebEnv {
         }
     }
 
+    fn hold_open(&mut self, on: bool) {
+        self.link.with(|s| { s.live = on; s.status = Default::default(); if !on { s.keys.clear(); } });
+    }
+
+    fn push_keys(&mut self, keys: &[u8]) {
+        self.link.with(|s| s.keys.extend(keys));
+    }
+
+    fn pending_keys(&self) -> usize {
+        self.link.with(|s| s.keys.len())
+    }
+
+    fn drop_keys(&mut self) {
+        self.link.with(|s| s.keys.clear());
+    }
+
+    fn live_status(&self) -> crate::slot::LiveStatus {
+        self.link.with(|s| s.status)
+    }
+
+    fn verdict_now(&mut self) -> Option<Verdict> {
+        while let Some(v) = self.link.with(|s| s.results.pop_front()) {
+            if self.late > 0 { self.late -= 1; continue; }
+            return Some(v);
+        }
+        None
+    }
+
+    async fn screen_text(&mut self) -> String {
+        self.link.with(|s| s.want_text = true);
+        let until = self.frames() + FRAME_FRAMES;
+        while self.link.with(|s| s.want_text) && !self.cancelled() && self.frames() < until {
+            next_poll().await;
+        }
+        self.link.with(|s| if std::mem::take(&mut s.want_text) { String::new() } else { s.text.clone() })
+    }
+
     async fn stop_code(&mut self) -> bool {
         self.link.with(|s| { s.want_stop = true; s.stopped = false; });
         let until = self.frames() + FRAME_FRAMES;
@@ -650,7 +716,8 @@ async fn agent(link: Link, settings: Settings, job: Job) {
     let mut env = env_for(link.clone(), settings, job.generation);
     let mut m = Machine::new(cfg);
     let r = run_target(&mut m, &mut env, target, vision).await;
-    link.with(|s| s.end = Some(session_end(&m)));
+    // However it ended, nothing holds a program open now: its clock runs out.
+    link.with(|s| { s.live = false; s.keys.clear(); s.end = Some(session_end(&m)); });
     if let Err(e) = r {
         if !env.cancelled() { env.emit(Event::Error(e.into_bytes())); }
     }
@@ -1143,20 +1210,22 @@ in <module>, line 5"), "{p}");
     }
 
     #[test]
-    fn run_stops_a_program_that_loops_forever_at_its_seconds_and_the_session_goes_on() {
-        // Maddy's run (2026-10-20): MINES.main() (deck.run()) held the
-        // machine until the 60 s no-answer. run lets it go N seconds, then
-        // stops it through the ROM's own exec timeout, sooner; the screen
-        // at that moment comes with the next turn.
+    fn run_leaves_a_program_running_across_turns_until_stop() {
+        // Maddy's run (2026-10-20): MINES.main() (deck.run()) held the machine
+        // until the 60 s no-answer. run watches it N seconds and it goes on;
+        // while it does, nothing that needs the driver is sent.
         let (mut m, mut d, mut w) = palimpsest("run the game");
-        let spin = strings(&["import iigs", "def spin():", "    iigs.shr(320)", "    iigs.fill(0, 0, 159, 199, 15)", "    n = 0", "    while True:", "        n += 1"]);
-        let stubborn = strings(&["def stubborn():", "    try:", "        while True:", "            pass", "    except TimeoutError:", "        print('caught')",
-            "    while True:", "        pass"]);
+        let spin = strings(&["import iigs", "def spin():", "    iigs.shr(320)", "    iigs.fill(0, 0, 159, 199, 15)", "    print('spinning')", "    while True:", "        pass"]);
         let mut page = Page::new(&[
             act("exec", &spin),
             act("run", &strings(&["spin()", "2"])),
-            act("exec", &stubborn),
-            act("run", &strings(&["stubborn()", "1"])),
+            reply("exec", &["x = 1"]),
+            reply("edit", &["/W/M.py", "<<<", "a", "===", "b", ">>>"]),
+            reply("run", &["print(1)"]),
+            reply("look", &[]),
+            reply("wait", &["35"]),
+            reply("stop", &[]),
+            reply("stop", &[]),
             act("run", &strings(&["print(6 * 7)"])),
             reply("eval", &["1 + 1"]),
             reply("done", &["It ran."]),
@@ -1164,22 +1233,222 @@ in <module>, line 5"), "{p}");
         let mut frames = vec![];
         let end = run(&mut m, &mut d, &mut w, &mut page, |_, d| { frames.push((d.link.with(|s| s.next_call), d.link.with(|s| s.frames))); false });
         assert_eq!(end, Some(SessionEnd::Done("It ran.".into())));
-        // How long each call's step took, in frames: call k's posting to call k+1's.
         let at = |k: u64| frames.iter().find(|f| f.0 == k).unwrap().1;
         let spun = at(3) - at(2);
         assert!((120..400).contains(&spun), "run spin() 2 s took {spun} frames, not the exec's 1,800");
         let t = turn(&page, 2);
-        assert!(t.contains("run spin(): still running at 2 s, so it was stopped there (a TimeoutError in its code;"), "{t}");
-        assert!(t.contains("in spin, line 6") || t.contains("in spin, line 7"), "where it was: {t}");
-        assert!(t.contains("At 2 s into your run, before it was stopped:\nPICTURE (") && t.contains("|FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF0000"), "the screen then: {t}");
-        assert!(page.asked[2]["messages"][1]["content"][1]["type"] == "image_url", "and its screenshot");
-        let caught = at(5) - at(4);
-        assert!((60..300).contains(&caught), "a caught stop ends a second later: {caught} frames");
-        let t = turn(&page, 4);
-        assert!(t.contains("run stubborn(): still running at 1 s, so it was stopped there") && t.contains("printed \"caught\\x0A\""), "{t}");
-        let t = turn(&page, 5);
-        assert!(t.contains("run print(6 * 7): it ended within 5 s: printed \"42\\x0A\""), "{t}");
-        assert!(turn(&page, 6).contains("eval 1 + 1: = 2"), "the session goes on: {}", turn(&page, 6));
+        assert!(t.contains("run spin(): still running at 2 s"), "{t}");
+        assert!(t.contains("RUNNING: spin(); waiting in input(): no"), "{t}");
+        assert!(t.contains("| spinning"), "the text screen: {t}");
+        assert!(!t.contains("STATE ("), "nothing asks the driver: {t}");
+        for k in [3, 4, 5] {
+            assert!(turn(&page, k).contains("not sent: spin() is still running"), "{k}: {}", turn(&page, k));
+        }
+        // A look, as ever: the picture and the screenshot, on the same step.
+        assert!(turn(&page, 6).contains("PICTURE (") && page.asked[6]["messages"][1]["content"][1]["type"] == "image_url", "{}", turn(&page, 6));
+        // Past the exec's 30 s (35 s, then its turns): it's still there.
+        assert!(turn(&page, 7).contains("RUNNING: spin()"), "{}", turn(&page, 7));
+        let t = turn(&page, 8);
+        assert!(t.contains("stop spin(): stopped") && t.contains("spinning"), "{t}");
+        assert!(turn(&page, 9).contains("no program is running"), "{}", turn(&page, 9));
+        assert!(turn(&page, 10).contains("run print(6 * 7): it ended within 5 s: printed \"42\\x0A\""), "{}", turn(&page, 10));
+        assert!(turn(&page, 11).contains("eval 1 + 1: = 2"), "the session goes on: {}", turn(&page, 11));
+    }
+
+    #[test]
+    fn the_agent_answers_input_across_turns_past_the_exec_clock() {
+        let (mut m, mut d, mut w) = palimpsest("talk to it");
+        let ask = strings(&["def ask():", "    a = input('name? ')", "    b = input('age? ')", "    print('hello', a, b)"]);
+        let mut page = Page::new(&[
+            act("exec", &ask),
+            reply("run", &["ask()", "1"]),
+            reply("type", &["Ada\n"]),
+            reply("wait", &["30"]),
+            reply("wait", &["5"]),
+            reply("type", &["3"]),
+            reply("key", &["6", "RETURN"]),
+            reply("eval", &["1 + 1"]),
+            reply("done", &["It asked."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It asked.".into())));
+        let t = turn(&page, 2);
+        assert!(t.contains("waiting in input(): yes") && t.contains("| name? "), "{t}");
+        let t = turn(&page, 3);
+        assert!(t.contains("typed \"Ada\\n\": all read") && t.contains("| age? "), "{t}");
+        assert!(turn(&page, 5).contains("RUNNING: ask()"), "past 30 s, its clock held: {}", turn(&page, 5));
+        let t = turn(&page, 7);
+        assert!(t.contains("PROGRAM ENDED: run ask():") && t.contains("hello Ada 36"), "{t}");
+        assert!(turn(&page, 8).contains("eval 1 + 1: = 2"), "the session goes on: {}", turn(&page, 8));
+    }
+
+    /// stop gives up the lease first: held, a program waiting in input() would
+    /// have its clock put back and never stop.
+    #[test]
+    fn stop_ends_a_program_waiting_in_input_and_the_session_goes_on() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["x = input('? ')", "1"]),
+            reply("stop", &[]),
+            reply("eval", &["1 + 1"]),
+            reply("done", &["It stopped."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It stopped.".into())));
+        assert!(turn(&page, 2).contains("stop x = input('? '): stopped"), "{}", turn(&page, 2));
+        assert!(turn(&page, 3).contains("eval 1 + 1: = 2"), "{}", turn(&page, 3));
+    }
+
+    /// The program ends by itself during a wait: the wait ends, and it's said.
+    #[test]
+    fn a_wait_ends_when_the_program_does() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["import iigs\niigs.wait(300)\nprint('finished')", "1"]),
+            reply("wait", &["30"]),
+            reply("done", &["It finished."]),
+        ]);
+        let mut frames = vec![];
+        run(&mut m, &mut d, &mut w, &mut page, |_, d| { frames.push((d.link.with(|s| s.next_call), d.link.with(|s| s.frames))); false });
+        let at = |k: u64| frames.iter().find(|f| f.0 == k).unwrap().1;
+        assert!(at(2) - at(1) < 600, "a 30 s wait ended with the program's 5 s: {} frames", at(2) - at(1));
+        let t = turn(&page, 2);
+        assert!(t.contains("PROGRAM ENDED: run import iigs (+2 lines):") && t.contains("finished") && t.contains("STATE ("), "{t}");
+    }
+
+    /// The last key's the one that ends it: read, not "isn't reading".
+    #[test]
+    fn a_key_that_ends_the_program_counts_as_read() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["x = input('? ')\nprint('got', x)", "1"]),
+            reply("type", &["hi\n"]),
+            reply("done", &["It answered."]),
+        ]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let t = turn(&page, 2);
+        assert!(t.contains("typed \"hi\\n\": all read"), "{t}");
+        assert!(t.contains("PROGRAM ENDED: run x = input('? ')") && t.contains("got hi"), "{t}");
+    }
+
+    /// A pause and its resume are one driven program: it's still the agent's to
+    /// answer, past the exec's clock.
+    #[test]
+    fn a_program_resumed_from_a_pause_can_still_be_answered() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["breakpoint()\nx = input('? ')\nprint('got', x)", "1"]),
+            reply("type", &["early"]),
+            reply("continue", &[]),
+            reply("wait", &["35"]),
+            reply("type", &["ok\n"]),
+            reply("eval", &["x"]),
+            reply("done", &["It resumed."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It resumed.".into())));
+        let t = turn(&page, 1);
+        assert!(t.contains("run breakpoint() (+2 lines):") && t.contains("paused there") && !t.contains("ended"), "{t}");
+        assert!(turn(&page, 2).contains("the program is paused: continue, or another steer, resumes it"), "{}", turn(&page, 2));
+        let t = turn(&page, 3);
+        assert!(t.contains("continue: the program goes on") && t.contains("RUNNING: breakpoint() (+2 lines); waiting in input(): yes"), "{t}");
+        assert!(turn(&page, 4).contains("RUNNING:"), "past 30 s: {}", turn(&page, 4));
+        assert!(turn(&page, 5).contains("got ok"), "{}", turn(&page, 5));
+        assert!(turn(&page, 6).contains("eval x: = 'ok'"), "{}", turn(&page, 6));
+    }
+
+    /// It paused, in a wait, and in keys: said so, not "ended".
+    #[test]
+    fn a_pause_in_a_wait_or_in_keys_isnt_called_an_end() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["import iigs\niigs.wait(120)\nbreakpoint()", "1"]),
+            reply("wait", &["10"]),
+            reply("done", &["It paused."]),
+        ]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let t = turn(&page, 2);
+        assert!(t.contains("the program paused") && !t.contains("the program ended") && t.contains("PROGRAM PAUSED"), "{t}");
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["input()\nbreakpoint()\ninput()", "1"]),
+            reply("type", &["A\nB\n"]),
+            reply("done", &["It paused."]),
+        ]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let t = turn(&page, 2);
+        assert!(t.contains("keys read, then the program stopped") && t.contains("the rest are dropped") && t.contains("PROGRAM PAUSED"), "{t}");
+    }
+
+    /// A key queued as the program stops, and never read: it isn't said to be.
+    #[test]
+    fn a_key_a_program_ended_without_reading_isnt_called_read() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["import iigs\niigs.wait(60)\nprint('fin')", "0"]),
+            reply("type", &["x"]),
+            reply("done", &["It never read it."]),
+        ]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        let t = turn(&page, 2);
+        assert!(t.contains("may not have read that one") && !t.contains("all read"), "{t}");
+    }
+
+    /// A failed model call: the program isn't left holding the driver.
+    #[test]
+    fn a_failed_model_call_stops_a_program_left_running() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[reply("run", &["while True:\n    pass", "1"])]);
+        let mut frames = 0;
+        let held = |m: &Iigs| m.sys.mem.fast[crate::rom::PY_INEXEC as usize] == 2;
+        run(&mut m, &mut d, &mut w, &mut page, |m, d| { frames += 1; frames > 200 && held(m) && d.link.with(|s| s.call.is_some() || s.next_call >= 1) });
+        page.hold = true;
+        let (id, _) = d.request().unwrap_or_else(|| { for _ in 0..200 { m.run_frame(); d.frame(); } d.request().expect("a call") });
+        d.end(id, 500, "boom");
+        for _ in 0..300 { m.run_frame(); d.frame(); }
+        assert_eq!(m.sys.mem.fast[crate::rom::PY_INEXEC as usize], 0, "{}", crate::threadsnake::screen(&m).join("\n"));
+        assert!(!d.link.with(|s| s.live));
+    }
+
+    #[test]
+    fn keys_a_program_doesnt_read_are_said_and_dropped() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("run", &["while True:\n    pass", "1"]),
+            reply("type", &["hello"]),
+            reply("done", &["It doesn't read."]),
+        ]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("It doesn't read.".into())));
+        let t = turn(&page, 2);
+        assert!(t.contains("0 of 5 keys read") && t.contains("isn't reading"), "{t}");
+        assert!(crate::threadsnake::screen(&m).iter().all(|l| !l.contains("hello")), "none landed at >>>");
+    }
+
+    #[test]
+    fn typing_needs_a_running_program_and_ctrl_c_is_not_offered() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[
+            reply("type", &["hello"]),
+            reply("key", &["CTRL-C"]),
+            reply("done", &["It would not type."]),
+        ]);
+        run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert!(turn(&page, 1).contains("no program is running"), "{}", turn(&page, 1));
+        assert!(turn(&page, 2).contains("CTRL-C isn't offered"), "{}", turn(&page, 2));
+    }
+
+    /// The session's end reaches a guest whose driver is free: a program left
+    /// running is stopped first, and the machine is back at >>>.
+    #[test]
+    fn done_stops_a_program_left_running() {
+        let (mut m, mut d, mut w) = palimpsest("try it");
+        let mut page = Page::new(&[reply("run", &["while True:\n    pass", "1"]), reply("done", &["Left it."])]);
+        let end = run(&mut m, &mut d, &mut w, &mut page, |_, _| false);
+        assert_eq!(end, Some(SessionEnd::Done("Left it.".into())));
+        for _ in 0..300 { m.run_frame(); d.frame(); }
+        assert_eq!(m.sys.mem.fast[crate::rom::PY_INEXEC as usize], 0);
+        assert!(crate::threadsnake::screen(&m).iter().any(|l| l.starts_with(">>>")), "{}", crate::threadsnake::screen(&m).join("\n"));
     }
 
     #[test]

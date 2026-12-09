@@ -1773,17 +1773,19 @@ impl SlotCard for Pythia {
         if !self.killed { self.backend.screen_text(text); }
     }
 
-    /// As `wants_stop`: only while this card's proposal is in flight in a
-    /// session that posted code.
+    /// The clock and the status follow the backend's word (the status must
+    /// see a program's end, past its verdict). A key is `next_key`'s to gate.
     fn wants_live(&self) -> bool {
-        !self.killed && self.code_posted && !self.outstanding.is_empty() && self.backend.wants_live()
+        !self.killed && self.backend.wants_live()
     }
 
     /// Never a Ctrl-C, in either form (the ROM looks at seven bits): at the
     /// queue's head that is the user's, a hard stop with no result (vm_poll,
     /// #52). The agent has `stop`.
     fn next_key(&mut self) -> Option<u8> {
-        if !self.wants_live() { return None; }
+        // As `wants_stop`: only while this card's proposal is in flight in a
+        // session that posted code.
+        if !self.wants_live() || !self.code_posted || self.outstanding.is_empty() { return None; }
         let key = std::iter::from_fn(|| self.backend.next_key()).find(|&k| k & 0x7F != 3)?;
         self.audit.push(AuditEntry::Key { key });
         Some(key)

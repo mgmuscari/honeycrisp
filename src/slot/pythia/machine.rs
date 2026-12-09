@@ -147,6 +147,20 @@ pub trait Env {
     /// Stop the agent's code in flight now, through the ROM's own exec
     /// timeout (`rom::PY_TICKS`): true if code was running.
     async fn stop_code(&mut self) -> bool { false }
+    /// Hold a driven program open (docs/design/agent-live-keys.md): its clock
+    /// kept at 0, and its keys delivered. Give it up before a `stop_code`.
+    fn hold_open(&mut self, _on: bool) {}
+    /// Keys for the program held open, delivered one at a time as it reads.
+    fn push_keys(&mut self, _keys: &[u8]) {}
+    /// Keys `push_keys` was given that haven't gone to the queue yet.
+    fn pending_keys(&self) -> usize { 0 }
+    fn drop_keys(&mut self) {}
+    /// How the program held open is, as of the last frame.
+    fn live_status(&self) -> crate::slot::LiveStatus { Default::default() }
+    /// The verdict a `propose_until` still owes, if it has come.
+    fn verdict_now(&mut self) -> Option<Verdict> { None }
+    /// The text screen now: 24 lines ("" where the host can't tell).
+    async fn screen_text(&mut self) -> String { String::new() }
     async fn sleep(&mut self, d: Duration);
     /// The machine is busy with something no screen shows: a drive motor
     /// runs (a load, a save). A wait never counts as settled while it is.
@@ -342,6 +356,9 @@ pub trait Profile {
     fn describe(&self, act: &Self::Act) -> String;
     /// Run the step (proposals and verdicts); `Err` fails the session.
     async fn execute<E: Env>(&mut self, env: &mut E, act: Self::Act) -> Result<Outcome, String>;
+    /// The session's turn is ending: leave the target able to hear it (a
+    /// program left running holds the driver that must).
+    async fn wind_down<E: Env>(&mut self, _env: &mut E) {}
     /// During a `wait`: has the target settled (and why, for the history)?
     /// `first` starts a new wait. Polled every slice.
     async fn settled<E: Env>(&mut self, env: &mut E, first: bool) -> Option<&'static str>;
@@ -499,7 +516,10 @@ impl Machine {
         let cap = self.cfg.max_steps.saturating_mul(if talk { SESSION_TURNS } else { 1 });
         loop {
             if env.cancelled() { return Ok(self.interrupted(env)); }
-            if talk && env.end_wanted() { return Ok(self.end_mid_turn(env)); }
+            if talk && env.end_wanted() {
+                profile.wind_down(env).await;
+                return Ok(self.end_mid_turn(env));
+            }
             if env.taken_over() {
                 if self.hold(env).await.is_err() { return Ok(self.interrupted(env)); }
                 why = "resumed".into();
@@ -508,6 +528,7 @@ impl Machine {
             // A step's second decision (after a look) is still that step.
             let continuing = std::mem::take(&mut self.same_step);
             if self.steps >= cap && !continuing {
+                profile.wind_down(env).await;
                 self.go(env, State::Failed, if talk { "session step limit" } else { "step limit" });
                 env.emit(Event::Tokens { text: b"STEP LIMIT".to_vec(), last: true });
                 return Ok(());
@@ -515,6 +536,7 @@ impl Machine {
             if self.steps.saturating_sub(self.turn_start) >= self.cfg.max_steps && !continuing {
                 // A conversation's turn ran out (cap == max_steps otherwise).
                 let message = format!("step limit: {} steps this turn. Reply, or Resume to let it go on.", self.cfg.max_steps);
+                profile.wind_down(env).await;
                 match self.hand_back(env, &message, State::Failed, "step limit").await {
                     Back::Resumed => { why = "resumed".into(); continue; }
                     Back::Ended => return Ok(()),
@@ -527,18 +549,26 @@ impl Machine {
             match self.step(env, profile).await {
                 Ok(Flow::Again(w)) => why = w,
                 Ok(Flow::Done(answer)) if !talk => {
+                    profile.wind_down(env).await;
                     self.go(env, State::Done, &answer);
                     env.emit(Event::Tokens { text: to_ascii(&answer), last: true });
                     return Ok(());
                 }
-                Ok(Flow::Done(answer)) => match self.hand_back(env, &answer, State::Done, &answer).await {
-                    Back::Resumed => why = "resumed".into(),
-                    Back::Ended => return Ok(()),
-                    Back::Cancelled => return Ok(self.interrupted(env)),
-                },
+                Ok(Flow::Done(answer)) => {
+                    profile.wind_down(env).await;
+                    match self.hand_back(env, &answer, State::Done, &answer).await {
+                        Back::Resumed => why = "resumed".into(),
+                        Back::Ended => return Ok(()),
+                        Back::Cancelled => return Ok(self.interrupted(env)),
+                    }
+                }
                 // A cancel cuts a wait or a stream short; what it cut is no failure.
                 Err(_) if env.cancelled() => return Ok(self.interrupted(env)),
-                Err(e) => { self.go(env, State::Failed, &e); return Err(e); }
+                Err(e) => {
+                    profile.wind_down(env).await; // (a failed model call: the driver must hear it)
+                    self.go(env, State::Failed, &e);
+                    return Err(e);
+                }
             }
         }
     }

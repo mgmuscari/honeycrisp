@@ -109,6 +109,13 @@ struct Shared {
     picture: Arc<Mutex<String>>,
     /// A stop of the agent's code (run): asked for, then whether code ran.
     want_stop: Arc<AtomicBool>,
+    /// A driven program held open, the keys it hasn't had, how it is, and
+    /// the text screen: docs/design/agent-live-keys.md.
+    live: Arc<AtomicBool>,
+    keys: Arc<Mutex<std::collections::VecDeque<u8>>>,
+    status: Arc<Mutex<crate::slot::LiveStatus>>,
+    want_text: Arc<AtomicBool>,
+    text: Arc<Mutex<String>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -169,7 +176,7 @@ impl Http {
         let (jobs, job_rx) = channel::<Job>();
         let (results, result_rx) = channel::<(u8, u8, Vec<u8>)>();
         let url = url.trim_end_matches('/').to_string();
-        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default(), want_pic: Arc::default(), picture: Arc::default(), want_stop: Arc::default(), stopped: Arc::default() };
+        let shared = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default(), want_pic: Arc::default(), picture: Arc::default(), want_stop: Arc::default(), stopped: Arc::default(), live: Arc::default(), keys: Arc::default(), status: Arc::default(), want_text: Arc::default(), text: Arc::default() };
         let worker_shared = shared.clone();
         // One long-lived worker: GENERATE on the emulation thread is just a
         // channel send (spawning a thread there can be preempted for >1 ms).
@@ -420,6 +427,27 @@ impl Backend for Http {
         self.shared.want_stop.store(false, Ordering::Relaxed);
     }
 
+    fn wants_live(&self) -> bool {
+        self.shared.live.load(Ordering::Relaxed)
+    }
+
+    fn next_key(&mut self) -> Option<u8> {
+        self.shared.keys.lock().unwrap().pop_front()
+    }
+
+    fn live_status(&mut self, status: &crate::slot::LiveStatus) {
+        *self.shared.status.lock().unwrap() = *status;
+    }
+
+    fn wants_text(&self) -> bool {
+        self.shared.want_text.load(Ordering::Relaxed)
+    }
+
+    fn screen_text(&mut self, text: &str) {
+        *self.shared.text.lock().unwrap() = text.to_string();
+        self.shared.want_text.store(false, Ordering::Relaxed);
+    }
+
     fn frame(&mut self, px: &[u32], w: usize, h: usize) {
         // A memcpy under an uncontended lock; PNG work happens on the worker.
         // Busy lock: skip, and stay wanted, so the next frame is stored
@@ -456,6 +484,8 @@ impl Backend for Http {
         self.shared.defs.lock().unwrap().clear(); // (the agent's definitions went with the globals)
         self.shared.take_over.set(false);
         self.shared.take_over.hold(false);
+        self.shared.live.store(false, Ordering::Relaxed);
+        self.shared.keys.lock().unwrap().clear();
         self.shared.talk.with(|t| *t = Default::default()); // (no turn outlives the session)
     }
 }
@@ -579,6 +609,46 @@ impl Env for HttpEnv<'_> {
         await_verdict(self.results, &|| cancel.load(Ordering::Relaxed), VERDICT_SLICES, &mut self.late)
     }
 
+    fn hold_open(&mut self, on: bool) {
+        *self.sh.status.lock().unwrap() = Default::default();
+        if !on { self.sh.keys.lock().unwrap().clear(); }
+        self.sh.live.store(on, Ordering::Relaxed);
+    }
+
+    fn push_keys(&mut self, keys: &[u8]) {
+        self.sh.keys.lock().unwrap().extend(keys);
+    }
+
+    fn pending_keys(&self) -> usize {
+        self.sh.keys.lock().unwrap().len()
+    }
+
+    fn drop_keys(&mut self) {
+        self.sh.keys.lock().unwrap().clear();
+    }
+
+    fn live_status(&self) -> crate::slot::LiveStatus {
+        *self.sh.status.lock().unwrap()
+    }
+
+    fn verdict_now(&mut self) -> Option<Verdict> {
+        while let Ok(v) = self.results.try_recv() {
+            if self.late > 0 { self.late -= 1; continue; }
+            return Some(v);
+        }
+        None
+    }
+
+    async fn screen_text(&mut self) -> String {
+        self.sh.want_text.store(true, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        while self.sh.want_text.load(Ordering::Relaxed) && !self.job.cancel.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if self.sh.want_text.swap(false, Ordering::Relaxed) { return String::new(); }
+        self.sh.text.lock().unwrap().clone()
+    }
+
     async fn stop_code(&mut self) -> bool {
         self.sh.stopped.store(false, Ordering::Relaxed);
         self.sh.want_stop.store(true, Ordering::Relaxed);
@@ -698,6 +768,16 @@ fn agent(url: &str, job: &Job, sh: &Shared, tx: &Out, results: &Receiver<(u8, u8
     });
     let mut env = HttpEnv { url, job, sh, tx, results, log, late: 0 };
     let mut m = Machine::new(cfg);
+    // However this worker ends, a panic included, nothing holds a program
+    // open: its clock runs out, and its verdict comes.
+    struct Lease<'a>(&'a Shared);
+    impl Drop for Lease<'_> {
+        fn drop(&mut self) {
+            self.0.live.store(false, Ordering::Relaxed);
+            self.0.keys.lock().unwrap().clear();
+        }
+    }
+    let _lease = Lease(sh);
     let r = block_once(run_target(&mut m, &mut env, target, sh.vision.load(Ordering::Relaxed)));
     *sh.end.lock().unwrap() = Some(session_end(&m));
     r
@@ -1129,7 +1209,7 @@ mod tests {
             model: "m".into(), params: Params::default(), max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1, context_tokens: 32_000,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default(), want_pic: Arc::default(), picture: Arc::default(), want_stop: Arc::default(), stopped: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default(), want_pic: Arc::default(), picture: Arc::default(), want_stop: Arc::default(), stopped: Arc::default(), live: Arc::default(), keys: Arc::default(), status: Arc::default(), want_text: Arc::default(), text: Arc::default() };
         let (tx, _events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();
@@ -1277,7 +1357,7 @@ mod tests {
             model: "m".into(), params: Params { max_tokens: Some(1), ..Params::default() }, max_steps: 1, listing: false, line_mode: false, dma: false, notes: String::new(), api_key: String::new(),
             reasoning: String::new(), prompt: String::new(), context: String::new(), agent: true, revise: false, palimpsest: false, user: String::new(), conversation: false, log_dir: None, cancel: Arc::default(), generation: 1, context_tokens: 32_000,
         };
-        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default(), want_pic: Arc::default(), picture: Arc::default(), want_stop: Arc::default(), stopped: Arc::default() };
+        let sh = Shared { vision: Arc::default(), latest: Arc::default(), want: Arc::default(), log: Arc::default(), mode: Arc::default(), end: Arc::default(), busy: Arc::default(), pause: Arc::default(), said: Interjections::default(), take_over: TakeOver::default(), talk: Conversation::default(), defs: Arc::default(), want_cat: Arc::default(), catalog: Arc::default(), want_pic: Arc::default(), picture: Arc::default(), want_stop: Arc::default(), stopped: Arc::default(), live: Arc::default(), keys: Arc::default(), status: Arc::default(), want_text: Arc::default(), text: Arc::default() };
         let (tx, events) = channel();
         let tx = Out { tx, generation: 1 };
         let (_verdicts, results) = channel();

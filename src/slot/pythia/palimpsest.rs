@@ -58,6 +58,10 @@ pub enum CodeAct {
     Write(String, Vec<u8>),
     /// Change whole lines of a file, each block's old lines found once.
     Edit(String, Vec<super::files::Change>),
+    /// Keys for the running program, as a `type` gave them or a `key` named them.
+    Keys(Vec<u8>),
+    /// Stop the running program (the ROM's own exec timeout) and report it.
+    Stop,
     /// Run a statement for at most these seconds; still running then, it
     /// is stopped by the ROM's own exec timeout, the screen taken first.
     Run(String, u64),
@@ -69,9 +73,14 @@ pub struct Palimpsest {
     vision: bool,
     /// A `look` asked for the screen with the next observation.
     look: bool,
-    /// The screen as a `run` saw it when it stopped the code (when, the
-    /// screenshot, the picture): shown with the next observation instead.
-    seen: Option<(u64, Option<super::wire::Frame>, String)>,
+    /// The statement a `run` left running, its verdict still owed: while
+    /// this is set the driver can't answer, so nothing is proposed.
+    running: Option<String>,
+    /// That verdict, if a `wait` noticed it first.
+    ended: Option<super::machine::Verdict>,
+    /// A run paused where it was (a breakpoint(), a raise its catch names):
+    /// a steer of the pause resumes the same driven program.
+    parked: Option<String>,
     /// What `source` pinned, oldest first: shown with every look until
     /// redefined or unsourced, so a working set stays in view (U0).
     pinned: Vec<String>,
@@ -81,7 +90,7 @@ pub struct Palimpsest {
 
 impl Palimpsest {
     pub fn new(vision: bool) -> Self {
-        Palimpsest { vision, look: false, seen: None, pinned: vec![], budget: Budget::default() }
+        Palimpsest { vision, look: false, running: None, ended: None, parked: None, pinned: vec![], budget: Budget::default() }
     }
 
     /// The context size's budgets (`Config::budget`).
@@ -308,6 +317,135 @@ fn save_execs(name: &str, text: &str, room: usize) -> Vec<String> {
     out
 }
 
+/// How a `send_keys` came out.
+enum KeysEnd { Read, Maybe, Ended, Stuck }
+
+/// How long a key may sit unread before the program counts as not reading,
+/// as in Keyboard mode (`pythia_host::KEY_HOLD`, ~2 s), and how often to look.
+const KEY_STUCK: std::time::Duration = std::time::Duration::from_secs(2);
+const KEY_SLICE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Give the running program these keys and wait: read means read. Returns how
+/// many were, and how it came out; a key that isn't read drops the rest.
+async fn send_keys<E: Env>(env: &mut E, keys: &[u8]) -> (usize, KeysEnd) {
+    env.push_keys(keys);
+    let left = |env: &E, s: &crate::slot::LiveStatus| env.pending_keys() + usize::from(s.key_unread);
+    let most = (KEY_STUCK.as_millis() / KEY_SLICE.as_millis()) as u32;
+    // (The first status may be from before they were given.)
+    env.sleep(KEY_SLICE * 3).await;
+    let (mut last, mut still, mut unread) = (usize::MAX, 0, false);
+    loop {
+        let s = env.live_status();
+        let n = left(env, &s);
+        let read = keys.len() - n.min(keys.len());
+        if !s.running {
+            // A key that was queued as it stopped was read, or went with the
+            // queue: nothing can tell which.
+            env.drop_keys();
+            return (read, if n > 0 { KeysEnd::Ended } else if unread { KeysEnd::Maybe } else { KeysEnd::Read });
+        }
+        unread = s.key_unread;
+        if n == 0 { return (read, KeysEnd::Read); }
+        if n != last { (last, still) = (n, 0); } else { still += 1; }
+        if still >= most || env.cancelled() {
+            env.drop_keys();
+            return (read, KeysEnd::Stuck);
+        }
+        env.sleep(KEY_SLICE).await;
+    }
+}
+
+/// A key as a do "key" names it. No Ctrl-C: in the queue that is the user's,
+/// a hard stop (`Pythia::next_key`).
+fn key_code(name: &str) -> Result<u8, String> {
+    Ok(match name.to_ascii_uppercase().as_str() {
+        "RETURN" | "ENTER" => 0x0D,
+        "ESC" | "ESCAPE" => 0x1B,
+        "TAB" => 0x09,
+        "DELETE" => 0x7F,
+        "SPACE" => b' ',
+        "LEFT" => 0x08,
+        "RIGHT" => 0x15,
+        "UP" => 0x0B,
+        "DOWN" => 0x0A,
+        "CTRL-C" | "CTRL+C" | "^C" => return Err("CTRL-C isn't offered: do \"stop\" stops the program".into()),
+        _ if name.len() == 1 && name.is_ascii() && !name.as_bytes()[0].is_ascii_control() => name.as_bytes()[0],
+        _ => return Err(format!("unknown key {name:?}: RETURN ESC TAB DELETE SPACE LEFT RIGHT UP DOWN, or one character")),
+    })
+}
+
+/// Keys as a history line says them.
+fn typed(keys: &[u8]) -> String {
+    keys.iter().map(|&k| match k {
+        0x0D => "\\n".to_string(),
+        0x1B => "<ESC>".to_string(),
+        0x09 => "<TAB>".to_string(),
+        0x7F => "<DELETE>".to_string(),
+        0x08 => "<LEFT>".to_string(),
+        0x15 => "<RIGHT>".to_string(),
+        0x0B => "<UP>".to_string(),
+        0x0A => "<DOWN>".to_string(),
+        b'"' => "\\\"".to_string(),
+        c => (c as char).to_string(),
+    }).collect()
+}
+
+impl Palimpsest {
+    /// A steer: of a driven program's pause, it runs on as driven, the agent's
+    /// to answer, past the exec's clock; any other, as ever.
+    async fn steer_act<E: Env>(&mut self, env: &mut E, act: SteerAct, frame: u16, source: String) -> Result<Outcome, String> {
+        let printed = self.budget.printed;
+        let Some(head) = self.parked.clone() else { return steer(env, act, frame, source, printed).await };
+        let verb = match act {
+            SteerAct::Unwind => "unwind".to_string(),
+            SteerAct::Continue => "continue".to_string(),
+            SteerAct::Return => format!("return {frame} {source}"),
+            SteerAct::Raise => format!("raise {frame} {source}"),
+            SteerAct::Retry => format!("retry {frame}"),
+        };
+        let at_breakpoint = env.pause().is_some_and(|p| p.trigger == trigger::BREAKPOINT);
+        env.hold_open(true);
+        let action = Action::Steer { act, frame, source: source.into_bytes() };
+        match env.propose_until(action, std::time::Duration::from_secs(1)).await? {
+            None => {
+                self.parked = None;
+                self.running = Some(head);
+                self.look = true;
+                Ok(Outcome::Record(format!("{verb}: the program goes on, and it's running")))
+            }
+            Some(verdict) => {
+                env.hold_open(false);
+                // Over, unless it paused again or the steer wasn't done.
+                let (v, value, _) = &verdict;
+                if *v == 0 && value & (PAUSED | NOT_APPLIED) == 0 { self.parked = None; }
+                steer_said(verb, at_breakpoint, act, frame, verdict, printed)
+            }
+        }
+    }
+
+    /// A look while a program runs: nothing that needs the driver. The text
+    /// screen every turn, quoted (a program wrote it); a picture when asked.
+    async fn observe_running<E: Env>(&mut self, env: &mut E, head: &str) -> Result<Observation, String> {
+        let looking = std::mem::take(&mut self.look);
+        let frame = if looking && self.vision { env.look().await.0 } else { None };
+        let picture = if looking { env.picture().await } else { String::new() };
+        let s = env.live_status();
+        let mut text = format!("RUNNING: {head}; waiting in input(): {}; a key unread: {}\n\n",
+            if s.in_input { "yes" } else { "no" }, if s.key_unread { "yes" } else { "no" });
+        if frame.is_some() {
+            text.push_str("SCREEN: the attached image, as the display shows it now.\n\n");
+        }
+        let screen = env.screen_text().await;
+        let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        let last = rows.iter().rposition(|l| !l.is_empty()).map_or(0, |n| n + 1);
+        text.push_str("TEXT SCREEN (what the program wrote, quoted):\n");
+        for l in &rows[..last] { text.push_str(&format!("| {l}\n")); }
+        text.push('\n');
+        if looking && !picture.is_empty() { text.push_str(&format!("{picture}\n\n")); }
+        Ok(Observation { frame, text, blocking: None })
+    }
+}
+
 impl Profile for Palimpsest {
     type Act = CodeAct;
 
@@ -335,7 +473,7 @@ impl Profile for Palimpsest {
     }
 
     fn schema(&self, cfg: &Config) -> serde_json::Value {
-        let mut kinds = vec!["exec", "eval", "state", "look", "run"];
+        let mut kinds = vec!["exec", "eval", "state", "look", "run", "type", "key", "stop"];
         kinds.extend(["read", "write", "edit", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch"]);
         if cfg.revise { kinds.push("revise"); }
         kinds.push("done");
@@ -356,35 +494,36 @@ impl Profile for Palimpsest {
 
     async fn observe<E: Env>(&mut self, env: &mut E, _cfg: &Config, _settle: bool) -> Result<Observation, String> {
         let mut text = String::new();
+        if let Some(head) = self.running.clone() {
+            let ended = match self.ended.take() { Some(v) => Some(v), None => env.verdict_now() };
+            let Some((v, value, data)) = ended else { return self.observe_running(env, &head).await };
+            self.running = None;
+            env.hold_open(false);
+            self.look = true;
+            let paused = v == 0 && value & PAUSED != 0;
+            let said = if v == 0 { ran(env, value, data, false, &self.budget).await?.text } else { format!("refused by the driver (verdict {v}, reason {value})") };
+            text.push_str(&format!("PROGRAM {}: run {head}: {said}\n\n", if paused { "PAUSED" } else { "ENDED" }));
+            if paused { self.parked = Some(head); }
+        }
+        // (A pause closed some other way, by an exec at the globals: over.)
+        if env.pause().is_none() { self.parked = None; }
         let looking = std::mem::take(&mut self.look);
-        let seen = self.seen.take();
-        let (looking, frame, picture, when) = match seen {
-            // A run's moment, rather than now (the code it stopped may
-            // have put the text screen back since).
-            Some((n, frame, picture)) => (true, frame, picture, Some(n)),
-            None => {
-                let frame = if looking && self.vision { env.look().await.0 } else { None };
-                (looking, frame, if looking { env.picture().await } else { String::new() }, None)
-            }
-        };
+        let frame = if looking && self.vision { env.look().await.0 } else { None };
+        let picture = if looking { env.picture().await } else { String::new() };
         // The card's pause, from the guest's PAUSED note: the one truth
         // (mailbox #15), so no look asks FRAMES.
         if let Some(p) = env.pause() {
             text.push_str(&format!("Paused: {}\n\n", p.summary()));
         }
-        match (frame.is_some(), when) {
-            (true, Some(n)) => text.push_str(&format!("SCREEN: the attached image, as the display showed it {n} s into your run, before it was stopped.\n\n")),
-            (true, None) => text.push_str("SCREEN: the attached image, as the display shows it now.\n\n"),
-            _ => {}
+        if frame.is_some() {
+            text.push_str("SCREEN: the attached image, as the display shows it now.\n\n");
         }
         let state = match env.propose(Action::State).await? {
             (0, _, data) => render_state(&data),
             (v, why, _) => format!("(unavailable: the driver answered {v}, reason {why})"),
         };
         text.push_str(&format!("STATE (the session as it is now, from the driver; what the program wrote is quoted):\n{state}\n\n"));
-        if let (Some(n), false) = (when, picture.is_empty()) {
-            text.push_str(&format!("At {n} s into your run, before it was stopped:\n{picture}\n\n"));
-        } else if looking {
+        if looking {
             if picture.is_empty() {
                 text.push_str("PICTURE: none: super hi-res is off (on the text screen, STATE's text page is what it shows).\n\n");
             } else {
@@ -451,6 +590,21 @@ impl Profile for Palimpsest {
                 let code = nonempty(l.join("\n").trim_end().to_string(), "a run")?;
                 Step::Act(CodeAct::Run(code, secs.clamp(1, RUN_MOST)))
             }
+            "type" => {
+                let text = lines.concat().replace("\\n", "\n");
+                let keys = nonempty(text, "a type")?.bytes().map(|c| match c {
+                    b'\n' => Ok(0x0D),
+                    0x20..=0x7E | b'\t' => Ok(c),
+                    _ => Err(format!("type: character {c:#04X} can't be typed: do \"key\" names the rest")),
+                }).collect::<Result<Vec<u8>, String>>()?;
+                Step::Act(CodeAct::Keys(keys))
+            }
+            "key" => {
+                let keys = lines.iter().map(|l| key_code(l.trim())).collect::<Result<Vec<u8>, String>>()?;
+                if keys.is_empty() { return Err("key needs a key's name".into()); }
+                Step::Act(CodeAct::Keys(keys))
+            }
+            "stop" => Step::Act(CodeAct::Stop),
             k @ ("read" | "write" | "edit") => {
                 let path = lines.first().map(|l| l.trim()).filter(|l| !l.is_empty())
                     .ok_or_else(|| format!("{k} needs a file's path first (as open() takes it)"))?.to_string();
@@ -512,7 +666,7 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 }
                 Step::Done(sentence)
             }
-            d => return Err(format!("unknown action {d:?}: use exec, eval, state, look, run, read, write, edit, source, unsource, save, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done")),
+            d => return Err(format!("unknown action {d:?}: use exec, eval, state, look, run, type, key, stop, read, write, edit, source, unsource, save, frames, exec_in, eval_in, unwind, continue, return, raise, retry, catch, wait, note, patch or done")),
         })
     }
 
@@ -543,18 +697,49 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             },
             CodeAct::Write(p, t) => format!("write {p} ({} lines, {} bytes)", t.iter().filter(|&&c| c == b'\n').count(), t.len()),
             CodeAct::Edit(p, c) => format!("edit {p} ({} block{})", c.len(), if c.len() == 1 { "" } else { "s" }),
-            CodeAct::Run(s, n) => format!("run for {n} s:\n{s}"),
+            CodeAct::Run(s, n) => format!("run, watching {n} s:\n{s}"),
+            CodeAct::Keys(k) => format!("keys \"{}\"", typed(k)),
+            CodeAct::Stop => "stop".into(),
         }
     }
 
-    /// serve() idle is already settled, and an EXEC can't overlap a wait.
-    async fn settled<E: Env>(&mut self, _env: &mut E, _first: bool) -> Option<&'static str> {
-        Some("the session is idle")
+    /// serve() idle is already settled, and an EXEC can't overlap a wait; a
+    /// program left running settles only by ending.
+    async fn settled<E: Env>(&mut self, env: &mut E, _first: bool) -> Option<&'static str> {
+        if self.running.is_none() { return Some("the session is idle"); }
+        if self.ended.is_none() { self.ended = env.verdict_now(); }
+        self.ended.as_ref().map(|(v, value, _)| if *v == 0 && value & PAUSED != 0 { "the program paused" } else { "the program ended" })
+    }
+
+    /// A program left running holds the driver, which must hear the turn end.
+    async fn wind_down<E: Env>(&mut self, env: &mut E) {
+        if self.running.take().is_none() { return; }
+        env.hold_open(false);
+        if self.ended.take().is_some() { return; }
+        env.stop_code().await;
+        let _ = env.verdict().await;
     }
 
     async fn execute<E: Env>(&mut self, env: &mut E, act: CodeAct) -> Result<Outcome, String> {
         let b = self.budget;
         let refused = |v: u8, why: u8| format!("refused by the driver (verdict {v}, reason {why})");
+        // The driver can't answer while a program runs: nothing that needs it
+        // is posted, so nothing can hang.
+        match (&self.running, &act) {
+            (Some(_), CodeAct::Look | CodeAct::Source(_) | CodeAct::Unsource(_) | CodeAct::Keys(_) | CodeAct::Stop) => {}
+            (Some(head), a) => {
+                let what = self.describe(a);
+                let what = what.lines().next().unwrap_or("").trim_end_matches(':');
+                return Ok(Outcome::Record(format!("{what}: not sent: {head} is still running. While it runs: type, key, look, wait, or stop")));
+            }
+            (None, CodeAct::Keys(_) | CodeAct::Stop) if self.parked.is_some() => {
+                return Ok(Outcome::Record("the program is paused: continue, or another steer, resumes it".into()));
+            }
+            (None, CodeAct::Keys(_) | CodeAct::Stop) => {
+                return Ok(Outcome::Record("no program is running: do \"run\" starts one".into()));
+            }
+            _ => {}
+        }
         // One frame carries one proposal: longer code isn't sent cut.
         let long = match &act {
             CodeAct::Exec(s) => Some((format!("exec {}", first_line(s)), s.len(), GLOBALS)),
@@ -645,29 +830,69 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
             CodeAct::Run(source, n) => {
                 let head = source.lines().next().unwrap_or("").to_string();
                 let head = if source.lines().count() > 1 { format!("{head} (+{} lines)", source.lines().count() - 1) } else { head };
-                match env.propose_until(Action::Exec { frame: GLOBALS, source: source.into_bytes() }, std::time::Duration::from_secs(n)).await? {
+                env.hold_open(true);
+                match env.propose_until(Action::Drive { source: source.into_bytes() }, std::time::Duration::from_secs(n)).await? {
                     Some((0, value, data)) => {
+                        env.hold_open(false);
                         // Ended in time: the screen after it comes next.
                         self.look = true;
-                        format!("run {head}: it ended within {n} s: {}", ran(env, value, data, false, &b).await?.text)
-                    }
-                    Some((v, why, _)) => format!("run {head}: {}", refused(v, why)),
-                    None => {
-                        // Still running: the screen now, then the stop.
-                        let frame = if self.vision { env.look().await.0 } else { None };
-                        let picture = env.picture().await;
-                        self.seen = Some((n, frame, picture));
-                        let stopped = env.stop_code().await;
-                        match env.verdict().await? {
-                            (0, value, data) => {
-                                let r = ran(env, value, data, false, &b).await?.text;
-                                let r = r.replace(&format!("raised {TIMEOUT}"), "stopped");
-                                format!("run {head}: still running at {n} s, so it was stopped there (a TimeoutError in its code; the machine's own line says 30 s): {r}{}",
-                                    if stopped { "" } else { " (it had ended as the stop came)" })
-                            }
-                            (v, why, _) => format!("run {head}: {}", refused(v, why)),
+                        let paused = value & PAUSED != 0;
+                        let said = ran(env, value, data, false, &b).await?.text;
+                        if paused {
+                            let line = format!("run {head}: within {n} s: {said}");
+                            self.parked = Some(head);
+                            line
+                        } else {
+                            format!("run {head}: it ended within {n} s: {said}")
                         }
                     }
+                    Some((v, why, _)) => {
+                        env.hold_open(false);
+                        format!("run {head}: {}", refused(v, why))
+                    }
+                    None => {
+                        self.look = true;
+                        let line = format!("run {head}: still running at {n} s, and it goes on until it ends or you stop it");
+                        self.running = Some(head);
+                        line
+                    }
+                }
+            }
+            CodeAct::Keys(keys) => {
+                let (read, how) = send_keys(env, &keys).await;
+                match how {
+                    KeysEnd::Read => format!("typed \"{}\": all read", typed(&keys)),
+                    KeysEnd::Maybe => format!("typed \"{}\": all sent, and the program stopped as the last came, so it may not have read that one", typed(&keys)),
+                    KeysEnd::Ended => format!("typed \"{}\": at most {read} of {} keys read, then the program stopped; the rest are dropped", typed(&keys), keys.len()),
+                    KeysEnd::Stuck => format!("typed \"{}\": {read} of {} keys read: the program isn't reading them (they reach input() and iigs.key(), not peek(0xC000)). The rest are dropped, but one may still be waiting in the queue", typed(&keys), keys.len()),
+                }
+            }
+            CodeAct::Stop => {
+                let head = self.running.take().unwrap_or_default();
+                env.hold_open(false);
+                self.look = true;
+                let ended = match self.ended.take() { Some(v) => Some(v), None => env.verdict_now() };
+                let (verdict, stopped) = match ended {
+                    Some(v) => (v, false),
+                    None => {
+                        let stopped = env.stop_code().await;
+                        (env.verdict().await?, stopped)
+                    }
+                };
+                match verdict {
+                    (0, value, data) => {
+                        let paused = value & PAUSED != 0;
+                        let r = ran(env, value, data, false, &b).await?.text;
+                        let r = r.replace(&format!("raised {TIMEOUT}"), "stopped");
+                        let line = if stopped {
+                            format!("stop {head}: stopped (a TimeoutError in its code; the machine's own line says 30 s): {r}")
+                        } else {
+                            format!("stop {head}: it had already ended: {r}")
+                        };
+                        if paused { self.parked = Some(head); }
+                        line
+                    }
+                    (v, why, _) => format!("stop {head}: {}", refused(v, why)),
                 }
             }
             CodeAct::Read(path, (from, to)) => match super::files::read(env, &path, &b).await? {
@@ -718,11 +943,11 @@ if the goal is reached, say in a sentence what was achieved, otherwise choose an
                 (_, pause_refusal::NO_PAUSE, _) => "frames: no pause is open".into(),
                 (v, why, _) => format!("frames: {}", refused(v, why)),
             },
-            CodeAct::Unwind => return steer(env, SteerAct::Unwind, 0, String::new(), b.printed).await,
-            CodeAct::Continue => return steer(env, SteerAct::Continue, 0, String::new(), b.printed).await,
-            CodeAct::Return(n, e) => return steer(env, SteerAct::Return, n, e, b.printed).await,
-            CodeAct::Raise(n, e) => return steer(env, SteerAct::Raise, n, e, b.printed).await,
-            CodeAct::Retry(n) => return steer(env, SteerAct::Retry, n, String::new(), b.printed).await,
+            CodeAct::Unwind => return self.steer_act(env, SteerAct::Unwind, 0, String::new()).await,
+            CodeAct::Continue => return self.steer_act(env, SteerAct::Continue, 0, String::new()).await,
+            CodeAct::Return(n, e) => return self.steer_act(env, SteerAct::Return, n, e).await,
+            CodeAct::Raise(n, e) => return self.steer_act(env, SteerAct::Raise, n, e).await,
+            CodeAct::Retry(n) => return self.steer_act(env, SteerAct::Retry, n, String::new()).await,
             CodeAct::Catch(classes) => {
                 let names = classes.join(" ");
                 match env.propose(Action::Catch { names: names.clone().into_bytes() }).await? {
@@ -860,7 +1085,13 @@ async fn steer<E: Env>(env: &mut E, act: SteerAct, frame: u16, source: String, p
     };
     // At a breakpoint there's no exception to be the token (#62).
     let at_breakpoint = env.pause().is_some_and(|p| p.trigger == trigger::BREAKPOINT);
-    Ok(Outcome::Record(match env.propose(Action::Steer { act, frame, source: source.into_bytes() }).await? {
+    let verdict = env.propose(Action::Steer { act, frame, source: source.into_bytes() }).await?;
+    steer_said(verb, at_breakpoint, act, frame, verdict, printed)
+}
+
+/// What a steer's verdict comes to.
+fn steer_said(verb: String, at_breakpoint: bool, act: SteerAct, frame: u16, verdict: super::machine::Verdict, printed: usize) -> Result<Outcome, String> {
+    Ok(Outcome::Record(match verdict {
         (0, _, data) if data.is_empty() => return Ok(Outcome::End(WENT_ON.into())),
         // The value is a bitset (#62); each bit set is said.
         (0, value, data) if value & NOT_APPLIED != 0 => {
@@ -1029,16 +1260,15 @@ Python). They run in the session's globals; what they print, and the error line 
 An exec or eval has 30 seconds: past that it is stopped with an error line. One exec is at most 60 lines and \
 2034 bytes: build a longer program over several.\n\
 - do \"eval\": input is one expression; its repr comes back (or the error line).\n\
-- do \"state\": read the state again now (it comes with every turn anyway).\n";
+- do \"state\": read the state again now (it comes every turn).\n";
 
 /// A look's parts: the screenshot only with vision (mailbox #64), the
 /// text picture always (`picture`; Maddy's run, 2026-10-20).
 const SCREEN: &str = "- SCREEN and PICTURE: after a do \"look\", in the same step: a screenshot, and the super hi-res \
-screen as text (a grid of colour letters or digits, with a legend).\n";
+screen as text (a grid of colour characters, with a legend).\n";
 const PICTURE_ONLY: &str = "- PICTURE: after a do \"look\", in the same step: the super hi-res screen as text (a grid \
 of colour letters or digits, with a legend).\n";
-const LOOK: &str = "- do \"look\": see the screen now, then decide again in the same step: for graphics, which STATE \
-can't show.\n";
+const LOOK: &str = "- do \"look\": see the screen now, then decide again in the same step, for graphics.\n";
 
 /// run's seconds: by default, and at most (Maddy's run, 2026-10-20:
 /// MINES.main() held the machine until the 60 s no-answer).
@@ -1047,9 +1277,12 @@ const RUN_MOST: u64 = 20;
 /// The ROM's exec timeout's error line (vm.s), which run's stop raises.
 const TIMEOUT: &str = "TimeoutError: the exec ran past 30 s and was stopped";
 
-const RUN: &str = "- do \"run\": input is a statement (MINES.main()), then seconds (5 unless given, at most 20): it \
-runs that long and is stopped if still running (a TimeoutError in it); you get what it printed, where it was, and the \
-screen then. For a program that loops (a game).\n";
+const RUN: &str = "- do \"run\": input is a statement (MINES.main()), then seconds (5 unless given, at most 20) to \
+watch it. Still running, it goes on across turns, with no STATE; input() and iigs.key() read what you send. Code and files \
+wait until it ends:\n\
+- do \"type\": input is text; \\n is Return.\n\
+- do \"key\": input is key names: RETURN ESC TAB DELETE SPACE LEFT RIGHT UP DOWN.\n\
+- do \"stop\": stops it, with what it printed.\n";
 
 /// File tools (Maddy's minesweeper run, 2026-10-20): text never goes
 /// through Python quoting.
@@ -1114,10 +1347,9 @@ then replies or ends the session. Hand back when the goal is reached, or before 
 user can answer (ask it in input). When you have the machine again, look before you act: the user may have \
 changed anything, the globals included.\n\n";
 
-const RULES: &str = "A long-running loop holds the machine until it ends: keep loops bounded. The REFERENCE at the end says what \
-Threadsnake and Palimpsest are and aren't.\n\n\
-Rules: one action per turn. Prefer exec and eval to typing keys. Check results in STATE and in what came back \
-rather than assuming. When stuck, change approach rather than repeat.";
+const RULES: &str = "In an exec, keep loops bounded. The REFERENCE at the end describes \
+Threadsnake and Palimpsest.\n\n\
+Rules: one action per turn. Check results rather than assuming. When stuck, change approach rather than repeat.";
 
 #[cfg(test)]
 mod tests {
@@ -1819,14 +2051,13 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
     }
 
     #[test]
-    fn there_is_no_key_action_and_an_exec_has_30_seconds() {
-        // Mailbox #61: serve() can't answer while an EXEC runs, so driving
-        // a running program (keys, input()) is a later design.
-        let (m, env) = session(&[reply("key", &["RETURN"]), reply("done", &["It is answered."])]);
-        assert_eq!(m.retries, 1, "an invalid reply");
+    fn keys_need_a_running_program_and_an_exec_has_30_seconds() {
+        // Mailbox #61: serve() can't answer while an EXEC runs: keys are only
+        // for a program a run left running, and never through a proposal.
+        let (_, env) = session(&[reply("key", &["RETURN"]), reply("done", &["It is answered."])]);
         assert!(!env.proposals.iter().any(|a| matches!(a, Action::KeyInject(_))));
+        assert!(env.asked[1].contains("no program is running"), "{}", env.asked[1]);
         let sys = Palimpsest::new(true).system_prompt(&Config::default());
-        assert!(!sys.contains("do \"key\""), "{sys}");
         assert!(sys.contains("30 seconds"), "{sys}");
     }
 
@@ -1876,11 +2107,11 @@ or be stuck waiting for input; look, take state or wait"), "{}", env.asked[1]);
         let cfg = Config::default();
         let step = p.parse(&reply("exec", &["def f(n):", "    return n * 2"]), &cfg);
         assert_eq!(step, Ok(Step::Act(CodeAct::Exec("def f(n):\n    return n * 2".into()))));
-        assert!(p.parse(&reply("type", &["RUN"]), &cfg).is_err(), "no keyboard-target actions");
+        assert!(p.parse(&reply("peek", &["0"]), &cfg).is_err(), "no keyboard-target actions");
         assert!(p.parse(&reply("click", &["100 100"]), &cfg).is_err());
         assert!(p.parse(&reply("done", &["x"]), &cfg).is_err());
         let kinds = p.schema(&cfg)["properties"]["do"]["enum"].clone();
-        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "run", "read", "write", "edit", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
+        assert_eq!(kinds, serde_json::json!(["exec", "eval", "state", "look", "run", "type", "key", "stop", "read", "write", "edit", "source", "unsource", "save", "frames", "exec_in", "eval_in", "unwind", "continue", "return", "raise", "retry", "catch", "wait", "note", "patch", "done"]));
         let sys = p.system_prompt(&cfg);
         assert!(sys.contains("31 bits") && sys.contains("no floats") && sys.contains("peek(address)"), "{sys}");
     }
